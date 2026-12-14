@@ -1,0 +1,194 @@
+use loupe_core::ops::hook_ops::HookRunner;
+use loupe_core::ops::norm::RmsNormMode;
+use loupe_core::ops::rope::build_default_inv_freq;
+use loupe_core::{
+    GpuContext, HookProgram, Matrix, Ops, Phase, PhaseFilter, PositionSpec, RunContext, StateBank,
+    Tensor, WriteOp,
+};
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+#[test]
+fn test_matmul_gemv_and_tiled_and_hooks_on_metal() {
+    let ctx = GpuContext::new_blocking().expect("gpu init");
+    let ops = Ops::new(ctx.clone());
+
+    // 1. Test GEMV (M=2) and tiled GEMM (M=7) against CPU reference
+    for m in [1usize, 2, 7, 19] {
+        let k = 37;
+        let n = 53;
+        let x_data: Vec<f32> = (0..m * k).map(|i| ((i * 17) % 29) as f32 * 0.1 - 1.4).collect();
+        let w_data: Vec<f32> = (0..n * k).map(|i| ((i * 13) % 23) as f32 * 0.1 - 1.1).collect();
+
+        let mut expected = vec![0.0f32; m * n];
+        for mi in 0..m {
+            for ni in 0..n {
+                let mut s = 0.0f32;
+                for ki in 0..k {
+                    s += x_data[mi * k + ki] * w_data[ni * k + ki];
+                }
+                expected[mi * n + ni] = s;
+            }
+        }
+
+        let x = Tensor::from_f32_slice(&ctx, "x", vec![1, m, k], &x_data).unwrap();
+        let w = Matrix::from_f32(&ctx, "w", n, k, &w_data).unwrap();
+        let mut uniforms = ops.new_uniform_arena();
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let y = ops.linear(&mut enc, &mut uniforms, &x, &w, None).unwrap();
+        uniforms.upload();
+        ctx.queue.submit([enc.finish()]);
+        let got = y.to_vec_f32_blocking(&ctx).unwrap();
+        let err = max_abs_diff(&got, &expected);
+        assert!(err < 1e-4, "matmul M={m} err={err}");
+    }
+
+    // 2. Test RMSNorm + RoPE
+    let x_data: Vec<f32> = (0..2 * 4 * 8).map(|i| (i as f32) * 0.05 - 1.5).collect();
+    let w_data: Vec<f32> = (0..8).map(|i| 0.5 + i as f32 * 0.1).collect();
+    let x = Tensor::from_f32_slice(&ctx, "x", vec![1, 2, 4, 8], &x_data).unwrap();
+    let w = Tensor::from_f32_slice(&ctx, "w", vec![8], &w_data).unwrap();
+    let inv_freq = build_default_inv_freq(&ctx, 8, 10000.0).unwrap();
+
+    let mut uniforms = ops.new_uniform_arena();
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let normed = ops
+        .rms_norm(&mut enc, &mut uniforms, &x, Some(&w), 1e-6, RmsNormMode::Standard)
+        .unwrap();
+    let roted = ops
+        .rope(&mut enc, &mut uniforms, &normed, &inv_freq, 8, 3, 1.0)
+        .unwrap();
+    uniforms.upload();
+    ctx.queue.submit([enc.finish()]);
+    let got_norm = normed.to_vec_f32_blocking(&ctx).unwrap();
+    let got_rot = roted.to_vec_f32_blocking(&ctx).unwrap();
+
+    // CPU check on first row of RMSNorm
+    let row0 = &x_data[0..8];
+    let mean_sq = row0.iter().map(|v| v * v).sum::<f32>() / 8.0;
+    let inv_rms = 1.0 / (mean_sq + 1e-6f32).sqrt();
+    let exp_row0: Vec<f32> = row0.iter().zip(&w_data).map(|(v, g)| v * inv_rms * g).collect();
+    assert!(max_abs_diff(&got_norm[0..8], &exp_row0) < 1e-5);
+    // Check RoPE preserves L2 norm
+    let norm_before: f32 = got_norm[0..8].iter().map(|v| v * v).sum();
+    let norm_after: f32 = got_rot[0..8].iter().map(|v| v * v).sum();
+    assert!((norm_before - norm_after).abs() < 1e-5);
+
+    // 3. Test dual-frame ProjectOut + CustomWgsl with StateBank
+    let dim = 6;
+    let t_data: Vec<f32> = vec![
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, // pos 0
+        -1.0, 0.5, 2.0, -3.0, 1.0, 0.0, // pos 1
+    ];
+    let site_tensor = Tensor::from_f32_slice(&ctx, "site", vec![1, 2, dim], &t_data).unwrap();
+
+    // Non-equal dual read/write rows (Mahalanobis-style biorthogonal: R @ W^T = I_2)
+    let r_rows = vec![
+        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, // r0 = e0
+        0.0, 0.5, 0.5, 0.0, 0.0, 0.0, // r1 = 0.5*(e1+e2)
+    ];
+    let w_rows = vec![
+        1.0, 0.0, 0.0, 1.0, 0.0, 0.0, // w0 (r0.w0=1, r1.w0=0)
+        0.0, 2.0, 0.0, 0.0, 1.0, 0.0, // w1 (r0.w1=0, r1.w1=1)
+    ];
+
+    let mut state_bank = StateBank::new();
+    state_bank.set_f32(&ctx, "gate", &[10.0]).unwrap();
+
+    let custom_wgsl = r#"
+struct HookContext {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+};
+@group(0) @binding(0) var<storage, read_write> site_data: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx < ctx.batch * ctx.seq_len * ctx.dim) {
+        site_data[idx] += params[0] * state[0];
+    }
+    if (idx == 0u) {
+        state[0] = state[0] + 5.0;
+    }
+}
+"#;
+
+    let mut prog = HookProgram::new();
+    prog.write(
+        "test.site",
+        WriteOp::ProjectOut {
+            read_rows: r_rows.clone(),
+            write_rows: w_rows.clone(),
+            rank: 2,
+            dim,
+            scale: 1.0,
+        },
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
+    prog.read_full_tagged("test.site", "after_proj", PositionSpec::All, PhaseFilter::Any);
+    prog.write(
+        "test.site",
+        WriteOp::CustomWgsl {
+            source: custom_wgsl.to_owned(),
+            entry_point: "main".to_owned(),
+            params: vec![0.25],
+            state_slot: Some("gate".to_owned()),
+            workgroups: None,
+        },
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
+    prog.read_full_tagged("test.site", "after_custom", PositionSpec::All, PhaseFilter::Any);
+
+    let run_ctx = RunContext {
+        batch: 1,
+        seq_len: 2,
+        pos_offset: 0,
+        phase: Phase::Prefill,
+        step: 0,
+    };
+    let mut runner = HookRunner::new(&ops, &prog, run_ctx, Some(&state_bank));
+    let mut uniforms = ops.new_uniform_arena();
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    runner
+        .visit("test.site", &site_tensor, &mut enc, &mut uniforms)
+        .unwrap();
+    uniforms.upload();
+    ctx.queue.submit([enc.finish()]);
+    let (reads, _) = pollster::block_on(runner.finish_reads_async()).unwrap();
+
+    // Verify dual-frame ProjectOut: after_proj @ R^T == 0!
+    let after_proj = &reads["after_proj"].data;
+    for pos in 0..2 {
+        let row = &after_proj[pos * dim..(pos + 1) * dim];
+        let dot0: f32 = row.iter().zip(&r_rows[0..dim]).map(|(a, b)| a * b).sum();
+        let dot1: f32 = row.iter().zip(&r_rows[dim..2 * dim]).map(|(a, b)| a * b).sum();
+        assert!(dot0.abs() < 1e-5, "dot0={dot0}");
+        assert!(dot1.abs() < 1e-5, "dot1={dot1}");
+    }
+
+    // Verify custom WGSL added 0.25 * 10.0 = 2.5 and updated state[0] to 15.0
+    let after_custom = &reads["after_custom"].data;
+    for (a, b) in after_proj.iter().zip(after_custom) {
+        assert!(((b - a) - 2.5).abs() < 1e-5);
+    }
+    let st = state_bank.get("gate").unwrap().to_vec_f32_blocking(&ctx).unwrap();
+    assert!((st[0] - 15.0).abs() < 1e-5);
+}

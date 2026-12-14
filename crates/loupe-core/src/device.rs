@@ -277,6 +277,14 @@ impl UniformArena {
         &self.chunks[chunk_idx].buffer
     }
 
+    pub fn binding(&self, chunk_idx: usize) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.chunks[chunk_idx].buffer,
+            offset: 0,
+            size: std::num::NonZeroU64::new(self.align as u64),
+        })
+    }
+
     /// Upload all written uniform bytes to GPU before `queue.submit()`.
     pub fn upload(&self) {
         for chunk in &self.chunks[..=self.active_chunk] {

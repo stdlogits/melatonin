@@ -1,0 +1,66 @@
+pub mod attn;
+pub mod elem;
+pub mod hook_ops;
+pub mod matmul;
+pub mod norm;
+pub mod rope;
+pub mod shaders;
+
+use std::sync::Arc;
+
+use crate::device::{GpuContext, UniformArena};
+use crate::kernel::KernelCache;
+use crate::tensor::{BufferPool, DType, Tensor};
+
+/// Core GPU op dispatcher backed by a shared `GpuContext`, `KernelCache`, and `BufferPool`.
+pub struct Ops {
+    pub ctx: Arc<GpuContext>,
+    pub kernels: Arc<KernelCache>,
+    pub pool: Arc<BufferPool>,
+}
+
+impl Ops {
+    pub fn new(ctx: Arc<GpuContext>) -> Arc<Self> {
+        let kernels = KernelCache::new(Arc::clone(&ctx));
+        let pool = BufferPool::new(Arc::clone(&ctx));
+        Arc::new(Self { ctx, kernels, pool })
+    }
+
+    pub fn alloc_tensor(&self, label: &str, shape: Vec<usize>, dtype: DType) -> Tensor {
+        let numel: usize = shape.iter().product();
+        let size_bytes = (numel * dtype.byte_size()).max(4) as u64;
+        let buf = self.pool.acquire(label, size_bytes);
+        Tensor::from_pooled(buf, shape, dtype)
+    }
+
+    pub fn new_uniform_arena(&self) -> UniformArena {
+        UniformArena::new(Arc::clone(&self.ctx))
+    }
+}
+
+/// Split a 1D workgroup count into `(wg_x, wg_y)` respecting WebGPU's 65535 per-dimension limit.
+pub fn dispatch_2d(total_items: usize, wg_size: usize) -> (u32, u32) {
+    if total_items == 0 {
+        return (0, 0);
+    }
+    let total_wg = total_items.div_ceil(wg_size);
+    const MAX_X: usize = 65535;
+    if total_wg <= MAX_X {
+        (total_wg as u32, 1)
+    } else {
+        (MAX_X as u32, total_wg.div_ceil(MAX_X) as u32)
+    }
+}
+
+/// Split a 1D row count (1 workgroup per row) into `(wg_x, wg_y, grid_x)`.
+pub fn dispatch_rows(num_rows: usize) -> (u32, u32, u32) {
+    if num_rows == 0 {
+        return (0, 0, 1);
+    }
+    const MAX_X: usize = 65535;
+    if num_rows <= MAX_X {
+        (num_rows as u32, 1, num_rows as u32)
+    } else {
+        (MAX_X as u32, num_rows.div_ceil(MAX_X) as u32, MAX_X as u32)
+    }
+}

@@ -3,6 +3,7 @@ pub mod device;
 pub mod error;
 pub mod hooks;
 pub mod kernel;
+pub mod ops;
 pub mod site;
 pub mod tensor;
 pub mod weights;
@@ -14,6 +15,7 @@ pub use hooks::{
     ForwardOutput, HookAction, HookProgram, PatchSource, Phase, PhaseFilter, PositionSpec,
     ReadResult, ReadSpec, RunContext, WriteOp,
 };
+pub use ops::Ops;
 pub use site::{SiteDescriptor, SiteId, SiteKind};
 pub use tensor::{DType, Matrix, Tensor, WeightDtype};
 pub use weights::{InMemorySafetensors, WeightSource};
