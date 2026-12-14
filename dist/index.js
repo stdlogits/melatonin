@@ -202,6 +202,52 @@ export class HookProgram {
         };
     }
 }
+export class PreparedHookProgram {
+    /** @internal */
+    _inner;
+    constructor(inner) {
+        this._inner = inner;
+    }
+    get numPreloadedBuffers() {
+        return this._inner.num_preloaded_buffers();
+    }
+    free() {
+        this._inner.free();
+    }
+}
+export class LoupeSae {
+    /** @internal */
+    _inner;
+    model;
+    constructor(model, inner) {
+        this.model = model;
+        this._inner = inner;
+    }
+    get dModel() {
+        return this._inner.d_model();
+    }
+    get nFeatures() {
+        return this._inner.n_features();
+    }
+    async encode(x, nRows) {
+        const arr = toF32(x);
+        const rows = nRows ?? Math.floor(arr.length / this.dModel);
+        return this.model.sae_encode(this._inner, arr, rows);
+    }
+    async encodeTopK(x, topK, nRows) {
+        const arr = toF32(x);
+        const rows = nRows ?? Math.floor(arr.length / this.dModel);
+        return (await this.model.sae_encode_topk(this._inner, arr, rows, topK));
+    }
+    async decode(acts, nRows) {
+        const arr = toF32(acts);
+        const rows = nRows ?? Math.floor(arr.length / this.nFeatures);
+        return this.model.sae_decode(this._inner, arr, rows);
+    }
+    free() {
+        this._inner.free();
+    }
+}
 export class LoupeSession {
     /** @internal */
     _inner;
@@ -268,9 +314,19 @@ export class LoupeModel {
     newSession(maxSeq) {
         return new LoupeSession(this.inner.new_session(maxSeq));
     }
+    prepareHooks(hooks) {
+        const ser = hooks._serialize();
+        return new PreparedHookProgram(this.inner.prepare_hooks(ser.json, ser.buffers));
+    }
     async forward(tokens, options = {}) {
         const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
         const batchSize = options.batchSize ?? 1;
+        if (options.hooks instanceof PreparedHookProgram) {
+            if (options.session) {
+                return (await this.inner.forward_prepared_with_session(tokArr, batchSize, options.session._inner, options.hooks._inner));
+            }
+            return (await this.inner.forward_prepared(tokArr, batchSize, options.hooks._inner));
+        }
         const ser = options.hooks ? options.hooks._serialize() : null;
         if (options.session) {
             return (await this.inner.forward_with_session(tokArr, batchSize, options.session._inner, ser?.json, ser?.buffers));
@@ -281,6 +337,83 @@ export class LoupeModel {
         const tokArr = prompt instanceof Uint32Array ? prompt : Uint32Array.from(prompt);
         const ser = hooks ? hooks._serialize() : null;
         return this.inner.generate_greedy(tokArr, maxNewTokens, ser?.json, ser?.buffers);
+    }
+    async lensRead(vectors, opts = {}) {
+        const vecArr = toF32(vectors);
+        const nRows = opts.nRows ?? Math.floor(vecArr.length / this.info.hidden_size);
+        const mat = opts.lensMatrix ? toF32(opts.lensMatrix) : undefined;
+        const probes = opts.probeTokenIds
+            ? opts.probeTokenIds instanceof Uint32Array
+                ? opts.probeTokenIds
+                : Uint32Array.from(opts.probeTokenIds)
+            : new Uint32Array(0);
+        return (await this.inner.lens_read(vecArr, nRows, mat, opts.topK ?? 10, probes));
+    }
+    async sLensFootprint(vectors, meanE, opts = {}) {
+        const vecArr = toF32(vectors);
+        const nRows = opts.nRows ?? Math.floor(vecArr.length / this.info.hidden_size);
+        const masks = opts.maskIds
+            ? opts.maskIds instanceof Uint32Array
+                ? opts.maskIds
+                : Uint32Array.from(opts.maskIds)
+            : new Uint32Array(0);
+        const probes = opts.probeTokenIds
+            ? opts.probeTokenIds instanceof Uint32Array
+                ? opts.probeTokenIds
+                : Uint32Array.from(opts.probeTokenIds)
+            : new Uint32Array(0);
+        return (await this.inner.s_lens_footprint(vecArr, nRows, toF32(meanE), opts.kMatrix ? toF32(opts.kMatrix) : undefined, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, opts.topK ?? 10, probes));
+    }
+    createSae(opts) {
+        const inner = this.inner.create_sae(opts.dModel, opts.nFeatures, toF32(opts.wEnc), toF32(opts.bEnc), toF32(opts.wDec), opts.bDec ? toF32(opts.bDec) : undefined, opts.threshold ? toF32(opts.threshold) : undefined, opts.maxAct ? toF32(opts.maxAct) : undefined, opts.subtractBDec ?? false);
+        return new LoupeSae(this.inner, inner);
+    }
+    async topUnits(acts, scalePos, opts = {}) {
+        const actsArr = toF32(acts);
+        const spArr = toF32(scalePos);
+        const nRows = opts.nRows ?? Math.floor(actsArr.length / spArr.length);
+        return (await this.inner.top_units(actsArr, nRows, spArr, opts.scaleNeg ? toF32(opts.scaleNeg) : undefined, opts.topK ?? 16));
+    }
+    async attnRows(tokens, layer, opts = {}) {
+        const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
+        const heads = Uint32Array.from(opts.heads ?? []);
+        const positions = Uint32Array.from(opts.positions ?? []);
+        return (await this.inner.read_attn_rows(tokArr, opts.batchSize ?? 1, layer, heads, positions));
+    }
+    async embedRows(tokenIds) {
+        const ids = tokenIds instanceof Uint32Array ? tokenIds : Uint32Array.from(tokenIds);
+        return this.inner.embed_rows(ids);
+    }
+    async unembedRows(tokenIds) {
+        const ids = tokenIds instanceof Uint32Array ? tokenIds : Uint32Array.from(tokenIds);
+        return this.inner.unembed_rows(ids);
+    }
+    async neuronWeights(layer, neuronIds) {
+        const ids = neuronIds instanceof Uint32Array ? neuronIds : Uint32Array.from(neuronIds);
+        return (await this.inner.neuron_weights(layer, ids));
+    }
+    async headWeights(layer, headIds) {
+        const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
+        return (await this.inner.head_weights(layer, ids));
+    }
+    async sampleNext(tokens, opts = {}) {
+        const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
+        const temp = opts.temperature ?? 1.0;
+        const topK = opts.topK ?? 64;
+        const topP = opts.topP ?? 1.0;
+        const seed = opts.seed ?? 0;
+        const retTopK = opts.returnTopK ?? 8;
+        if (opts.hooks instanceof PreparedHookProgram) {
+            if (!opts.session) {
+                throw new Error("sampleNext with PreparedHookProgram requires a LoupeSession");
+            }
+            return (await this.inner.sample_next_prepared_with_session(tokArr, opts.session._inner, opts.hooks._inner, temp, topK, topP, seed, retTopK));
+        }
+        const ser = opts.hooks ? opts.hooks._serialize() : null;
+        if (opts.session) {
+            return (await this.inner.sample_next_with_session(tokArr, opts.session._inner, temp, topK, topP, seed, retTopK, ser?.json, ser?.buffers));
+        }
+        return (await this.inner.sample_next(tokArr, temp, topK, topP, seed, retTopK, ser?.json, ser?.buffers));
     }
     free() {
         this.inner.free();

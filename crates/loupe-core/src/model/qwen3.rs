@@ -5,7 +5,7 @@ use serde::Deserialize;
 use crate::cache::{KvCache, LayerCache, Session};
 use crate::device::GpuContext;
 use crate::error::{LoupeError, Result};
-use crate::hooks::{ForwardOutput, HookProgram, Phase, RunContext};
+use crate::hooks::{ForwardOutput, HookProgram, Phase, PreparedHookProgram, RunContext};
 use crate::model::ModelInfo;
 use crate::ops::hook_ops::HookRunner;
 use crate::ops::norm::RmsNormMode;
@@ -280,6 +280,53 @@ impl Qwen3Model {
         Session::new(layers, batch_size, max_seq)
     }
 
+    pub(crate) fn embed_tokens(&self) -> &Matrix {
+        &self.embed_tokens
+    }
+
+    pub(crate) fn lm_head(&self) -> &Matrix {
+        &self.lm_head
+    }
+
+    pub(crate) fn apply_final_norm(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut crate::device::UniformArena,
+        x: &Tensor,
+    ) -> Result<Tensor> {
+        self.ops.rms_norm(
+            encoder,
+            uniforms,
+            x,
+            Some(&self.norm),
+            self.config.rms_norm_eps,
+            RmsNormMode::Standard,
+        )
+    }
+
+    pub(crate) fn layer_mlp_matrices(&self, layer: usize) -> Result<(&Matrix, &Matrix, &Matrix)> {
+        let l = self.layers.get(layer).ok_or_else(|| {
+            LoupeError::ShapeMismatch(format!(
+                "layer {layer} out of range (num_layers={})",
+                self.layers.len()
+            ))
+        })?;
+        Ok((&l.gate_proj, &l.up_proj, &l.down_proj))
+    }
+
+    pub(crate) fn layer_attn_matrices(
+        &self,
+        layer: usize,
+    ) -> Result<(&Matrix, &Matrix, &Matrix, &Matrix)> {
+        let l = self.layers.get(layer).ok_or_else(|| {
+            LoupeError::ShapeMismatch(format!(
+                "layer {layer} out of range (num_layers={})",
+                self.layers.len()
+            ))
+        })?;
+        Ok((&l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj))
+    }
+
     /// Encode the full Qwen3 forward pass into `encoder`, returning `(logits_tensor, hook_runner)`.
     #[allow(clippy::too_many_arguments)]
     fn encode_forward<'a>(
@@ -288,6 +335,7 @@ impl Qwen3Model {
         batch_size: usize,
         session: Option<&mut Session>,
         hooks: &'a HookProgram,
+        prepared: Option<&'a PreparedHookProgram>,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut crate::device::UniformArena,
     ) -> Result<(Tensor, HookRunner<'a>, usize)> {
@@ -341,15 +389,22 @@ impl Qwen3Model {
         let token_tensor =
             Tensor::from_u32_slice(&self.ops.ctx, "input-ids", vec![batch_size, seq_len], input_ids)?;
 
-        let mut runner = HookRunner::new(&self.ops, hooks, run_ctx, None);
+        let mut runner = if let Some(prep) = prepared {
+            HookRunner::with_prepared(&self.ops, prep, run_ctx, None)
+        } else {
+            HookRunner::new(&self.ops, hooks, run_ctx, None)
+        };
 
         // Wait: if a hook references `state_slot`, bind from `active_session.state_bank`!
         // We can run the loop with a local runner that borrows `&active_session.state_bank`,
         // then extract `pending_reads` and `gpu_cache` into a detached runner before mutating
         // `active_session.pos` / `step`.
-        let (logits, pending_reads, gpu_cache) = {
-            let mut local_runner =
-                HookRunner::new(&self.ops, hooks, run_ctx, Some(&active_session.state_bank));
+        let (logits, pending_reads, gpu_cache, payload_uploads) = {
+            let mut local_runner = if let Some(prep) = prepared {
+                HookRunner::with_prepared(&self.ops, prep, run_ctx, Some(&active_session.state_bank))
+            } else {
+                HookRunner::new(&self.ops, hooks, run_ctx, Some(&active_session.state_bank))
+            };
 
             let mut x = self
                 .ops
@@ -533,7 +588,12 @@ impl Qwen3Model {
             drop(norm_final);
             local_runner.visit("logits", &logits, encoder, uniforms)?;
 
-            (logits, local_runner.pending_reads, local_runner.gpu_cache)
+            (
+                logits,
+                local_runner.pending_reads,
+                local_runner.gpu_cache,
+                local_runner.payload_uploads,
+            )
         };
 
         active_session.pos = total_kv;
@@ -543,6 +603,7 @@ impl Qwen3Model {
 
         runner.pending_reads = pending_reads;
         runner.gpu_cache = gpu_cache;
+        runner.payload_uploads = payload_uploads;
         Ok((logits, runner, seq_len))
     }
 
@@ -562,8 +623,15 @@ impl Qwen3Model {
                     label: Some("qwen3-forward"),
                 });
 
-        let (logits, runner, _) =
-            self.encode_forward(input_ids, batch_size, session, hooks, &mut encoder, &mut uniforms)?;
+        let (logits, runner, _) = self.encode_forward(
+            input_ids,
+            batch_size,
+            session,
+            hooks,
+            None,
+            &mut encoder,
+            &mut uniforms,
+        )?;
 
         uniforms.upload();
         self.ops.ctx.queue.submit([encoder.finish()]);
@@ -574,6 +642,47 @@ impl Qwen3Model {
             reads,
             gpu_cache,
         })
+    }
+
+    pub async fn forward_prepared_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        prepared: &PreparedHookProgram,
+    ) -> Result<(ForwardOutput, usize)> {
+        let mut uniforms = self.ops.new_uniform_arena();
+        let mut encoder =
+            self.ops
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("qwen3-forward-prepared"),
+                });
+
+        let (logits, runner, _) = self.encode_forward(
+            input_ids,
+            batch_size,
+            session,
+            prepared.program(),
+            Some(prepared),
+            &mut encoder,
+            &mut uniforms,
+        )?;
+        let uploads = runner.payload_uploads;
+
+        uniforms.upload();
+        self.ops.ctx.queue.submit([encoder.finish()]);
+
+        let (reads, gpu_cache) = runner.finish_reads_async().await?;
+        Ok((
+            ForwardOutput {
+                logits,
+                reads,
+                gpu_cache,
+            },
+            uploads,
+        ))
     }
 
     /// Prefill `prompt_ids` and greedily generate `max_new_tokens` tokens using GPU argmax and KV caching.
@@ -595,6 +704,7 @@ impl Qwen3Model {
         let mut uniforms = self.ops.new_uniform_arena();
         let mut generated = Vec::with_capacity(max_new_tokens);
 
+        let prepared = PreparedHookProgram::prepare(&self.ops, hooks)?;
         let mut next_input: Vec<u32> = prompt_ids.to_vec();
         for _ in 0..max_new_tokens {
             uniforms.reset();
@@ -609,7 +719,8 @@ impl Qwen3Model {
                 &next_input,
                 1,
                 Some(&mut session),
-                hooks,
+                prepared.program(),
+                Some(&prepared),
                 &mut encoder,
                 &mut uniforms,
             )?;

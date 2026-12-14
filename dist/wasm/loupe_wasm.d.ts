@@ -24,10 +24,14 @@ export class WasmModel {
     private constructor();
     free(): void;
     [Symbol.dispose](): void;
+    create_sae(d_model: number, n_features: number, w_enc: Float32Array | number[], b_enc: Float32Array | number[], w_dec: Float32Array | number[], b_dec: Float32Array | null | undefined, threshold: Float32Array | null | undefined, max_act: Float32Array | null | undefined, subtract_b_dec: boolean): WasmSae;
+    embed_rows(token_ids: Uint32Array | number[]): Promise<Float32Array>;
     /**
      * Run a stateless forward pass asynchronously on WebGPU.
      */
     forward(tokens: Uint32Array | number[], batch_size: number, hooks_json?: string | null, hook_buffers?: Array<any> | null): Promise<any>;
+    forward_prepared(tokens: Uint32Array | number[], batch_size: number, prepared: WasmPreparedHookProgram): Promise<any>;
+    forward_prepared_with_session(tokens: Uint32Array | number[], batch_size: number, session: WasmSession, prepared: WasmPreparedHookProgram): Promise<any>;
     /**
      * Run a stateful forward pass using a persistent KV/recurrent `WasmSession`.
      */
@@ -40,10 +44,45 @@ export class WasmModel {
      * Prefill `prompt` and decode `max_new_tokens` greedily on WebGPU.
      */
     generate_greedy(prompt: Uint32Array | number[], max_new_tokens: number, hooks_json?: string | null, hook_buffers?: Array<any> | null): Promise<Uint32Array>;
+    head_weights(layer: number, head_ids: Uint32Array | number[]): Promise<any>;
     info(): any;
+    lens_read(vectors: Float32Array | number[], n_rows: number, lens_matrix: Float32Array | null | undefined, top_k: number, probe_token_ids: Uint32Array | number[]): Promise<any>;
+    neuron_weights(layer: number, neuron_ids: Uint32Array | number[]): Promise<any>;
     new_session(max_seq: number): WasmSession;
+    prepare_hooks(hooks_json?: string | null, hook_buffers?: Array<any> | null): WasmPreparedHookProgram;
+    read_attn_rows(tokens: Uint32Array | number[], batch_size: number, layer: number, heads: Uint32Array | number[], positions: Uint32Array | number[]): Promise<any>;
+    s_lens_footprint(vectors: Float32Array | number[], n_rows: number, mean_e: Float32Array | number[], k_matrix: Float32Array | null | undefined, neutral_mean: Float32Array | null | undefined, cov_e: Float32Array | null | undefined, var_u: Float32Array | null | undefined, mask_ids: Uint32Array | number[], top_k: number, probe_token_ids: Uint32Array | number[]): Promise<any>;
+    sae_decode(sae: WasmSae, acts: Float32Array | number[], n_rows: number): Promise<Float32Array>;
+    sae_encode(sae: WasmSae, x: Float32Array | number[], n_rows: number): Promise<Float32Array>;
+    sae_encode_topk(sae: WasmSae, x: Float32Array | number[], n_rows: number, top_k: number): Promise<any>;
+    sample_next(tokens: Uint32Array | number[], temperature: number, top_k: number, top_p: number, seed: number, return_top_k: number, hooks_json?: string | null, hook_buffers?: Array<any> | null): Promise<any>;
+    sample_next_prepared_with_session(tokens: Uint32Array | number[], session: WasmSession, prepared: WasmPreparedHookProgram, temperature: number, top_k: number, top_p: number, seed: number, return_top_k: number): Promise<any>;
+    sample_next_with_session(tokens: Uint32Array | number[], session: WasmSession, temperature: number, top_k: number, top_p: number, seed: number, return_top_k: number, hooks_json?: string | null, hook_buffers?: Array<any> | null): Promise<any>;
     site_names(): Array<any>;
     sites(): any;
+    top_units(acts: Float32Array | number[], n_rows: number, scale_pos: Float32Array | number[], scale_neg: Float32Array | null | undefined, top_k: number): Promise<any>;
+    unembed_rows(token_ids: Uint32Array | number[]): Promise<Float32Array>;
+}
+
+/**
+ * Pre-uploaded GPU hook program for zero-allocation reuse across decode steps.
+ */
+export class WasmPreparedHookProgram {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    num_preloaded_buffers(): number;
+}
+
+/**
+ * GPU-resident Sparse Autoencoder weights (ReLU or JumpReLU).
+ */
+export class WasmSae {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    d_model(): number;
+    n_features(): number;
 }
 
 /**
@@ -85,20 +124,43 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_wasmgpucontext_free: (a: number, b: number) => void;
     readonly __wbg_wasmmodel_free: (a: number, b: number) => void;
+    readonly __wbg_wasmpreparedhookprogram_free: (a: number, b: number) => void;
+    readonly __wbg_wasmsae_free: (a: number, b: number) => void;
     readonly __wbg_wasmsession_free: (a: number, b: number) => void;
     readonly __wbg_wasmweightbuilder_free: (a: number, b: number) => void;
     readonly wasmgpucontext_adapter_name: (a: number) => [number, number];
     readonly wasmgpucontext_init: () => any;
     readonly wasmgpucontext_max_buffer_size: (a: number) => number;
     readonly wasmgpucontext_max_storage_buffer_binding_size: (a: number) => number;
+    readonly wasmmodel_create_sae: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number];
+    readonly wasmmodel_embed_rows: (a: number, b: number, c: number) => any;
     readonly wasmmodel_forward: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmmodel_forward_prepared: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly wasmmodel_forward_prepared_with_session: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly wasmmodel_forward_with_session: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
     readonly wasmmodel_from_safetensors: (a: number, b: number, c: number, d: any, e: number, f: number) => [number, number, number];
     readonly wasmmodel_generate_greedy: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly wasmmodel_head_weights: (a: number, b: number, c: number, d: number) => any;
     readonly wasmmodel_info: (a: number) => [number, number, number];
+    readonly wasmmodel_lens_read: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
+    readonly wasmmodel_neuron_weights: (a: number, b: number, c: number, d: number) => any;
     readonly wasmmodel_new_session: (a: number, b: number) => number;
+    readonly wasmmodel_prepare_hooks: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wasmmodel_read_attn_rows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
+    readonly wasmmodel_s_lens_footprint: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => any;
+    readonly wasmmodel_sae_decode: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly wasmmodel_sae_encode: (a: number, b: number, c: number, d: number, e: number) => any;
+    readonly wasmmodel_sae_encode_topk: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
+    readonly wasmmodel_sample_next: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => any;
+    readonly wasmmodel_sample_next_prepared_with_session: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => any;
+    readonly wasmmodel_sample_next_with_session: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => any;
     readonly wasmmodel_site_names: (a: number) => any;
     readonly wasmmodel_sites: (a: number) => [number, number, number];
+    readonly wasmmodel_top_units: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
+    readonly wasmmodel_unembed_rows: (a: number, b: number, c: number) => any;
+    readonly wasmpreparedhookprogram_num_preloaded_buffers: (a: number) => number;
+    readonly wasmsae_d_model: (a: number) => number;
+    readonly wasmsae_n_features: (a: number) => number;
     readonly wasmsession_get_state: (a: number, b: number, c: number) => any;
     readonly wasmsession_pos: (a: number) => number;
     readonly wasmsession_reset: (a: number) => void;
@@ -110,8 +172,8 @@ export interface InitOutput {
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__23: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__24: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__44: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__45: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

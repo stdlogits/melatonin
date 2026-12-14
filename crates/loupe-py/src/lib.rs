@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use loupe_core::{
-    GpuContext, HookProgram, LoadedModel, PatchSource, PhaseFilter, PositionSpec, Session, Tensor,
-    WriteOp,
+    GpuContext, HookProgram, LoadedModel, PatchSource, PhaseFilter, PositionSpec,
+    PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, WeightDtype, WriteOp,
 };
 use numpy::{IntoPyArray, PyArrayDyn, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -115,6 +115,46 @@ fn vec_to_numpy<'py>(py: Python<'py>, shape: &[usize], data: Vec<f32>) -> PyResu
     let arr = numpy::ndarray::ArrayD::from_shape_vec(shape.to_vec(), data)
         .map_err(|e| PyValueError::new_err(format!("reshape error: {e}")))?;
     Ok(arr.into_pyarray(py).unbind())
+}
+
+fn vec_u32_to_numpy<'py>(py: Python<'py>, shape: &[usize], data: Vec<u32>) -> PyResult<Py<PyArrayDyn<u32>>> {
+    let arr = numpy::ndarray::ArrayD::from_shape_vec(shape.to_vec(), data)
+        .map_err(|e| PyValueError::new_err(format!("reshape error: {e}")))?;
+    Ok(arr.into_pyarray(py).unbind())
+}
+
+/// Pre-uploaded GPU hook program for zero-upload reuse across decode steps.
+#[pyclass(name = "PreparedHookProgram")]
+#[derive(Clone)]
+pub struct PyPreparedHookProgram {
+    inner: PreparedHookProgram,
+}
+
+#[pymethods]
+impl PyPreparedHookProgram {
+    #[getter]
+    fn num_preloaded_buffers(&self) -> usize {
+        self.inner.num_preloaded_buffers()
+    }
+}
+
+/// GPU-resident Sparse Autoencoder weights (ReLU or JumpReLU).
+#[pyclass(name = "Sae")]
+pub struct PySae {
+    inner: SaeWeights,
+}
+
+#[pymethods]
+impl PySae {
+    #[getter]
+    fn d_model(&self) -> usize {
+        self.inner.d_model()
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features()
+    }
 }
 
 /// Opaque GPU-resident activation handle returned by `cache_to_gpu` hooks and passable to `patch_gpu`.
@@ -504,9 +544,20 @@ fn parse_input_ids(obj: &Bound<'_, PyAny>) -> PyResult<(usize, Vec<u32>)> {
 #[pymethods]
 impl PyModel {
     #[staticmethod]
-    fn load(checkpoint_dir: &str) -> PyResult<Self> {
+    #[pyo3(signature = (checkpoint_dir, weight_dtype="f32"))]
+    fn load(checkpoint_dir: &str, weight_dtype: &str) -> PyResult<Self> {
+        let dtype = match weight_dtype {
+            "f32" => WeightDtype::F32,
+            "f16" => WeightDtype::F16,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown weight_dtype '{other}' (expected 'f32' or 'f16')"
+                )));
+            }
+        };
         let ctx = GpuContext::new_blocking().map_err(to_py_err)?;
-        let inner = LoadedModel::load_dir(ctx, checkpoint_dir).map_err(to_py_err)?;
+        let inner =
+            LoadedModel::load_dir_with_dtype(ctx, checkpoint_dir, dtype).map_err(to_py_err)?;
         Ok(Self { inner })
     }
 
@@ -564,19 +615,519 @@ impl PyModel {
         py: Python<'py>,
         input_ids: &Bound<'py, PyAny>,
         session: Option<&mut PySession>,
-        hooks: Option<&PyHookProgram>,
+        hooks: Option<&Bound<'py, PyAny>>,
         return_logits: bool,
     ) -> PyResult<PyForwardOutput> {
         let (batch, ids) = parse_input_ids(input_ids)?;
-        let empty = HookProgram::new();
-        let prog = hooks.map(|h| &h.inner).unwrap_or(&empty);
         let sess = session.map(|s| &mut s.inner);
 
-        let out = self
-            .inner
-            .forward_blocking(&ids, batch, sess, prog)
-            .map_err(to_py_err)?;
+        let out = match hooks {
+            None => {
+                let empty = HookProgram::new();
+                self.inner
+                    .forward_blocking(&ids, batch, sess, &empty)
+                    .map_err(to_py_err)?
+            }
+            Some(obj) if obj.is_none() => {
+                let empty = HookProgram::new();
+                self.inner
+                    .forward_blocking(&ids, batch, sess, &empty)
+                    .map_err(to_py_err)?
+            }
+            Some(obj) => {
+                if let Ok(prep) = obj.extract::<PyRef<'_, PyPreparedHookProgram>>() {
+                    self.inner
+                        .forward_prepared_blocking(&ids, batch, sess, &prep.inner)
+                        .map_err(to_py_err)?
+                        .0
+                } else if let Ok(prog) = obj.extract::<PyRef<'_, PyHookProgram>>() {
+                    self.inner
+                        .forward_blocking(&ids, batch, sess, &prog.inner)
+                        .map_err(to_py_err)?
+                } else {
+                    return Err(PyValueError::new_err(
+                        "hooks must be HookProgram, PreparedHookProgram, or None",
+                    ));
+                }
+            }
+        };
 
+        self.wrap_forward_output(py, out, return_logits)
+    }
+
+    fn prepare_hooks(&self, hooks: &PyHookProgram) -> PyResult<PyPreparedHookProgram> {
+        let inner = self.inner.prepare_hooks(&hooks.inner).map_err(to_py_err)?;
+        Ok(PyPreparedHookProgram { inner })
+    }
+
+    #[pyo3(signature = (input_ids, prepared, session=None, return_logits=true))]
+    fn forward_prepared<'py>(
+        &self,
+        py: Python<'py>,
+        input_ids: &Bound<'py, PyAny>,
+        prepared: &PyPreparedHookProgram,
+        session: Option<&mut PySession>,
+        return_logits: bool,
+    ) -> PyResult<(PyForwardOutput, usize)> {
+        let (batch, ids) = parse_input_ids(input_ids)?;
+        let sess = session.map(|s| &mut s.inner);
+        let (out, uploads) = self
+            .inner
+            .forward_prepared_blocking(&ids, batch, sess, &prepared.inner)
+            .map_err(to_py_err)?;
+        Ok((self.wrap_forward_output(py, out, return_logits)?, uploads))
+    }
+
+    #[pyo3(signature = (prompt_ids, max_new_tokens, hooks=None))]
+    fn generate_greedy(
+        &self,
+        prompt_ids: &Bound<'_, PyAny>,
+        max_new_tokens: usize,
+        hooks: Option<&PyHookProgram>,
+    ) -> PyResult<Vec<u32>> {
+        let (batch, ids) = parse_input_ids(prompt_ids)?;
+        if batch != 1 {
+            return Err(PyValueError::new_err(
+                "generate_greedy currently expects batch_size == 1",
+            ));
+        }
+        let empty = HookProgram::new();
+        let prog = hooks.map(|h| &h.inner).unwrap_or(&empty);
+        self.inner
+            .generate_greedy_blocking(&ids, max_new_tokens, prog)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (vectors, lens_matrix=None, top_k=10, probe_token_ids=None))]
+    fn lens_read<'py>(
+        &self,
+        py: Python<'py>,
+        vectors: &Bound<'py, PyAny>,
+        lens_matrix: Option<&Bound<'py, PyAny>>,
+        top_k: usize,
+        probe_token_ids: Option<Vec<u32>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (v_shape, v_data) = extract_f32_array(vectors)?;
+        let d = self.inner.info().hidden_size;
+        let n_rows = match v_shape.as_slice() {
+            [dim] if *dim == d => 1,
+            [n, dim] if *dim == d => *n,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "vectors must have shape [d] or [N, d] with d={d}, got {v_shape:?}"
+                )));
+            }
+        };
+        let mat_data = match lens_matrix {
+            Some(m) if !m.is_none() => Some(extract_f32_array(m)?.1),
+            _ => None,
+        };
+        let probes = probe_token_ids.unwrap_or_default();
+        let res = self
+            .inner
+            .lens_read_blocking(&v_data, n_rows, mat_data.as_deref(), top_k, &probes)
+            .map_err(to_py_err)?;
+        let dict = PyDict::new(py);
+        dict.set_item(
+            "top_ids",
+            vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.top_ids)?,
+        )?;
+        dict.set_item(
+            "top_probs",
+            vec_to_numpy(py, &[res.n_rows, res.top_k], res.top_probs)?,
+        )?;
+        dict.set_item(
+            "probe_probs",
+            vec_to_numpy(py, &[res.n_rows, probes.len()], res.probe_probs)?,
+        )?;
+        dict.set_item("logsumexp", vec_to_numpy(py, &[res.n_rows], res.logsumexp)?)?;
+        Ok(dict)
+    }
+
+    #[pyo3(signature = (vectors, mean_e, k_matrix=None, neutral_mean=None, cov_e=None, var_u=None, mask_ids=None, top_k=10, probe_token_ids=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn s_lens_footprint<'py>(
+        &self,
+        py: Python<'py>,
+        vectors: &Bound<'py, PyAny>,
+        mean_e: &Bound<'py, PyAny>,
+        k_matrix: Option<&Bound<'py, PyAny>>,
+        neutral_mean: Option<&Bound<'py, PyAny>>,
+        cov_e: Option<&Bound<'py, PyAny>>,
+        var_u: Option<&Bound<'py, PyAny>>,
+        mask_ids: Option<Vec<u32>>,
+        top_k: usize,
+        probe_token_ids: Option<Vec<u32>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (v_shape, v_data) = extract_f32_array(vectors)?;
+        let d = self.inner.info().hidden_size;
+        let n_rows = match v_shape.as_slice() {
+            [dim] if *dim == d => 1,
+            [n, dim] if *dim == d => *n,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "vectors must have shape [d] or [N, d] with d={d}, got {v_shape:?}"
+                )));
+            }
+        };
+        let (_, me_data) = extract_f32_array(mean_e)?;
+        let km = match k_matrix {
+            Some(m) if !m.is_none() => Some(extract_f32_array(m)?.1),
+            _ => None,
+        };
+        let nm = match neutral_mean {
+            Some(m) if !m.is_none() => Some(extract_f32_array(m)?.1),
+            _ => None,
+        };
+        let ce = match cov_e {
+            Some(m) if !m.is_none() => Some(extract_f32_array(m)?.1),
+            _ => None,
+        };
+        let vu = match var_u {
+            Some(m) if !m.is_none() => Some(extract_f32_array(m)?.1),
+            _ => None,
+        };
+        let masks = mask_ids.unwrap_or_default();
+        let probes = probe_token_ids.unwrap_or_default();
+        let res = self
+            .inner
+            .s_lens_footprint_blocking(
+                &v_data,
+                n_rows,
+                km.as_deref(),
+                nm.as_deref(),
+                &me_data,
+                ce.as_deref(),
+                vu.as_deref(),
+                &masks,
+                top_k,
+                &probes,
+            )
+            .map_err(to_py_err)?;
+        let dict = PyDict::new(py);
+        dict.set_item(
+            "top_ids",
+            vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.top_ids)?,
+        )?;
+        dict.set_item(
+            "top_scores",
+            vec_to_numpy(py, &[res.n_rows, res.top_k], res.top_scores)?,
+        )?;
+        dict.set_item(
+            "probe_scores",
+            vec_to_numpy(py, &[res.n_rows, probes.len()], res.probe_scores)?,
+        )?;
+        Ok(dict)
+    }
+
+    #[pyo3(signature = (w_enc, b_enc, w_dec, b_dec=None, threshold=None, max_act=None, subtract_b_dec=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_sae(
+        &self,
+        w_enc: &Bound<'_, PyAny>,
+        b_enc: &Bound<'_, PyAny>,
+        w_dec: &Bound<'_, PyAny>,
+        b_dec: Option<&Bound<'_, PyAny>>,
+        threshold: Option<&Bound<'_, PyAny>>,
+        max_act: Option<&Bound<'_, PyAny>>,
+        subtract_b_dec: bool,
+    ) -> PyResult<PySae> {
+        let (we_shape, we_data) = extract_f32_array(w_enc)?;
+        if we_shape.len() != 2 {
+            return Err(PyValueError::new_err("w_enc must be 2D [n_features, d_model]"));
+        }
+        let (n_features, d_model) = (we_shape[0], we_shape[1]);
+        let (_, be_data) = extract_f32_array(b_enc)?;
+        let (_, wd_data) = extract_f32_array(w_dec)?;
+        let bd = match b_dec {
+            Some(x) if !x.is_none() => Some(extract_f32_array(x)?.1),
+            _ => None,
+        };
+        let th = match threshold {
+            Some(x) if !x.is_none() => Some(extract_f32_array(x)?.1),
+            _ => None,
+        };
+        let ma = match max_act {
+            Some(x) if !x.is_none() => Some(extract_f32_array(x)?.1),
+            _ => None,
+        };
+        let inner = SaeWeights::from_f32(
+            self.inner.ctx(),
+            d_model,
+            n_features,
+            &we_data,
+            &be_data,
+            &wd_data,
+            bd.as_deref(),
+            th.as_deref(),
+            ma.as_deref(),
+            subtract_b_dec,
+        )
+        .map_err(to_py_err)?;
+        Ok(PySae { inner })
+    }
+
+    fn sae_encode<'py>(
+        &self,
+        py: Python<'py>,
+        sae: &PySae,
+        x: &Bound<'py, PyAny>,
+    ) -> PyResult<Py<PyArrayDyn<f32>>> {
+        let (shape, data) = extract_f32_array(x)?;
+        let d = sae.inner.d_model();
+        let n_rows = data.len() / d.max(1);
+        let acts = self
+            .inner
+            .sae_encode_blocking(&sae.inner, &data, n_rows)
+            .map_err(to_py_err)?;
+        let mut out_shape = shape;
+        if let Some(last) = out_shape.last_mut() {
+            *last = sae.inner.n_features();
+        }
+        vec_to_numpy(py, &out_shape, acts)
+    }
+
+    fn sae_encode_topk<'py>(
+        &self,
+        py: Python<'py>,
+        sae: &PySae,
+        x: &Bound<'py, PyAny>,
+        top_k: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (_, data) = extract_f32_array(x)?;
+        let d = sae.inner.d_model();
+        let n_rows = data.len() / d.max(1);
+        let res = self
+            .inner
+            .sae_encode_topk_blocking(&sae.inner, &data, n_rows, top_k)
+            .map_err(to_py_err)?;
+        let dict = PyDict::new(py);
+        dict.set_item("ids", vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.ids)?)?;
+        dict.set_item("acts", vec_to_numpy(py, &[res.n_rows, res.top_k], res.acts)?)?;
+        Ok(dict)
+    }
+
+    fn sae_decode<'py>(
+        &self,
+        py: Python<'py>,
+        sae: &PySae,
+        acts: &Bound<'py, PyAny>,
+    ) -> PyResult<Py<PyArrayDyn<f32>>> {
+        let (shape, data) = extract_f32_array(acts)?;
+        let f = sae.inner.n_features();
+        let n_rows = data.len() / f.max(1);
+        let recon = self
+            .inner
+            .sae_decode_blocking(&sae.inner, &data, n_rows)
+            .map_err(to_py_err)?;
+        let mut out_shape = shape;
+        if let Some(last) = out_shape.last_mut() {
+            *last = sae.inner.d_model();
+        }
+        vec_to_numpy(py, &out_shape, recon)
+    }
+
+    #[pyo3(signature = (acts, scale_pos, scale_neg=None, top_k=16))]
+    fn top_units<'py>(
+        &self,
+        py: Python<'py>,
+        acts: &Bound<'py, PyAny>,
+        scale_pos: &Bound<'py, PyAny>,
+        scale_neg: Option<&Bound<'py, PyAny>>,
+        top_k: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (a_shape, a_data) = extract_f32_array(acts)?;
+        let (_, sp_data) = extract_f32_array(scale_pos)?;
+        let sn_data = match scale_neg {
+            Some(x) if !x.is_none() => Some(extract_f32_array(x)?.1),
+            _ => None,
+        };
+        let n_units = sp_data.len();
+        if a_shape.last().copied().unwrap_or(0) != n_units {
+            return Err(PyValueError::new_err(format!(
+                "acts trailing dim {:?} != scale_pos len {n_units}",
+                a_shape.last()
+            )));
+        }
+        let n_rows = a_data.len() / n_units.max(1);
+        let res = self
+            .inner
+            .top_units_blocking(&a_data, n_rows, &sp_data, sn_data.as_deref(), top_k)
+            .map_err(to_py_err)?;
+        let dict = PyDict::new(py);
+        dict.set_item("pos_ids", vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.pos_ids)?)?;
+        dict.set_item("pos_scores", vec_to_numpy(py, &[res.n_rows, res.top_k], res.pos_scores)?)?;
+        dict.set_item("pos_raw", vec_to_numpy(py, &[res.n_rows, res.top_k], res.pos_raw)?)?;
+        dict.set_item("neg_ids", vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.neg_ids)?)?;
+        dict.set_item("neg_scores", vec_to_numpy(py, &[res.n_rows, res.top_k], res.neg_scores)?)?;
+        dict.set_item("neg_raw", vec_to_numpy(py, &[res.n_rows, res.top_k], res.neg_raw)?)?;
+        Ok(dict)
+    }
+
+    #[pyo3(signature = (input_ids, layer, heads=None, positions=None, session=None))]
+    fn attn_rows<'py>(
+        &self,
+        py: Python<'py>,
+        input_ids: &Bound<'py, PyAny>,
+        layer: usize,
+        heads: Option<Vec<u32>>,
+        positions: Option<Vec<u32>>,
+        session: Option<&mut PySession>,
+    ) -> PyResult<Py<PyArrayDyn<f32>>> {
+        let (batch, ids) = parse_input_ids(input_ids)?;
+        let sess = session.map(|s| &mut s.inner);
+        let h = heads.unwrap_or_default();
+        let p = positions.unwrap_or_default();
+        let (shape, data) = self
+            .inner
+            .read_attn_rows_blocking(&ids, batch, sess, layer, &h, &p)
+            .map_err(to_py_err)?;
+        vec_to_numpy(py, &shape, data)
+    }
+
+    fn embed_rows<'py>(
+        &self,
+        py: Python<'py>,
+        token_ids: Vec<u32>,
+    ) -> PyResult<Py<PyArrayDyn<f32>>> {
+        let d = self.inner.info().hidden_size;
+        let n = token_ids.len();
+        let data = self
+            .inner
+            .embed_rows_blocking(&token_ids)
+            .map_err(to_py_err)?;
+        vec_to_numpy(py, &[n, d], data)
+    }
+
+    fn unembed_rows<'py>(
+        &self,
+        py: Python<'py>,
+        token_ids: Vec<u32>,
+    ) -> PyResult<Py<PyArrayDyn<f32>>> {
+        let d = self.inner.info().hidden_size;
+        let n = token_ids.len();
+        let data = self
+            .inner
+            .unembed_rows_blocking(&token_ids)
+            .map_err(to_py_err)?;
+        vec_to_numpy(py, &[n, d], data)
+    }
+
+    fn neuron_weights<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        neuron_ids: Vec<u32>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let n = neuron_ids.len();
+        let w = self
+            .inner
+            .neuron_weights_blocking(layer, &neuron_ids)
+            .map_err(to_py_err)?;
+        let dict = PyDict::new(py);
+        if let Some(g) = w.gate {
+            dict.set_item("gate", vec_to_numpy(py, &[n, w.d_model], g)?)?;
+        } else {
+            dict.set_item("gate", py.None())?;
+        }
+        dict.set_item("up", vec_to_numpy(py, &[n, w.d_model], w.up)?)?;
+        dict.set_item("down", vec_to_numpy(py, &[n, w.d_model], w.down)?)?;
+        Ok(dict)
+    }
+
+    fn head_weights<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        head_ids: Vec<u32>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let n = head_ids.len();
+        let w = self
+            .inner
+            .head_weights_blocking(layer, &head_ids)
+            .map_err(to_py_err)?;
+        let dict = PyDict::new(py);
+        dict.set_item("q", vec_to_numpy(py, &[n, w.head_dim, w.d_model], w.q)?)?;
+        dict.set_item("k", vec_to_numpy(py, &[n, w.head_dim, w.d_model], w.k)?)?;
+        dict.set_item("v", vec_to_numpy(py, &[n, w.head_dim, w.d_model], w.v)?)?;
+        dict.set_item("o", vec_to_numpy(py, &[n, w.head_dim, w.d_model], w.o)?)?;
+        Ok(dict)
+    }
+
+    #[pyo3(signature = (input_ids, session=None, hooks=None, temperature=1.0, top_k=64, top_p=1.0, seed=0, return_top_k=8))]
+    #[allow(clippy::too_many_arguments)]
+    fn sample_next<'py>(
+        &self,
+        py: Python<'py>,
+        input_ids: &Bound<'py, PyAny>,
+        session: Option<&mut PySession>,
+        hooks: Option<&Bound<'py, PyAny>>,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        return_top_k: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (batch, ids) = parse_input_ids(input_ids)?;
+        if batch != 1 {
+            return Err(PyValueError::new_err("sample_next expects batch_size == 1"));
+        }
+        let sess = session.map(|s| &mut s.inner);
+        let params = SampleParams {
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            return_top_k,
+        };
+        let empty = HookProgram::new();
+        let (sample, out) = match hooks {
+            None => self
+                .inner
+                .sample_next_blocking(&ids, sess, &empty, None, params)
+                .map_err(to_py_err)?,
+            Some(obj) if obj.is_none() => self
+                .inner
+                .sample_next_blocking(&ids, sess, &empty, None, params)
+                .map_err(to_py_err)?,
+            Some(obj) => {
+                if let Ok(prep) = obj.extract::<PyRef<'_, PyPreparedHookProgram>>() {
+                    self.inner
+                        .sample_next_blocking(&ids, sess, &empty, Some(&prep.inner), params)
+                        .map_err(to_py_err)?
+                } else if let Ok(prog) = obj.extract::<PyRef<'_, PyHookProgram>>() {
+                    self.inner
+                        .sample_next_blocking(&ids, sess, &prog.inner, None, params)
+                        .map_err(to_py_err)?
+                } else {
+                    return Err(PyValueError::new_err(
+                        "hooks must be HookProgram, PreparedHookProgram, or None",
+                    ));
+                }
+            }
+        };
+        let reads_dict = PyDict::new(py);
+        for (tag, res) in out.reads {
+            reads_dict.set_item(tag, vec_to_numpy(py, &res.shape, res.data)?)?;
+        }
+        let dict = PyDict::new(py);
+        dict.set_item("token_id", sample.token_id)?;
+        dict.set_item("logprob", sample.logprob)?;
+        dict.set_item("entropy", sample.entropy)?;
+        dict.set_item("top_ids", sample.top_ids)?;
+        dict.set_item("top_probs", sample.top_probs)?;
+        dict.set_item("reads", reads_dict)?;
+        Ok(dict)
+    }
+}
+
+impl PyModel {
+    fn wrap_forward_output<'py>(
+        &self,
+        py: Python<'py>,
+        out: loupe_core::ForwardOutput,
+        return_logits: bool,
+    ) -> PyResult<PyForwardOutput> {
         let logits = if return_logits {
             let data = out
                 .logits
@@ -613,26 +1164,6 @@ impl PyModel {
             gpu_cache: gpu_cache_dict.unbind(),
         })
     }
-
-    #[pyo3(signature = (prompt_ids, max_new_tokens, hooks=None))]
-    fn generate_greedy(
-        &self,
-        prompt_ids: &Bound<'_, PyAny>,
-        max_new_tokens: usize,
-        hooks: Option<&PyHookProgram>,
-    ) -> PyResult<Vec<u32>> {
-        let (batch, ids) = parse_input_ids(prompt_ids)?;
-        if batch != 1 {
-            return Err(PyValueError::new_err(
-                "generate_greedy currently expects batch_size == 1",
-            ));
-        }
-        let empty = HookProgram::new();
-        let prog = hooks.map(|h| &h.inner).unwrap_or(&empty);
-        self.inner
-            .generate_greedy_blocking(&ids, max_new_tokens, prog)
-            .map_err(to_py_err)
-    }
 }
 
 #[pymodule]
@@ -640,6 +1171,8 @@ fn loupe_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyModel>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyHookProgram>()?;
+    m.add_class::<PyPreparedHookProgram>()?;
+    m.add_class::<PySae>()?;
     m.add_class::<PyForwardOutput>()?;
     m.add_class::<PyGpuTensor>()?;
     Ok(())

@@ -305,3 +305,32 @@ pub struct ForwardOutput {
     pub reads: HashMap<String, ReadResult>,
     pub gpu_cache: HashMap<String, Tensor>,
 }
+
+/// Pre-uploaded GPU-resident hook program for zero-allocation reuse across decode steps.
+///
+/// Created via `PreparedHookProgram::prepare(ops, &program)` (or `model.prepare_hooks(&program)`).
+/// Uploads all static hook payloads (`Add`, `ProjectOut`, `SetUnits`, `MeanAblateUnits`,
+/// `Patch::HostData`, `CustomWgsl::params`, `ReadSpec::Units`), pre-caches the `[0u32]` single-step
+/// position buffer for decode, and pre-compiles all custom WGSL pipelines.
+#[derive(Clone)]
+pub struct PreparedHookProgram {
+    pub program: HookProgram,
+    /// Pre-uploaded static payload buffers keyed by `(site, action_idx, sub_id)`.
+    pub(crate) buffers: HashMap<(String, usize, u8), Tensor>,
+    /// Pre-uploaded `[0u32]` position buffer reused on every single-token decode step.
+    pub(crate) pos_zero: Tensor,
+}
+
+impl PreparedHookProgram {
+    pub fn program(&self) -> &HookProgram {
+        &self.program
+    }
+
+    pub fn get_buf(&self, site: &str, action_idx: usize, sub_id: u8) -> Option<&Tensor> {
+        self.buffers.get(&(site.to_owned(), action_idx, sub_id))
+    }
+
+    pub fn num_preloaded_buffers(&self) -> usize {
+        self.buffers.len()
+    }
+}

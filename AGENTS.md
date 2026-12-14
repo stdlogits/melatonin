@@ -93,33 +93,44 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
 
 ## Layout
 
-- `DESIGN.md`: engine architecture, WGSL/buffer design, hook API, full site vocabulary across all 11 model families, and phase roadmap.
+- `DESIGN.md`: engine architecture, WGSL/buffer design, hook API, full site vocabulary across all 11 model families, Phase C browser delivery + interpretability ops, and roadmap.
 - `crates/loupe-core/`: pure Rust + `wgpu` engine (native Metal/Vulkan and `wasm32-unknown-unknown`):
-  - `device.rs`, `tensor.rs`, `kernel_cache.rs`, `uniform.rs`, `weights.rs`, `cache.rs`, `hooks.rs`, `site.rs`, `error.rs`
-  - `ops/`: typed GPU ops and WGSL kernels (`shaders.rs`, `shaders_b.rs`, `hook_ops.rs`, `matmul.rs`, `attn.rs`, `norm.rs`, `rope.rs`, `elem.rs`, `embed.rs`, `deltanet.rs`, `moe.rs`)
-  - `model/`: `mod.rs` (`LoadedModel`), `qwen3.rs`, unified `decoder.rs`, plus loaders `qwen3_5.rs`, `qwen3_moe.rs`, `olmo.rs`, `gemma.rs`, `gpt.rs`
+  - `device.rs`, `tensor.rs` (`DType`, `WeightDtype`, F32 & packed F16 `Matrix`), `kernel.rs`, `weights.rs` (`SafetensorsDir`, `InMemorySafetensors`, `PreloadedWeightSource`), `cache.rs`, `hooks.rs` (`HookProgram`, `PreparedHookProgram`), `site.rs`, `error.rs`
+  - `ops/`: typed GPU ops and WGSL kernels (`shaders.rs`, `shaders_b.rs`, `shaders_c.rs`, `hook_ops.rs`, `interp.rs`, `matmul.rs`, `attn.rs`, `norm.rs`, `rope.rs`, `elem.rs`, `embed.rs`, `deltanet.rs`, `moe.rs`)
+  - `model/`: `mod.rs` (`LoadedModel` + C2 ops), `qwen3.rs`, unified `decoder.rs`, plus loaders `qwen3_5.rs`, `qwen3_moe.rs`, `olmo.rs`, `gemma.rs`, `gpt.rs`
 - `crates/loupe-py/`: `pyo3` native Python extension (`loupe_native`), built into `python/build/` (gitignored).
-- `python/loupe/`: thin Python wrapper (`Model`, `Session`, `HookProgram`, `ForwardOutput`).
-- `scripts/`: `build_py.sh` (builds `python/build/loupe_native.so`) and `make_fixtures.py` (generates deterministic tiny random checkpoints into `fixtures/`, gitignored).
-- `tests/`: live parity suite against HF `transformers` and `neuron-lens` (`_parity_helpers.py`, `test_qwen3_parity.py`, `test_qwen3_5_parity.py`, `test_olmo_parity.py`, `test_moe_parity.py`, `test_gemma_parity.py`, `test_gpt_parity.py`).
+- `crates/loupe-wasm/`: `wasm-bindgen` browser crate exposing `WasmGpuContext`, `WasmWeightBuilder`, `WasmModel`, `WasmSession`, `WasmPreparedHookProgram`, and `WasmSae`.
+- `js/src/`: TypeScript API for `@stdlogits/loupe` (`index.ts`, `weights.ts` with `WeightSource` / `HttpRangeWeightSource` / `InMemoryWeightSource`, `tokenizer.ts` zero-dep HF `tokenizer.json` BPE tokenizer).
+- `dist/`: committed compiled JS, `.d.ts`, and `dist/wasm/loupe_wasm_bg.wasm` for tag-pinned npm installs (`github:stdlogits/loupe#vX.Y.Z`, Ledger pattern).
+- `python/loupe/`: thin Python wrapper (`Model`, `Session`, `HookProgram`, `PreparedHookProgram`, `Sae`, `ForwardOutput`, `GpuTensor`).
+- `scripts/`: `build_py.sh` (builds `python/build/loupe_native.so`), `build_wasm.sh` (builds `dist/`), `check_wasm_dist.sh` (verifies committed `dist/` is current), and `make_fixtures.py` (generates deterministic tiny random checkpoints into `fixtures/`, gitignored).
+- `tests/`: live parity suite against HF `transformers` and `neuron-lens` (`_parity_helpers.py`, `test_qwen3_parity.py`, `test_qwen3_5_parity.py`, `test_olmo_parity.py`, `test_moe_parity.py`, `test_gemma_parity.py`, `test_gpt_parity.py`, `test_interp_ops_parity.py`) plus `browser_smoke.mjs` (headless Chromium WebGPU smoke test vs native `loupe`).
 
 ## Commands
 
-When running inside a sandbox where `~/.cargo` is read-only, prefix cargo commands with `export CARGO_HOME=$PWD/.cargo-home`.
+When running inside a sandbox where `~/.cargo` or `~/.npm` is read-only, prefix cargo with `export CARGO_HOME=$PWD/.cargo-home` and npm with `export npm_config_cache=$PWD/.npm-cache`.
 
 ```bash
-# Rust checks (lint, unit tests, browser wasm32 target)
+# Rust checks (lint, GPU unit tests, browser wasm32 targets)
 PYO3_PYTHON=/Users/a9lim/.venv/bin/python cargo clippy --workspace -- -D warnings
 cargo test -p loupe-core
 cargo check -p loupe-core --target wasm32-unknown-unknown
+cargo check -p loupe-wasm --target wasm32-unknown-unknown
 
 # Build the Python extension into python/build/loupe_native.so
 ./scripts/build_py.sh
 
+# Build @stdlogits/loupe JS + wasm into dist/ and verify freshness
+./scripts/build_wasm.sh
+./scripts/check_wasm_dist.sh
+
 # Generate tiny random parity fixtures into fixtures/ (offline)
 HF_HUB_OFFLINE=1 /Users/a9lim/.venv/bin/python scripts/make_fixtures.py
 
-# Run the full live HF + neuron-lens parity suite (offline)
+# Run the full live HF + neuron-lens + C2 op parity suite (offline)
 HF_HUB_OFFLINE=1 PYTHONPATH=python:python/build:/Users/a9lim/Work/neuron-lens:tests \
   /Users/a9lim/.venv/bin/pytest -v -s
+
+# Run the headless Chromium WebGPU browser smoke test (f32, packed f16, C2 ops, Tokenizer)
+node tests/browser_smoke.mjs
 ```

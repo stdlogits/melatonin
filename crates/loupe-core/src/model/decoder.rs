@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::cache::{DeltaNetCache, KvCache, LayerCache, Session};
 use crate::device::{GpuContext, UniformArena};
 use crate::error::{LoupeError, Result};
-use crate::hooks::{ForwardOutput, HookProgram, Phase, RunContext};
+use crate::hooks::{ForwardOutput, HookProgram, Phase, PreparedHookProgram, RunContext};
 use crate::model::ModelInfo;
 use crate::ops::hook_ops::HookRunner;
 use crate::ops::norm::RmsNormMode;
@@ -279,6 +279,7 @@ impl DecoderModel {
         batch_size: usize,
         session: Option<&mut Session>,
         hooks: &'a HookProgram,
+        prepared: Option<&'a PreparedHookProgram>,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformArena,
     ) -> Result<(Tensor, HookRunner<'a>)> {
@@ -335,11 +336,18 @@ impl DecoderModel {
             input_ids,
         )?;
 
-        let mut runner = HookRunner::new(&self.ops, hooks, run_ctx, None);
+        let mut runner = if let Some(prep) = prepared {
+            HookRunner::with_prepared(&self.ops, prep, run_ctx, None)
+        } else {
+            HookRunner::new(&self.ops, hooks, run_ctx, None)
+        };
 
-        let (logits, pending_reads, gpu_cache) = {
-            let mut local_runner =
-                HookRunner::new(&self.ops, hooks, run_ctx, Some(&active_session.state_bank));
+        let (logits, pending_reads, gpu_cache, payload_uploads) = {
+            let mut local_runner = if let Some(prep) = prepared {
+                HookRunner::with_prepared(&self.ops, prep, run_ctx, Some(&active_session.state_bank))
+            } else {
+                HookRunner::new(&self.ops, hooks, run_ctx, Some(&active_session.state_bank))
+            };
 
             // Embeddings
             let mut x = self.ops.embed(
@@ -563,7 +571,12 @@ impl DecoderModel {
             }
             local_runner.visit("logits", &logits, encoder, uniforms)?;
 
-            (logits, local_runner.pending_reads, local_runner.gpu_cache)
+            (
+                logits,
+                local_runner.pending_reads,
+                local_runner.gpu_cache,
+                local_runner.payload_uploads,
+            )
         };
 
         active_session.pos = total_kv;
@@ -572,6 +585,7 @@ impl DecoderModel {
         }
         runner.pending_reads = pending_reads;
         runner.gpu_cache = gpu_cache;
+        runner.payload_uploads = payload_uploads;
         Ok((logits, runner))
     }
 
@@ -1124,8 +1138,15 @@ impl DecoderModel {
                     label: Some("decoder-forward"),
                 });
 
-        let (logits, runner) =
-            self.encode_forward(input_ids, batch_size, session, hooks, &mut encoder, &mut uniforms)?;
+        let (logits, runner) = self.encode_forward(
+            input_ids,
+            batch_size,
+            session,
+            hooks,
+            None,
+            &mut encoder,
+            &mut uniforms,
+        )?;
 
         uniforms.upload();
         self.ops.ctx.queue.submit([encoder.finish()]);
@@ -1136,6 +1157,47 @@ impl DecoderModel {
             reads,
             gpu_cache,
         })
+    }
+
+    pub async fn forward_prepared_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        prepared: &PreparedHookProgram,
+    ) -> Result<(ForwardOutput, usize)> {
+        let mut uniforms = self.ops.new_uniform_arena();
+        let mut encoder =
+            self.ops
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("decoder-forward-prepared"),
+                });
+
+        let (logits, runner) = self.encode_forward(
+            input_ids,
+            batch_size,
+            session,
+            prepared.program(),
+            Some(prepared),
+            &mut encoder,
+            &mut uniforms,
+        )?;
+        let uploads = runner.payload_uploads;
+
+        uniforms.upload();
+        self.ops.ctx.queue.submit([encoder.finish()]);
+
+        let (reads, gpu_cache) = runner.finish_reads_async().await?;
+        Ok((
+            ForwardOutput {
+                logits,
+                reads,
+                gpu_cache,
+            },
+            uploads,
+        ))
     }
 
     pub async fn generate_greedy_async(
@@ -1156,6 +1218,7 @@ impl DecoderModel {
         let mut uniforms = self.ops.new_uniform_arena();
         let mut generated = Vec::with_capacity(max_new_tokens);
 
+        let prepared = PreparedHookProgram::prepare(&self.ops, hooks)?;
         let mut next_input: Vec<u32> = prompt_ids.to_vec();
         for _ in 0..max_new_tokens {
             uniforms.reset();
@@ -1170,7 +1233,8 @@ impl DecoderModel {
                 &next_input,
                 1,
                 Some(&mut session),
-                hooks,
+                prepared.program(),
+                Some(&prepared),
                 &mut encoder,
                 &mut uniforms,
             )?;

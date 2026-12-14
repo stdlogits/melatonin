@@ -1,7 +1,7 @@
 /**
  * `@stdlogits/loupe` — WebGPU interpretability engine for browser & native.
  */
-import { WasmGpuContext, WasmSession } from "./wasm/loupe_wasm.js";
+import { WasmGpuContext, WasmModel, WasmPreparedHookProgram, WasmSae, WasmSession } from "./wasm/loupe_wasm.js";
 import { HttpRangeWeightSource, InMemoryWeightSource, LoadProgress, WeightSource, streamWeightsToBuilder } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamWeightsToBuilder, };
@@ -55,7 +55,69 @@ export interface LoadModelOptions {
 export interface ForwardOptions {
     batchSize?: number;
     session?: LoupeSession;
-    hooks?: HookProgram;
+    hooks?: HookProgram | PreparedHookProgram;
+}
+export interface LensReadResult {
+    nRows: number;
+    topK: number;
+    topIds: Uint32Array;
+    topProbs: Float32Array;
+    probeProbs: Float32Array;
+    logsumexp: Float32Array;
+}
+export interface FootprintReadResult {
+    nRows: number;
+    topK: number;
+    topIds: Uint32Array;
+    topScores: Float32Array;
+    probeScores: Float32Array;
+}
+export interface SaeTopKResult {
+    nRows: number;
+    topK: number;
+    ids: Uint32Array;
+    acts: Float32Array;
+}
+export interface TopUnitsResult {
+    nRows: number;
+    topK: number;
+    posIds: Uint32Array;
+    posScores: Float32Array;
+    posRaw: Float32Array;
+    negIds: Uint32Array;
+    negScores: Float32Array;
+    negRaw: Float32Array;
+}
+export interface NeuronWeights {
+    dModel: number;
+    gate: Float32Array | null;
+    up: Float32Array;
+    down: Float32Array;
+}
+export interface HeadWeights {
+    headDim: number;
+    dModel: number;
+    q: Float32Array;
+    k: Float32Array;
+    v: Float32Array;
+    o: Float32Array;
+}
+export interface SampleOptions {
+    session?: LoupeSession;
+    hooks?: HookProgram | PreparedHookProgram;
+    temperature?: number;
+    topK?: number;
+    topP?: number;
+    seed?: number;
+    returnTopK?: number;
+}
+export interface SampleResult {
+    tokenId: number;
+    logprob: number;
+    entropy: number;
+    topIds: Uint32Array;
+    topProbs: Float32Array;
+    reads: Record<string, TensorRead>;
 }
 /** Initialize the wasm module and request a WebGPU adapter & device. */
 export declare function initLoupe(wasmModuleOrUrl?: URL | string | BufferSource): Promise<LoupeContext>;
@@ -134,6 +196,25 @@ export declare class HookProgram {
         buffers: Float32Array[];
     };
 }
+export declare class PreparedHookProgram {
+    /** @internal */
+    readonly _inner: WasmPreparedHookProgram;
+    constructor(inner: WasmPreparedHookProgram);
+    get numPreloadedBuffers(): number;
+    free(): void;
+}
+export declare class LoupeSae {
+    /** @internal */
+    readonly _inner: WasmSae;
+    private readonly model;
+    constructor(model: WasmModel, inner: WasmSae);
+    get dModel(): number;
+    get nFeatures(): number;
+    encode(x: Float32Array | number[], nRows?: number): Promise<Float32Array>;
+    encodeTopK(x: Float32Array | number[], topK: number, nRows?: number): Promise<SaeTopKResult>;
+    decode(acts: Float32Array | number[], nRows?: number): Promise<Float32Array>;
+    free(): void;
+}
 export declare class LoupeSession {
     /** @internal */
     readonly _inner: WasmSession;
@@ -162,7 +243,50 @@ export declare class LoupeModel {
     siteNames(): string[];
     sites(): SiteDescriptor[];
     newSession(maxSeq: number): LoupeSession;
+    prepareHooks(hooks: HookProgram): PreparedHookProgram;
     forward(tokens: number[] | Uint32Array, options?: ForwardOptions): Promise<ForwardOutput>;
     generateGreedy(prompt: number[] | Uint32Array, maxNewTokens: number, hooks?: HookProgram): Promise<Uint32Array>;
+    lensRead(vectors: Float32Array | number[], opts?: {
+        nRows?: number;
+        lensMatrix?: Float32Array | number[];
+        topK?: number;
+        probeTokenIds?: number[] | Uint32Array;
+    }): Promise<LensReadResult>;
+    sLensFootprint(vectors: Float32Array | number[], meanE: Float32Array | number[], opts?: {
+        nRows?: number;
+        kMatrix?: Float32Array | number[];
+        neutralMean?: Float32Array | number[];
+        covE?: Float32Array | number[];
+        varU?: Float32Array | number[];
+        maskIds?: number[] | Uint32Array;
+        topK?: number;
+        probeTokenIds?: number[] | Uint32Array;
+    }): Promise<FootprintReadResult>;
+    createSae(opts: {
+        dModel: number;
+        nFeatures: number;
+        wEnc: Float32Array | number[];
+        bEnc: Float32Array | number[];
+        wDec: Float32Array | number[];
+        bDec?: Float32Array | number[];
+        threshold?: Float32Array | number[];
+        maxAct?: Float32Array | number[];
+        subtractBDec?: boolean;
+    }): LoupeSae;
+    topUnits(acts: Float32Array | number[], scalePos: Float32Array | number[], opts?: {
+        nRows?: number;
+        scaleNeg?: Float32Array | number[];
+        topK?: number;
+    }): Promise<TopUnitsResult>;
+    attnRows(tokens: number[] | Uint32Array, layer: number, opts?: {
+        batchSize?: number;
+        heads?: number[];
+        positions?: number[];
+    }): Promise<TensorRead>;
+    embedRows(tokenIds: number[] | Uint32Array): Promise<Float32Array>;
+    unembedRows(tokenIds: number[] | Uint32Array): Promise<Float32Array>;
+    neuronWeights(layer: number, neuronIds: number[] | Uint32Array): Promise<NeuronWeights>;
+    headWeights(layer: number, headIds: number[] | Uint32Array): Promise<HeadWeights>;
+    sampleNext(tokens: number[] | Uint32Array, opts?: SampleOptions): Promise<SampleResult>;
     free(): void;
 }

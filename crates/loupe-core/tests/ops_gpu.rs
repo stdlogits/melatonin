@@ -283,3 +283,166 @@ fn test_packed_f16_matmul_and_embed_parity() {
     );
     assert!(err < 1e-5, "f16 embed err={err}");
 }
+
+#[test]
+fn test_c2_prepared_hook_zero_uploads_and_exact_parity() {
+    use loupe_core::ops::hook_ops::HookRunner;
+    use loupe_core::{HookProgram, Phase, PhaseFilter, PositionSpec, PreparedHookProgram, RunContext, WriteOp};
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let ops = Ops::new(ctx.clone());
+    let dim = 32usize;
+    let init: Vec<f32> = (0..dim).map(|i| (i as f32 - 16.0) * 0.1).collect();
+
+    let mut prog = HookProgram::new();
+    prog.write(
+        "s",
+        WriteOp::Add {
+            vector: (0..dim).map(|i| (i as f32) * 0.05).collect(),
+            scale: 1.5,
+        },
+        PositionSpec::Last,
+        PhaseFilter::Any,
+    );
+    prog.write(
+        "s",
+        WriteOp::SetUnits {
+            indices: vec![1, 5, 12],
+            values: vec![-2.0, 3.5, 0.25],
+            unit_width: 1,
+        },
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
+    prog.read_units("s", "u", vec![0, 1, 5, 12, 31], 1, PositionSpec::Last, PhaseFilter::Any);
+
+    let prepared = PreparedHookProgram::prepare(&ops, &prog).unwrap();
+    assert_eq!(prepared.num_preloaded_buffers(), 4);
+
+    let run_ctx = RunContext {
+        batch: 1,
+        seq_len: 1,
+        pos_offset: 7,
+        phase: Phase::Decode,
+        step: 3,
+    };
+
+    // Unprepared
+    let t_unprep = Tensor::from_f32_slice(&ctx, "t0", vec![1, 1, dim], &init).unwrap();
+    let mut u0 = ops.new_uniform_arena();
+    let mut enc0 = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let mut r0 = HookRunner::new(&ops, &prog, run_ctx, None);
+    r0.visit("s", &t_unprep, &mut enc0, &mut u0).unwrap();
+    assert!(r0.payload_uploads > 0);
+    u0.upload();
+    ctx.queue.submit([enc0.finish()]);
+    let (reads0, _) = pollster::block_on(r0.finish_reads_async()).unwrap();
+
+    // Prepared: MUST perform zero host-to-GPU payload uploads on decode!
+    let t_prep = Tensor::from_f32_slice(&ctx, "t1", vec![1, 1, dim], &init).unwrap();
+    let mut u1 = ops.new_uniform_arena();
+    let mut enc1 = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let mut r1 = HookRunner::with_prepared(&ops, &prepared, run_ctx, None);
+    r1.visit("s", &t_prep, &mut enc1, &mut u1).unwrap();
+    assert_eq!(r1.payload_uploads, 0, "prepared decode step should upload 0 payload buffers");
+    u1.upload();
+    ctx.queue.submit([enc1.finish()]);
+    let (reads1, _) = pollster::block_on(r1.finish_reads_async()).unwrap();
+
+    assert_eq!(
+        max_abs_diff(&t_unprep.to_vec_f32_blocking(&ctx).unwrap(), &t_prep.to_vec_f32_blocking(&ctx).unwrap()),
+        0.0
+    );
+    assert_eq!(max_abs_diff(&reads0["u"].data, &reads1["u"].data), 0.0);
+}
+
+#[test]
+fn test_c2_sharded_vocab_lens_and_matrix_gather() {
+    use loupe_core::tensor::{MatrixChunk, WeightDtype};
+    use std::sync::Arc;
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let ops = Ops::new(ctx.clone());
+
+    // Build an explicitly 2-shard vocab matrix [160, 19] (odd cols to test f16 packing too)
+    let (v, d) = (160usize, 19usize);
+    let w_data: Vec<f32> = (0..v * d)
+        .map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.0625)
+        .collect();
+    let c0 = Matrix::from_f32(&ctx, "sh0", 96, d, &w_data[..96 * d]).unwrap();
+    let c1 = Matrix::from_f32(&ctx, "sh1", 64, d, &w_data[96 * d..]).unwrap();
+    let sharded = Matrix {
+        rows: v,
+        cols: d,
+        dtype: WeightDtype::F32,
+        chunks: vec![
+            MatrixChunk {
+                buffer: Arc::clone(&c0.chunks[0].buffer),
+                row_start: 0,
+                rows: 96,
+                cols: d,
+            },
+            MatrixChunk {
+                buffer: Arc::clone(&c1.chunks[0].buffer),
+                row_start: 96,
+                rows: 64,
+                cols: d,
+            },
+        ],
+    };
+
+    let x_data: Vec<f32> = (0..2 * d).map(|i| ((i as f32) - 18.0) * 0.1).collect();
+    let x = Tensor::from_f32_slice(&ctx, "x", vec![2, d], &x_data).unwrap();
+    let probes = [0u32, 95, 96, 159];
+    let res = pollster::block_on(ops.vocab_lens_read_async(&x, &sharded, Some(5.0), 40, &probes))
+        .unwrap();
+
+    // CPU exact f64 reference
+    for r in 0..2 {
+        let mut logits = vec![0.0f64; v];
+        for tok in 0..v {
+            let mut s = 0.0f64;
+            for j in 0..d {
+                s += (x_data[r * d + j] as f64) * (w_data[tok * d + j] as f64);
+            }
+            logits[tok] = 5.0 * (s / 5.0).tanh();
+        }
+        let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let sum_e: f64 = logits.iter().map(|&l| (l - max_l).exp()).sum();
+        let lse = max_l + sum_e.ln();
+        assert!((res.logsumexp[r] as f64 - lse).abs() < 1e-5);
+
+        let mut order: Vec<usize> = (0..v).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
+        for k in 0..40 {
+            assert_eq!(res.top_ids[r * 40 + k] as usize, order[k]);
+            let p_ref = (logits[order[k]] - lse).exp();
+            assert!((res.top_probs[r * 40 + k] as f64 - p_ref).abs() < 1e-6);
+        }
+        for (pi, &tok) in probes.iter().enumerate() {
+            let p_ref = (logits[tok as usize] - lse).exp();
+            assert!((res.probe_probs[r * probes.len() + pi] as f64 - p_ref).abs() < 1e-6);
+        }
+    }
+
+    // Matrix row & col gather on both sharded F32 and packed F16 (odd cols = 19)
+    let f16_mat = Matrix::from_f32_as_f16(&ctx, "f16m", v, d, &w_data).unwrap();
+    let row_ids = [0u32, 95, 96, 159];
+    let col_ids = [0u32, 1, 17, 18];
+    let r32 = pollster::block_on(ops.gather_matrix_rows_async(&sharded, &row_ids)).unwrap();
+    let r16 = pollster::block_on(ops.gather_matrix_rows_async(&f16_mat, &row_ids)).unwrap();
+    let c32 = pollster::block_on(ops.gather_matrix_cols_async(&sharded, &col_ids)).unwrap();
+    let c16 = pollster::block_on(ops.gather_matrix_cols_async(&f16_mat, &col_ids)).unwrap();
+    // All w_data values are exact multiples of 1/16 -> exact in f16!
+    assert_eq!(max_abs_diff(&r32, &r16), 0.0);
+    assert_eq!(max_abs_diff(&c32, &c16), 0.0);
+    for (ci, &col) in col_ids.iter().enumerate() {
+        for row in 0..v {
+            assert_eq!(c32[ci * v + row], w_data[row * d + col as usize]);
+        }
+    }
+}

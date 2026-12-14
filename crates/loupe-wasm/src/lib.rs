@@ -4,8 +4,8 @@ use std::sync::Arc;
 use js_sys::{Array, Float32Array, Object, Reflect, Uint32Array, Uint8Array};
 use loupe_core::{
     decode_raw_f16_packed, decode_raw_f32, GpuContext, HookProgram, InMemorySafetensors,
-    LoadedModel, Matrix, PatchSource, PhaseFilter, PositionSpec, PreloadedWeightSource, Session,
-    Tensor, WeightDtype, WriteOp,
+    LoadedModel, Matrix, PatchSource, PhaseFilter, PositionSpec, PreloadedWeightSource,
+    PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, WeightDtype, WriteOp,
 };
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
@@ -522,6 +522,36 @@ fn decode_hook_program(
     Ok(prog)
 }
 
+/// Pre-uploaded GPU hook program for zero-allocation reuse across decode steps.
+#[wasm_bindgen]
+pub struct WasmPreparedHookProgram {
+    inner: PreparedHookProgram,
+}
+
+#[wasm_bindgen]
+impl WasmPreparedHookProgram {
+    pub fn num_preloaded_buffers(&self) -> usize {
+        self.inner.num_preloaded_buffers()
+    }
+}
+
+/// GPU-resident Sparse Autoencoder weights (ReLU or JumpReLU).
+#[wasm_bindgen]
+pub struct WasmSae {
+    inner: SaeWeights,
+}
+
+#[wasm_bindgen]
+impl WasmSae {
+    pub fn d_model(&self) -> usize {
+        self.inner.d_model()
+    }
+
+    pub fn n_features(&self) -> usize {
+        self.inner.n_features()
+    }
+}
+
 /// Loaded WebGPU interpretability model in the browser.
 #[wasm_bindgen]
 pub struct WasmModel {
@@ -688,5 +718,422 @@ impl WasmModel {
             .await
             .map_err(js_err)?;
         Ok(Uint32Array::from(generated.as_slice()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase C2: Prepared hook programs & generic interpretability ops
+    // -------------------------------------------------------------------------
+
+    pub fn prepare_hooks(
+        &self,
+        hooks_json: Option<String>,
+        hook_buffers: Option<Array>,
+    ) -> Result<WasmPreparedHookProgram, JsValue> {
+        let prog = decode_hook_program(hooks_json, hook_buffers, None)?;
+        let inner = self.model.prepare_hooks(&prog).map_err(js_err)?;
+        Ok(WasmPreparedHookProgram { inner })
+    }
+
+    pub async fn forward_prepared(
+        &self,
+        tokens: &[u32],
+        batch_size: usize,
+        prepared: &WasmPreparedHookProgram,
+    ) -> Result<JsValue, JsValue> {
+        let (out, _uploads) = self
+            .model
+            .forward_prepared_async(tokens, batch_size, None, &prepared.inner)
+            .await
+            .map_err(js_err)?;
+        self.build_forward_js(out).await
+    }
+
+    pub async fn forward_prepared_with_session(
+        &self,
+        tokens: &[u32],
+        batch_size: usize,
+        session: &mut WasmSession,
+        prepared: &WasmPreparedHookProgram,
+    ) -> Result<JsValue, JsValue> {
+        let (out, _uploads) = self
+            .model
+            .forward_prepared_async(tokens, batch_size, Some(&mut session.inner), &prepared.inner)
+            .await
+            .map_err(js_err)?;
+        for (slot, tensor) in &out.gpu_cache {
+            session.gpu_cache.insert(slot.clone(), tensor.clone());
+        }
+        self.build_forward_js(out).await
+    }
+
+    pub async fn lens_read(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        lens_matrix: Option<Float32Array>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<JsValue, JsValue> {
+        let mat_vec = lens_matrix.map(|m| m.to_vec());
+        let res = self
+            .model
+            .lens_read_async(vectors, n_rows, mat_vec.as_deref(), top_k, probe_token_ids)
+            .await
+            .map_err(js_err)?;
+        let obj = Object::new();
+        Reflect::set(&obj, &JsValue::from_str("nRows"), &JsValue::from_f64(res.n_rows as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("topK"), &JsValue::from_f64(res.top_k as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("topIds"), &Uint32Array::from(res.top_ids.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("topProbs"), &Float32Array::from(res.top_probs.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("probeProbs"), &Float32Array::from(res.probe_probs.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("logsumexp"), &Float32Array::from(res.logsumexp.as_slice()))?;
+        Ok(obj.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn s_lens_footprint(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        mean_e: &[f32],
+        k_matrix: Option<Float32Array>,
+        neutral_mean: Option<Float32Array>,
+        cov_e: Option<Float32Array>,
+        var_u: Option<Float32Array>,
+        mask_ids: &[u32],
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<JsValue, JsValue> {
+        let km = k_matrix.map(|a| a.to_vec());
+        let nm = neutral_mean.map(|a| a.to_vec());
+        let ce = cov_e.map(|a| a.to_vec());
+        let vu = var_u.map(|a| a.to_vec());
+        let res = self
+            .model
+            .s_lens_footprint_async(
+                vectors,
+                n_rows,
+                km.as_deref(),
+                nm.as_deref(),
+                mean_e,
+                ce.as_deref(),
+                vu.as_deref(),
+                mask_ids,
+                top_k,
+                probe_token_ids,
+            )
+            .await
+            .map_err(js_err)?;
+        let obj = Object::new();
+        Reflect::set(&obj, &JsValue::from_str("nRows"), &JsValue::from_f64(res.n_rows as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("topK"), &JsValue::from_f64(res.top_k as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("topIds"), &Uint32Array::from(res.top_ids.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("topScores"), &Float32Array::from(res.top_scores.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("probeScores"), &Float32Array::from(res.probe_scores.as_slice()))?;
+        Ok(obj.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_sae(
+        &self,
+        d_model: usize,
+        n_features: usize,
+        w_enc: &[f32],
+        b_enc: &[f32],
+        w_dec: &[f32],
+        b_dec: Option<Float32Array>,
+        threshold: Option<Float32Array>,
+        max_act: Option<Float32Array>,
+        subtract_b_dec: bool,
+    ) -> Result<WasmSae, JsValue> {
+        let bd = b_dec.map(|a| a.to_vec());
+        let th = threshold.map(|a| a.to_vec());
+        let ma = max_act.map(|a| a.to_vec());
+        let inner = SaeWeights::from_f32(
+            &self.ctx,
+            d_model,
+            n_features,
+            w_enc,
+            b_enc,
+            w_dec,
+            bd.as_deref(),
+            th.as_deref(),
+            ma.as_deref(),
+            subtract_b_dec,
+        )
+        .map_err(js_err)?;
+        Ok(WasmSae { inner })
+    }
+
+    pub async fn sae_encode(
+        &self,
+        sae: &WasmSae,
+        x: &[f32],
+        n_rows: usize,
+    ) -> Result<Float32Array, JsValue> {
+        let acts = self
+            .model
+            .sae_encode_async(&sae.inner, x, n_rows)
+            .await
+            .map_err(js_err)?;
+        Ok(Float32Array::from(acts.as_slice()))
+    }
+
+    pub async fn sae_encode_topk(
+        &self,
+        sae: &WasmSae,
+        x: &[f32],
+        n_rows: usize,
+        top_k: usize,
+    ) -> Result<JsValue, JsValue> {
+        let res = self
+            .model
+            .sae_encode_topk_async(&sae.inner, x, n_rows, top_k)
+            .await
+            .map_err(js_err)?;
+        let obj = Object::new();
+        Reflect::set(&obj, &JsValue::from_str("nRows"), &JsValue::from_f64(res.n_rows as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("topK"), &JsValue::from_f64(res.top_k as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("ids"), &Uint32Array::from(res.ids.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("acts"), &Float32Array::from(res.acts.as_slice()))?;
+        Ok(obj.into())
+    }
+
+    pub async fn sae_decode(
+        &self,
+        sae: &WasmSae,
+        acts: &[f32],
+        n_rows: usize,
+    ) -> Result<Float32Array, JsValue> {
+        let recon = self
+            .model
+            .sae_decode_async(&sae.inner, acts, n_rows)
+            .await
+            .map_err(js_err)?;
+        Ok(Float32Array::from(recon.as_slice()))
+    }
+
+    pub async fn top_units(
+        &self,
+        acts: &[f32],
+        n_rows: usize,
+        scale_pos: &[f32],
+        scale_neg: Option<Float32Array>,
+        top_k: usize,
+    ) -> Result<JsValue, JsValue> {
+        let sn = scale_neg.map(|a| a.to_vec());
+        let res = self
+            .model
+            .top_units_async(acts, n_rows, scale_pos, sn.as_deref(), top_k)
+            .await
+            .map_err(js_err)?;
+        let obj = Object::new();
+        Reflect::set(&obj, &JsValue::from_str("nRows"), &JsValue::from_f64(res.n_rows as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("topK"), &JsValue::from_f64(res.top_k as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("posIds"), &Uint32Array::from(res.pos_ids.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("posScores"), &Float32Array::from(res.pos_scores.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("posRaw"), &Float32Array::from(res.pos_raw.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("negIds"), &Uint32Array::from(res.neg_ids.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("negScores"), &Float32Array::from(res.neg_scores.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("negRaw"), &Float32Array::from(res.neg_raw.as_slice()))?;
+        Ok(obj.into())
+    }
+
+    pub async fn read_attn_rows(
+        &self,
+        tokens: &[u32],
+        batch_size: usize,
+        layer: usize,
+        heads: &[u32],
+        positions: &[u32],
+    ) -> Result<JsValue, JsValue> {
+        let (shape, data) = self
+            .model
+            .read_attn_rows_async(tokens, batch_size, None, layer, heads, positions)
+            .await
+            .map_err(js_err)?;
+        let obj = Object::new();
+        let sh = Array::new();
+        for d in shape {
+            sh.push(&JsValue::from_f64(d as f64));
+        }
+        Reflect::set(&obj, &JsValue::from_str("shape"), &sh)?;
+        Reflect::set(&obj, &JsValue::from_str("data"), &Float32Array::from(data.as_slice()))?;
+        Ok(obj.into())
+    }
+
+    pub async fn embed_rows(&self, token_ids: &[u32]) -> Result<Float32Array, JsValue> {
+        let data = self.model.embed_rows_async(token_ids).await.map_err(js_err)?;
+        Ok(Float32Array::from(data.as_slice()))
+    }
+
+    pub async fn unembed_rows(&self, token_ids: &[u32]) -> Result<Float32Array, JsValue> {
+        let data = self.model.unembed_rows_async(token_ids).await.map_err(js_err)?;
+        Ok(Float32Array::from(data.as_slice()))
+    }
+
+    pub async fn neuron_weights(
+        &self,
+        layer: usize,
+        neuron_ids: &[u32],
+    ) -> Result<JsValue, JsValue> {
+        let w = self
+            .model
+            .neuron_weights_async(layer, neuron_ids)
+            .await
+            .map_err(js_err)?;
+        let obj = Object::new();
+        Reflect::set(&obj, &JsValue::from_str("dModel"), &JsValue::from_f64(w.d_model as f64))?;
+        match w.gate {
+            Some(g) => Reflect::set(&obj, &JsValue::from_str("gate"), &Float32Array::from(g.as_slice()))?,
+            None => Reflect::set(&obj, &JsValue::from_str("gate"), &JsValue::NULL)?,
+        };
+        Reflect::set(&obj, &JsValue::from_str("up"), &Float32Array::from(w.up.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("down"), &Float32Array::from(w.down.as_slice()))?;
+        Ok(obj.into())
+    }
+
+    pub async fn head_weights(
+        &self,
+        layer: usize,
+        head_ids: &[u32],
+    ) -> Result<JsValue, JsValue> {
+        let w = self
+            .model
+            .head_weights_async(layer, head_ids)
+            .await
+            .map_err(js_err)?;
+        let obj = Object::new();
+        Reflect::set(&obj, &JsValue::from_str("headDim"), &JsValue::from_f64(w.head_dim as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("dModel"), &JsValue::from_f64(w.d_model as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("q"), &Float32Array::from(w.q.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("k"), &Float32Array::from(w.k.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("v"), &Float32Array::from(w.v.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("o"), &Float32Array::from(w.o.as_slice()))?;
+        Ok(obj.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_sample_js(
+        &self,
+        sample: loupe_core::SampleResult,
+        out: loupe_core::ForwardOutput,
+    ) -> Result<JsValue, JsValue> {
+        let obj = Object::new();
+        Reflect::set(&obj, &JsValue::from_str("tokenId"), &JsValue::from_f64(sample.token_id as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("logprob"), &JsValue::from_f64(sample.logprob as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("entropy"), &JsValue::from_f64(sample.entropy as f64))?;
+        Reflect::set(&obj, &JsValue::from_str("topIds"), &Uint32Array::from(sample.top_ids.as_slice()))?;
+        Reflect::set(&obj, &JsValue::from_str("topProbs"), &Float32Array::from(sample.top_probs.as_slice()))?;
+        let reads_obj = Object::new();
+        for (name, r) in out.reads {
+            let entry = Object::new();
+            let shape = Array::new();
+            for &d in &r.shape {
+                shape.push(&JsValue::from_f64(d as f64));
+            }
+            Reflect::set(&entry, &JsValue::from_str("data"), &Float32Array::from(r.data.as_slice()))?;
+            Reflect::set(&entry, &JsValue::from_str("shape"), &shape)?;
+            Reflect::set(&reads_obj, &JsValue::from_str(&name), &entry)?;
+        }
+        Reflect::set(&obj, &JsValue::from_str("reads"), &reads_obj)?;
+        Ok(obj.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sample_next(
+        &self,
+        tokens: &[u32],
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: f64,
+        return_top_k: usize,
+        hooks_json: Option<String>,
+        hook_buffers: Option<Array>,
+    ) -> Result<JsValue, JsValue> {
+        let prog = decode_hook_program(hooks_json, hook_buffers, None)?;
+        let params = SampleParams {
+            temperature,
+            top_k,
+            top_p,
+            seed: seed as u64,
+            return_top_k,
+        };
+        let (sample, out) = self
+            .model
+            .sample_next_async(tokens, None, &prog, None, params)
+            .await
+            .map_err(js_err)?;
+        self.build_sample_js(sample, out).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sample_next_with_session(
+        &self,
+        tokens: &[u32],
+        session: &mut WasmSession,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: f64,
+        return_top_k: usize,
+        hooks_json: Option<String>,
+        hook_buffers: Option<Array>,
+    ) -> Result<JsValue, JsValue> {
+        let prog = decode_hook_program(hooks_json, hook_buffers, Some(&session.gpu_cache))?;
+        let params = SampleParams {
+            temperature,
+            top_k,
+            top_p,
+            seed: seed as u64,
+            return_top_k,
+        };
+        let (sample, out) = self
+            .model
+            .sample_next_async(tokens, Some(&mut session.inner), &prog, None, params)
+            .await
+            .map_err(js_err)?;
+        for (slot, tensor) in &out.gpu_cache {
+            session.gpu_cache.insert(slot.clone(), tensor.clone());
+        }
+        self.build_sample_js(sample, out).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sample_next_prepared_with_session(
+        &self,
+        tokens: &[u32],
+        session: &mut WasmSession,
+        prepared: &WasmPreparedHookProgram,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: f64,
+        return_top_k: usize,
+    ) -> Result<JsValue, JsValue> {
+        let empty = HookProgram::new();
+        let params = SampleParams {
+            temperature,
+            top_k,
+            top_p,
+            seed: seed as u64,
+            return_top_k,
+        };
+        let (sample, out) = self
+            .model
+            .sample_next_async(
+                tokens,
+                Some(&mut session.inner),
+                &empty,
+                Some(&prepared.inner),
+                params,
+            )
+            .await
+            .map_err(js_err)?;
+        for (slot, tensor) in &out.gpu_cache {
+            session.gpu_cache.insert(slot.clone(), tensor.clone());
+        }
+        self.build_sample_js(sample, out).await
     }
 }

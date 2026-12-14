@@ -1,0 +1,511 @@
+"""Phase C2 live parity suite: R-lens, logit-lens, S-lens footprint, SAE encode/decode,
+unit activity reducers, attention rows, static weight reads (F32 & packed F16), GPU sampling,
+and prepared hook programs against exact PyTorch/HF references."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from transformers import AutoModelForCausalLM
+
+import loupe
+
+FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
+
+
+def _max_abs(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.max(np.abs(np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64))))
+
+
+def test_lens_read_logit_and_r_lens_parity():
+    """Verify logit-lens and R-lens (including Gemma 3 softcap + 1+w RMSNorm) against PyTorch."""
+    rng = np.random.default_rng(101)
+    for name in ["qwen3_tiny", "gemma3_tiny"]:
+        ckpt = FIXTURES / name
+        hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
+        hf.eval()
+        lm = loupe.Model.load(str(ckpt))
+        d = lm.info["hidden_size"]
+        v = lm.info["vocab_size"]
+
+        tokens = [1, 7, 13, 29, 42]
+        hp = loupe.HookProgram()
+        hp.read("blocks.0.resid_post")
+        hp.read(f"blocks.{lm.info['num_layers'] - 1}.resid_post", tag="last_resid")
+        out = lm.forward(tokens, hooks=hp)
+        h = out.reads["blocks.0.resid_post"][0]  # [T, d]
+        last_h = out.reads["last_resid"][0]
+
+        probes = [0, 7, 13, v // 2, v - 1]
+        top_k = 16
+
+        # 1. Logit lens on final resid_post must match forward logits softmax
+        res_logit = lm.lens_read(last_h, top_k=top_k, probe_token_ids=probes)
+        ref_logits = torch.from_numpy(out.logits[0]).to(torch.float64)
+        ref_lse = torch.logsumexp(ref_logits, dim=-1).numpy()
+        ref_probs = torch.softmax(ref_logits, dim=-1).numpy()
+        ref_top_ids = np.argsort(-ref_logits.numpy(), axis=-1, kind="stable")[:, :top_k]
+        ref_top_probs = np.take_along_axis(ref_probs, ref_top_ids, axis=-1)
+        ref_probe_probs = ref_probs[:, probes]
+
+        assert np.array_equal(res_logit["top_ids"], ref_top_ids)
+        lse_err = _max_abs(res_logit["logsumexp"], ref_lse)
+        prob_err = _max_abs(res_logit["top_probs"], ref_top_probs)
+        probe_err = _max_abs(res_logit["probe_probs"], ref_probe_probs)
+        assert lse_err < 1e-4, f"{name} logit-lens lse err {lse_err}"
+        assert prob_err < 1e-5, f"{name} logit-lens top_probs err {prob_err}"
+        assert probe_err < 1e-5, f"{name} logit-lens probe_probs err {probe_err}"
+
+        # 2. R-lens with random d x d matrix J_l on mid-layer resid_post
+        J = (rng.standard_normal((d, d)) * (1.0 / np.sqrt(d))).astype(np.float32)
+        res_r = lm.lens_read(h, lens_matrix=J, top_k=top_k, probe_token_ids=probes)
+
+        with torch.no_grad():
+            mapped = torch.from_numpy(h) @ torch.from_numpy(J).T
+            normed = hf.model.norm(mapped)
+            r_logits = hf.lm_head(normed)
+            softcap = getattr(hf.config, "final_logit_softcapping", None)
+            if softcap is not None:
+                r_logits = torch.tanh(r_logits / softcap) * softcap
+            r_logits_64 = r_logits.to(torch.float64)
+            r_lse = torch.logsumexp(r_logits_64, dim=-1).numpy()
+            r_probs = torch.softmax(r_logits_64, dim=-1).numpy()
+            r_top_ids = np.argsort(-r_logits_64.numpy(), axis=-1, kind="stable")[:, :top_k]
+            r_top_probs = np.take_along_axis(r_probs, r_top_ids, axis=-1)
+            r_probe_probs = r_probs[:, probes]
+
+        assert np.array_equal(res_r["top_ids"], r_top_ids)
+        r_lse_err = _max_abs(res_r["logsumexp"], r_lse)
+        r_prob_err = _max_abs(res_r["top_probs"], r_top_probs)
+        r_probe_err = _max_abs(res_r["probe_probs"], r_probe_probs)
+        print(
+            f"\n[C2 lens_read {name}] logit_lens(lse={lse_err:.2e}, prob={prob_err:.2e}) "
+            f"r_lens(lse={r_lse_err:.2e}, prob={r_prob_err:.2e}, probe={r_probe_err:.2e})"
+        )
+        assert r_lse_err < 1e-4
+        assert r_prob_err < 1e-5
+        assert r_probe_err < 1e-5
+
+
+def test_s_lens_footprint_parity():
+    """Verify S-lens footprint read (including Gemma 3 embed_scale & masking) against PyTorch."""
+    rng = np.random.default_rng(202)
+    for name in ["qwen3_tiny", "gemma3_tiny"]:
+        ckpt = FIXTURES / name
+        hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
+        hf.eval()
+        lm = loupe.Model.load(str(ckpt))
+        d = lm.info["hidden_size"]
+        v = lm.info["vocab_size"]
+
+        with torch.no_grad():
+            E = hf.model.embed_tokens.weight.detach().numpy().astype(np.float64)
+            embed_scale = float(np.sqrt(d)) if "gemma3" in name else 1.0
+            E_scaled = E * embed_scale
+
+        mean_e = E_scaled.mean(axis=0).astype(np.float32)
+        E_centered = E_scaled - mean_e.astype(np.float64)
+        cov_e = ((E_centered.T @ E_centered) / v).astype(np.float32)
+        neutral_mean = (rng.standard_normal(d) * 0.1).astype(np.float32)
+        K = (rng.standard_normal((d, d)) * (1.0 / np.sqrt(d))).astype(np.float32)
+        h = (rng.standard_normal((4, d)) * 0.5).astype(np.float32)
+        mask_ids = [0, 1, 2, v - 1]
+        probes = [3, 17, 64, v - 2]
+        top_k = 12
+
+        res = lm.s_lens_footprint(
+            h,
+            mean_e=mean_e,
+            k_matrix=K,
+            neutral_mean=neutral_mean,
+            cov_e=cov_e,
+            mask_ids=mask_ids,
+            top_k=top_k,
+            probe_token_ids=probes,
+        )
+
+        # Exact reference
+        u = (h.astype(np.float64) - neutral_mean.astype(np.float64)) @ K.astype(np.float64).T
+        dots = u @ E_scaled.T
+        u_dot_m = u @ mean_e.astype(np.float64)
+        var_u = np.einsum("ri,ij,rj->r", u, cov_e.astype(np.float64), u)
+        scores = (dots - u_dot_m[:, None]) / np.sqrt(np.maximum(var_u[:, None], 1e-30))
+        scores[:, mask_ids] = -np.inf
+        ref_top_ids = np.argsort(-scores, axis=-1, kind="stable")[:, :top_k]
+        ref_top_scores = np.take_along_axis(scores, ref_top_ids, axis=-1)
+        ref_probe_scores = scores[:, probes]
+
+        assert np.array_equal(res["top_ids"], ref_top_ids)
+        top_err = _max_abs(res["top_scores"], ref_top_scores)
+        probe_err = _max_abs(res["probe_scores"], ref_probe_scores)
+        print(f"\n[C2 s_lens_footprint {name}] top_err={top_err:.2e} probe_err={probe_err:.2e}")
+        assert top_err < 1e-4
+        assert probe_err < 1e-4
+
+
+def test_sae_encode_decode_relu_and_jumprelu_parity():
+    """Verify ReLU and JumpReLU SAE encode, GPU top-k encode, and decode against PyTorch."""
+    ckpt = FIXTURES / "qwen3_tiny"
+    lm = loupe.Model.load(str(ckpt))
+    d = lm.info["hidden_size"]
+    f = 256
+    rng = np.random.default_rng(303)
+
+    hp = loupe.HookProgram()
+    hp.read("blocks.0.resid_post")
+    x = lm.forward([1, 5, 9, 17, 25], hooks=hp).reads["blocks.0.resid_post"][0]  # [5, d]
+
+    w_enc = (rng.standard_normal((f, d)) * 0.25).astype(np.float32)
+    b_enc = (rng.standard_normal(f) * 0.1).astype(np.float32)
+    w_dec = (rng.standard_normal((d, f)) * 0.25).astype(np.float32)
+    b_dec = (rng.standard_normal(d) * 0.1).astype(np.float32)
+    thresh = np.abs(rng.standard_normal(f) * 0.2).astype(np.float32)
+    max_act = (np.abs(rng.standard_normal(f)) + 0.5).astype(np.float32)
+
+    # 1. ReLU SAE with subtract_b_dec=True
+    sae_relu = lm.create_sae(w_enc, b_enc, w_dec, b_dec=b_dec, subtract_b_dec=True)
+    acts_relu = lm.sae_encode(sae_relu, x)
+    topk_relu = lm.sae_encode_topk(sae_relu, x, top_k=16)
+    recon_relu = lm.sae_decode(sae_relu, acts_relu)
+
+    ref_acts_relu = np.maximum((x - b_dec) @ w_enc.T + b_enc, 0.0)
+    ref_recon_relu = ref_acts_relu @ w_dec.T + b_dec
+    ref_topk_ids = np.argsort(-ref_acts_relu, axis=-1, kind="stable")[:, :16]
+    ref_topk_vals = np.take_along_axis(ref_acts_relu, ref_topk_ids, axis=-1)
+
+    enc_err = _max_abs(acts_relu, ref_acts_relu)
+    dec_err = _max_abs(recon_relu, ref_recon_relu)
+    topk_err = _max_abs(topk_relu["acts"], ref_topk_vals)
+    assert enc_err < 1e-5
+    assert dec_err < 1e-5
+    assert topk_err < 1e-5
+    # Top non-zero IDs must match exactly (zero-tied indices can differ only where acts==0)
+    for r in range(x.shape[0]):
+        nz = ref_topk_vals[r] > 1e-6
+        assert np.array_equal(topk_relu["ids"][r, nz], ref_topk_ids[r, nz])
+
+    # 2. JumpReLU SAE with threshold + max_act normalization
+    sae_jr = lm.create_sae(w_enc, b_enc, w_dec, b_dec=b_dec, threshold=thresh, max_act=max_act)
+    acts_jr = lm.sae_encode(sae_jr, x)
+    recon_jr = lm.sae_decode(sae_jr, acts_jr)
+
+    pre_jr = x @ w_enc.T + b_enc
+    ref_acts_jr = np.where(pre_jr > thresh, pre_jr, 0.0) / max_act
+    ref_recon_jr = ref_acts_jr @ w_dec.T + b_dec
+    jr_enc_err = _max_abs(acts_jr, ref_acts_jr)
+    jr_dec_err = _max_abs(recon_jr, ref_recon_jr)
+    print(
+        f"\n[C2 SAE] relu(enc={enc_err:.2e}, topk={topk_err:.2e}, dec={dec_err:.2e}) "
+        f"jumprelu(enc={jr_enc_err:.2e}, dec={jr_dec_err:.2e})"
+    )
+    assert jr_enc_err < 1e-5
+    assert jr_dec_err < 1e-5
+
+
+def test_top_units_pole_reducer_parity():
+    """Verify per-position +/- pole top-unit reducer against exact NumPy reference."""
+    ckpt = FIXTURES / "qwen3_tiny"
+    lm = loupe.Model.load(str(ckpt))
+    hp = loupe.HookProgram()
+    hp.read("blocks.0.mlp.act")
+    acts = lm.forward([1, 4, 9, 16, 25, 36], hooks=hp).reads["blocks.0.mlp.act"][0]  # [6, I]
+    n_units = acts.shape[-1]
+    rng = np.random.default_rng(404)
+    scale_pos = rng.uniform(0.2, 2.5, size=n_units).astype(np.float32)
+    scale_neg = rng.uniform(0.2, 2.5, size=n_units).astype(np.float32)
+    top_k = 16
+
+    res = lm.top_units(acts, scale_pos=scale_pos, scale_neg=scale_neg, top_k=top_k)
+
+    pos_sc = acts / scale_pos
+    neg_sc = (-acts) / scale_neg
+    ref_pos_ids = np.argsort(-pos_sc, axis=-1, kind="stable")[:, :top_k]
+    ref_neg_ids = np.argsort(-neg_sc, axis=-1, kind="stable")[:, :top_k]
+    ref_pos_sc = np.take_along_axis(pos_sc, ref_pos_ids, axis=-1)
+    ref_neg_sc = np.take_along_axis(neg_sc, ref_neg_ids, axis=-1)
+    ref_pos_raw = np.take_along_axis(acts, ref_pos_ids, axis=-1)
+    ref_neg_raw = np.take_along_axis(acts, ref_neg_ids, axis=-1)
+
+    assert np.array_equal(res["pos_ids"], ref_pos_ids)
+    assert np.array_equal(res["neg_ids"], ref_neg_ids)
+    p_err = _max_abs(res["pos_scores"], ref_pos_sc)
+    n_err = _max_abs(res["neg_scores"], ref_neg_sc)
+    pr_err = _max_abs(res["pos_raw"], ref_pos_raw)
+    nr_err = _max_abs(res["neg_raw"], ref_neg_raw)
+    print(f"\n[C2 top_units] pos_err={p_err:.2e} neg_err={n_err:.2e} raw_err={max(pr_err, nr_err):.2e}")
+    assert p_err < 1e-6
+    assert n_err < 1e-6
+    assert pr_err == 0.0
+    assert nr_err == 0.0
+
+
+def test_attn_rows_parity():
+    """Verify attention pattern row extraction (prefill and cached decode) against HF."""
+    ckpt = FIXTURES / "qwen3_tiny"
+    hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32, attn_implementation="eager")
+    hf.eval()
+    lm = loupe.Model.load(str(ckpt))
+
+    tokens = [2, 8, 15, 22, 31, 44]
+    with torch.no_grad():
+        hf_out = hf(torch.tensor([tokens]), output_attentions=True)
+        hf_pat = hf_out.attentions[1].numpy()  # [1, H, T, T]
+
+    # Prefill subset
+    heads = [1, 3]
+    positions = [0, 2, 5]
+    rows = lm.attn_rows(tokens, layer=1, heads=heads, positions=positions)
+    ref = hf_pat[:, heads, :, :][:, :, positions, :]
+    err_prefill = _max_abs(rows, ref)
+    assert rows.shape == ref.shape
+    assert err_prefill < 1e-5
+
+    # Cached decode step for last token
+    sess = lm.new_session(max_seq=16)
+    lm.forward(tokens[:-1], session=sess, return_logits=False)
+    dec_rows = lm.attn_rows([tokens[-1]], layer=1, heads=heads, positions=[0], session=sess)
+    ref_dec = hf_pat[:, heads, -1:, :]
+    err_dec = _max_abs(dec_rows, ref_dec)
+    print(f"\n[C2 attn_rows] prefill_err={err_prefill:.2e} decode_err={err_dec:.2e}")
+    assert dec_rows.shape == ref_dec.shape
+    assert err_dec < 1e-5
+
+
+def test_static_weight_reads_parity():
+    """Verify embed/unembed/neuron/head static weight reads across architectures (F32 & packed F16)."""
+    # 1. Qwen3 (F32 & packed F16)
+    ckpt = FIXTURES / "qwen3_tiny"
+    hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
+    sd = hf.state_dict()
+    for wdtype in ["f32", "f16"]:
+        lm = loupe.Model.load(str(ckpt), weight_dtype=wdtype)
+        tok_ids = [0, 5, 19, 127]
+        n_ids = [0, 7, 31]
+        h_ids = [0, 2, 3]
+
+        emb = lm.embed_rows(tok_ids)
+        unemb = lm.unembed_rows(tok_ids)
+        nw = lm.neuron_weights(0, n_ids)
+        hw = lm.head_weights(0, h_ids)
+
+        def ref_t(t: torch.Tensor) -> np.ndarray:
+            if wdtype == "f16":
+                return t.to(torch.float16).to(torch.float32).numpy()
+            return t.numpy()
+
+        ref_e = ref_t(sd["model.embed_tokens.weight"])[tok_ids]
+        lm_key = "lm_head.weight" if "lm_head.weight" in sd else "model.embed_tokens.weight"
+        ref_u = ref_t(sd[lm_key])[tok_ids]
+        ref_g = ref_t(sd["model.layers.0.mlp.gate_proj.weight"])[n_ids]
+        ref_up = ref_t(sd["model.layers.0.mlp.up_proj.weight"])[n_ids]
+        ref_dn = ref_t(sd["model.layers.0.mlp.down_proj.weight"])[:, n_ids].T
+
+        hd = lm.info["head_dim"]
+        groups = lm.info["num_attention_heads"] // lm.info["num_key_value_heads"]
+        q_w = ref_t(sd["model.layers.0.self_attn.q_proj.weight"])
+        k_w = ref_t(sd["model.layers.0.self_attn.k_proj.weight"])
+        v_w = ref_t(sd["model.layers.0.self_attn.v_proj.weight"])
+        o_w = ref_t(sd["model.layers.0.self_attn.o_proj.weight"])
+        ref_q = np.stack([q_w[h * hd : (h + 1) * hd] for h in h_ids])
+        ref_k = np.stack([k_w[(h // groups) * hd : ((h // groups) + 1) * hd] for h in h_ids])
+        ref_v = np.stack([v_w[(h // groups) * hd : ((h // groups) + 1) * hd] for h in h_ids])
+        ref_o = np.stack([o_w[:, h * hd : (h + 1) * hd].T for h in h_ids])
+
+        assert _max_abs(emb, ref_e) == 0.0
+        assert _max_abs(unemb, ref_u) == 0.0
+        assert _max_abs(nw["gate"], ref_g) == 0.0
+        assert _max_abs(nw["up"], ref_up) == 0.0
+        assert _max_abs(nw["down"], ref_dn) == 0.0
+        assert _max_abs(hw["q"], ref_q) == 0.0
+        assert _max_abs(hw["k"], ref_k) == 0.0
+        assert _max_abs(hw["v"], ref_v) == 0.0
+        assert _max_abs(hw["o"], ref_o) == 0.0
+
+    # 2. Qwen3.5 gated q_proj (`q_has_gate=True`) at its full-attention layer
+    ckpt35 = FIXTURES / "qwen3_5_tiny"
+    hf35 = AutoModelForCausalLM.from_pretrained(ckpt35, dtype=torch.float32)
+    sd35 = hf35.state_dict()
+    lm35 = loupe.Model.load(str(ckpt35))
+    hd35 = lm35.info["head_dim"]
+    full_attn_l = hf35.config.layer_types.index("full_attention")
+    hw35 = lm35.head_weights(full_attn_l, [0, 2])
+    q_full = sd35[f"model.layers.{full_attn_l}.self_attn.q_proj.weight"].numpy()
+    # q_proj packs [q(hd), gate(hd)] per head -> stride = 2 * hd
+    ref_q35 = np.stack([q_full[h * 2 * hd35 : h * 2 * hd35 + hd35] for h in [0, 2]])
+    assert _max_abs(hw35["q"], ref_q35) == 0.0
+
+    # 3. GPT-2 (transposed Conv1D fused QKV + ungated MLP) & Pythia (interleaved fused QKV)
+    for name, qkv_key, fc_key, out_key, is_gpt2 in [
+        ("real_gpt2", "transformer.h.0.attn.c_attn.weight", "transformer.h.0.mlp.c_fc.weight", "transformer.h.0.mlp.c_proj.weight", True),
+        ("real_pythia_70m", "gpt_neox.layers.0.attention.query_key_value.weight", "gpt_neox.layers.0.mlp.dense_h_to_4h.weight", "gpt_neox.layers.0.mlp.dense_4h_to_h.weight", False),
+    ]:
+        ck = FIXTURES / name
+        if not ck.exists():
+            continue
+        hf_m = AutoModelForCausalLM.from_pretrained(ck, dtype=torch.float32)
+        sd_m = hf_m.state_dict()
+        lm_m = loupe.Model.load(str(ck))
+        nw_m = lm_m.neuron_weights(0, [1, 5])
+        assert nw_m["gate"] is None
+        fc_w = sd_m[fc_key].numpy().T if is_gpt2 else sd_m[fc_key].numpy()
+        out_w = sd_m[out_key].numpy().T if is_gpt2 else sd_m[out_key].numpy()
+        assert _max_abs(nw_m["up"], fc_w[[1, 5]]) == 0.0
+        assert _max_abs(nw_m["down"], out_w[:, [1, 5]].T) == 0.0
+
+        hw_m = lm_m.head_weights(0, [0, 1])
+        qkv_w = sd_m[qkv_key].numpy().T if is_gpt2 else sd_m[qkv_key].numpy()
+        hd_m = lm_m.info["head_dim"]
+        nh_m = lm_m.info["num_attention_heads"]
+        if is_gpt2:
+            span = nh_m * hd_m
+            ref_qm = np.stack([qkv_w[h * hd_m : (h + 1) * hd_m] for h in [0, 1]])
+            ref_km = np.stack([qkv_w[span + h * hd_m : span + (h + 1) * hd_m] for h in [0, 1]])
+            ref_vm = np.stack([qkv_w[2 * span + h * hd_m : 2 * span + (h + 1) * hd_m] for h in [0, 1]])
+        else:
+            ref_qm = np.stack([qkv_w[h * 3 * hd_m : h * 3 * hd_m + hd_m] for h in [0, 1]])
+            ref_km = np.stack([qkv_w[h * 3 * hd_m + hd_m : h * 3 * hd_m + 2 * hd_m] for h in [0, 1]])
+            ref_vm = np.stack([qkv_w[h * 3 * hd_m + 2 * hd_m : h * 3 * hd_m + 3 * hd_m] for h in [0, 1]])
+        assert _max_abs(hw_m["q"], ref_qm) == 0.0
+        assert _max_abs(hw_m["k"], ref_km) == 0.0
+        assert _max_abs(hw_m["v"], ref_vm) == 0.0
+
+    # 4. MoE routed + shared expert neurons (`qwen3_moe_tiny`)
+    ckpt_moe = FIXTURES / "qwen3_moe_tiny"
+    hf_moe = AutoModelForCausalLM.from_pretrained(ckpt_moe, dtype=torch.float32)
+    sd_moe = hf_moe.state_dict()
+    lm_moe = loupe.Model.load(str(ckpt_moe))
+    gu_w = sd_moe["model.layers.0.mlp.experts.gate_up_proj"].numpy()  # [E, 2*I, D]
+    dn_w = sd_moe["model.layers.0.mlp.experts.down_proj"].numpy()  # [E, D, I]
+    I = gu_w.shape[1] // 2
+    nw_moe = lm_moe.neuron_weights(0, [0, I + 3])
+    assert _max_abs(nw_moe["gate"][0], gu_w[0, 0]) == 0.0
+    assert _max_abs(nw_moe["up"][0], gu_w[0, I]) == 0.0
+    assert _max_abs(nw_moe["down"][0], dn_w[0, :, 0]) == 0.0
+    assert _max_abs(nw_moe["gate"][1], gu_w[1, 3]) == 0.0
+    assert _max_abs(nw_moe["up"][1], gu_w[1, I + 3]) == 0.0
+    assert _max_abs(nw_moe["down"][1], dn_w[1, :, 3]) == 0.0
+    print("\n[C2 static_weight_reads] bit-exact (0.0) across qwen3(f32+f16), qwen3_5, gpt2, pythia, qwen3_moe")
+
+
+def test_gpu_sampling_parity():
+    """Verify GPU sampling (greedy, temperature, top-k, top-p, entropy, logprob, alternatives)."""
+    ckpt = FIXTURES / "qwen3_tiny"
+    lm = loupe.Model.load(str(ckpt))
+    tokens = [1, 11, 22, 33]
+
+    out = lm.forward(tokens)
+    last_logits = torch.from_numpy(out.logits[0, -1]).to(torch.float64)
+
+    # 1. Greedy (temperature=0.0)
+    s_greedy = lm.sample_next(tokens, temperature=0.0, return_top_k=12)
+    lsm = torch.log_softmax(last_logits, dim=-1)
+    probs = torch.softmax(last_logits, dim=-1)
+    ref_ent = float(-(probs * lsm).sum().item())
+    ref_top_ids = torch.argsort(last_logits, descending=True, stable=True)[:12].tolist()
+    ref_top_probs = probs[ref_top_ids].numpy()
+
+    assert s_greedy["token_id"] == ref_top_ids[0]
+    assert s_greedy["top_ids"] == ref_top_ids
+    ent_err = abs(s_greedy["entropy"] - ref_ent)
+    lp_err = abs(s_greedy["logprob"] - float(lsm[ref_top_ids[0]].item()))
+    tp_err = _max_abs(np.array(s_greedy["top_probs"]), ref_top_probs)
+    assert ent_err < 1e-4
+    assert lp_err < 1e-5
+    assert tp_err < 1e-5
+
+    # 2. Temperature + top-k + top-p sampling
+    temp = 0.75
+    top_k = 24
+    top_p = 0.85
+    scaled = last_logits / temp
+    lsm_t = torch.log_softmax(scaled, dim=-1)
+    probs_t = torch.softmax(scaled, dim=-1)
+    ref_ent_t = float(-(probs_t * lsm_t).sum().item())
+
+    # Compute exact nucleus support
+    sorted_ids = torch.argsort(scaled, descending=True, stable=True)[:top_k].tolist()
+    p_sub = probs_t[sorted_ids].numpy()
+    p_sub = p_sub / p_sub.sum()
+    cum = np.cumsum(p_sub)
+    keep = int(np.searchsorted(cum, top_p) + 1)
+    keep = min(max(keep, 1), top_k)
+    nucleus = set(sorted_ids[:keep])
+
+    draws = set()
+    for seed in range(20):
+        s1 = lm.sample_next(tokens, temperature=temp, top_k=top_k, top_p=top_p, seed=seed, return_top_k=8)
+        s2 = lm.sample_next(tokens, temperature=temp, top_k=top_k, top_p=top_p, seed=seed, return_top_k=8)
+        assert s1["token_id"] == s2["token_id"], "deterministic seed failed"
+        assert s1["token_id"] in nucleus, f"sampled {s1['token_id']} outside top-k/top-p nucleus"
+        assert abs(s1["entropy"] - ref_ent_t) < 1e-4
+        assert abs(s1["logprob"] - float(lsm_t[s1["token_id"]].item())) < 1e-5
+        draws.add(s1["token_id"])
+    assert len(draws) > 1, "sampling across 20 seeds collapsed to a single token"
+    print(
+        f"\n[C2 sample_next] greedy(ent_err={ent_err:.2e}, lp_err={lp_err:.2e}, top_prob_err={tp_err:.2e}) "
+        f"nucleus(size={len(nucleus)}, unique_draws={len(draws)}/20)"
+    )
+
+
+def test_prepared_hook_program_decode_parity():
+    """Verify PreparedHookProgram runs with 0 payload uploads per decode step and bit-exact parity."""
+    ckpt = FIXTURES / "qwen3_tiny"
+    lm = loupe.Model.load(str(ckpt))
+    d = lm.info["hidden_size"]
+    rng = np.random.default_rng(505)
+
+    vec = rng.standard_normal(d).astype(np.float32) * 0.2
+    r_rows = rng.standard_normal((2, d)).astype(np.float32) * 0.1
+    w_rows = rng.standard_normal((2, d)).astype(np.float32) * 0.1
+    custom_src = """
+struct HookCtx {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookCtx;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = ctx.batch * ctx.seq_len * ctx.dim;
+    if (idx >= total) { return; }
+    let d_idx = idx % ctx.dim;
+    x[idx] = x[idx] + params[0] * state[d_idx];
+}
+"""
+    hp = loupe.HookProgram()
+    hp.add("blocks.0.resid_mid", vec, scale=0.5, positions="last")
+    hp.project_out("blocks.0.resid_post", r_rows, w_rows, scale=0.8, positions="all")
+    hp.set_units("blocks.1.mlp.act", [2, 9, 15], [0.0, 1.25, -0.5], positions="all")
+    hp.custom_wgsl("blocks.1.resid_post", custom_src, params=[0.3], state_slot="steer")
+    hp.read_units("blocks.1.mlp.act", [0, 2, 9, 15], tag="u_act", positions="last")
+
+    prepared = lm.prepare_hooks(hp)
+    assert prepared.num_preloaded_buffers >= 7
+
+    sess_raw = lm.new_session(max_seq=32)
+    sess_prep = lm.new_session(max_seq=32)
+    state_vec = rng.standard_normal(d).astype(np.float32) * 0.1
+    sess_raw.set_state("steer", state_vec)
+    sess_prep.set_state("steer", state_vec)
+
+    prompt = [1, 7, 13, 19]
+    out_raw = lm.forward(prompt, session=sess_raw, hooks=hp)
+    out_prep, _ = lm.forward_prepared(prompt, prepared=prepared, session=sess_prep)
+    assert _max_abs(out_raw.logits, out_prep.logits) == 0.0
+    assert _max_abs(out_raw.reads["u_act"], out_prep.reads["u_act"]) == 0.0
+
+    tok = int(np.argmax(out_raw.logits[0, -1]))
+    for step in range(8):
+        o_r = lm.forward([tok], session=sess_raw, hooks=hp)
+        o_p, uploads = lm.forward_prepared([tok], prepared=prepared, session=sess_prep)
+        assert uploads == 0, f"decode step {step} had {uploads} payload uploads (expected 0)"
+        assert _max_abs(o_r.logits, o_p.logits) == 0.0
+        assert _max_abs(o_r.reads["u_act"], o_p.reads["u_act"]) == 0.0
+        tok = int(np.argmax(o_r.logits[0, -1]))
+    print("\n[C2 prepared_hooks] 8/8 decode steps: 0 payload uploads, 0.0 max_abs diff")

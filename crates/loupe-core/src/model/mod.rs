@@ -13,9 +13,46 @@ use serde::{Deserialize, Serialize};
 use crate::cache::Session;
 use crate::device::GpuContext;
 use crate::error::{LoupeError, Result};
-use crate::hooks::{ForwardOutput, HookProgram};
+use crate::hooks::{ForwardOutput, HookProgram, PreparedHookProgram};
+use crate::ops::interp::{
+    FootprintReadResult, LensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
+    TopUnitsResult,
+};
+use crate::ops::Ops;
 use crate::site::SiteDescriptor;
+use crate::tensor::{Matrix, Tensor};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tensor::WeightDtype;
 use crate::weights::WeightSource;
+
+/// Static read/write vectors for a set of MLP neurons at one layer (exact dequantized f32).
+#[derive(Debug, Clone)]
+pub struct NeuronWeights {
+    pub d_model: usize,
+    /// `[n_ids, d_model]` rows of `gate_proj` (`None` for ungated MLPs).
+    pub gate: Option<Vec<f32>>,
+    /// `[n_ids, d_model]` rows of `up_proj` (or `fc_proj` for ungated MLPs).
+    pub up: Vec<f32>,
+    /// `[n_ids, d_model]` write vectors (columns of `down_proj` / `out_proj`).
+    pub down: Vec<f32>,
+}
+
+/// Static Q/K/V/O weight slices for a set of attention heads at one layer (exact dequantized f32).
+#[derive(Debug, Clone)]
+pub struct HeadWeights {
+    pub head_dim: usize,
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    /// `[n_ids, head_dim, d_model]` query projection rows for each head.
+    pub q: Vec<f32>,
+    /// `[n_ids, head_dim, d_model]` key projection rows for each head's KV group.
+    pub k: Vec<f32>,
+    /// `[n_ids, head_dim, d_model]` value projection rows for each head's KV group.
+    pub v: Vec<f32>,
+    /// `[n_ids, head_dim, d_model]` output write columns `W_O^h` transposed to `[head_dim, d_model]`.
+    pub o: Vec<f32>,
+}
 
 /// Basic architectural metadata reported by any loaded model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,10 +131,64 @@ impl LoadedModel {
         Self::load(ctx, &source)
     }
 
-    pub fn ctx(&self) -> &Arc<GpuContext> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_dir_with_dtype(
+        ctx: Arc<GpuContext>,
+        dir: impl AsRef<std::path::Path>,
+        dtype: WeightDtype,
+    ) -> Result<Self> {
+        let source = crate::weights::SafetensorsDir::open(dir)?.with_weight_dtype(dtype);
+        Self::load(ctx, &source)
+    }
+
+    pub fn ops(&self) -> &Arc<Ops> {
         match self {
-            LoadedModel::Qwen3(m) => &m.ops.ctx,
-            LoadedModel::Decoder(m) => &m.ops.ctx,
+            LoadedModel::Qwen3(m) => &m.ops,
+            LoadedModel::Decoder(m) => &m.ops,
+        }
+    }
+
+    pub fn ctx(&self) -> &Arc<GpuContext> {
+        &self.ops().ctx
+    }
+
+    pub fn embed_scale(&self) -> f32 {
+        match self {
+            LoadedModel::Qwen3(_) => 1.0,
+            LoadedModel::Decoder(m) => m.embed_scale.unwrap_or(1.0),
+        }
+    }
+
+    pub fn final_logit_softcapping(&self) -> Option<f32> {
+        match self {
+            LoadedModel::Qwen3(_) => None,
+            LoadedModel::Decoder(m) => m.final_logit_softcapping,
+        }
+    }
+
+    pub fn embed_tokens(&self) -> &Matrix {
+        match self {
+            LoadedModel::Qwen3(m) => m.embed_tokens(),
+            LoadedModel::Decoder(m) => &m.embed_tokens,
+        }
+    }
+
+    pub fn lm_head(&self) -> &Matrix {
+        match self {
+            LoadedModel::Qwen3(m) => m.lm_head(),
+            LoadedModel::Decoder(m) => &m.lm_head,
+        }
+    }
+
+    pub fn apply_final_norm(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut crate::device::UniformArena,
+        x: &Tensor,
+    ) -> Result<Tensor> {
+        match self {
+            LoadedModel::Qwen3(m) => m.apply_final_norm(encoder, uniforms, x),
+            LoadedModel::Decoder(m) => m.norm_final.apply(&m.ops, encoder, uniforms, x),
         }
     }
 
@@ -176,9 +267,874 @@ impl LoadedModel {
     }
 
     pub fn cached_pipeline_count(&self) -> usize {
+        self.ops().kernels.cached_count()
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase C2: Prepared hook programs & generic interpretability ops
+    // -------------------------------------------------------------------------
+
+    /// Pre-upload all static hook payloads and pre-compile custom shaders for zero-upload
+    /// reuse across decode steps.
+    pub fn prepare_hooks(&self, hooks: &HookProgram) -> Result<PreparedHookProgram> {
+        PreparedHookProgram::prepare(self.ops(), hooks)
+    }
+
+    /// Execute one forward pass using a pre-uploaded `PreparedHookProgram`.
+    /// Returns `(output, payload_uploads)` where `payload_uploads == 0` on decode steps.
+    pub async fn forward_prepared_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        prepared: &PreparedHookProgram,
+    ) -> Result<(ForwardOutput, usize)> {
         match self {
-            LoadedModel::Qwen3(m) => m.ops.kernels.cached_count(),
-            LoadedModel::Decoder(m) => m.ops.kernels.cached_count(),
+            LoadedModel::Qwen3(m) => {
+                m.forward_prepared_async(input_ids, batch_size, session, prepared)
+                    .await
+            }
+            LoadedModel::Decoder(m) => {
+                m.forward_prepared_async(input_ids, batch_size, session, prepared)
+                    .await
+            }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forward_prepared_blocking(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        prepared: &PreparedHookProgram,
+    ) -> Result<(ForwardOutput, usize)> {
+        pollster::block_on(self.forward_prepared_async(input_ids, batch_size, session, prepared))
+    }
+
+    /// R-lens / logit-lens read directly on a GPU tensor `[N, d_model]`.
+    pub async fn lens_read_tensor_async(
+        &self,
+        vectors: &Tensor,
+        lens_matrix: Option<&Matrix>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<LensReadResult> {
+        let ops = self.ops();
+        let mut uniforms = ops.new_uniform_arena();
+        let mut enc = ops
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lens-pre-unembed"),
+            });
+        let mapped = if let Some(mat) = lens_matrix {
+            ops.linear(&mut enc, &mut uniforms, vectors, mat, None)?
+        } else {
+            vectors.clone()
+        };
+        let normed = self.apply_final_norm(&mut enc, &mut uniforms, &mapped)?;
+        uniforms.upload();
+        ops.ctx.queue.submit([enc.finish()]);
+
+        ops.vocab_lens_read_async(
+            &normed,
+            self.lm_head(),
+            self.final_logit_softcapping(),
+            top_k,
+            probe_token_ids,
+        )
+        .await
+    }
+
+    /// R-lens / logit-lens read from host `vectors [n_rows, d_model]`.
+    /// Optional `lens_matrix` is row-major `[d_model, d_model]` (`x = h @ J^T`); `None` is logit lens.
+    pub async fn lens_read_async(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        lens_matrix: Option<&[f32]>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<LensReadResult> {
+        let d = self.info().hidden_size;
+        if vectors.len() != n_rows * d {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "lens_read vectors len {} != n_rows ({n_rows}) * d_model ({d})",
+                vectors.len()
+            )));
+        }
+        let vec_t = Tensor::from_f32_slice(self.ctx(), "lens-vecs", vec![n_rows, d], vectors)?;
+        let mat_opt = match lens_matrix {
+            Some(m) => Some(Matrix::from_f32(self.ctx(), "lens-j", d, d, m)?),
+            None => None,
+        };
+        self.lens_read_tensor_async(&vec_t, mat_opt.as_ref(), top_k, probe_token_ids)
+            .await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lens_read_blocking(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        lens_matrix: Option<&[f32]>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<LensReadResult> {
+        pollster::block_on(self.lens_read_async(vectors, n_rows, lens_matrix, top_k, probe_token_ids))
+    }
+
+    /// S-lens footprint read (`z_L(v) = (s_E*(u·E[v]) - u·mean_E) / sqrt(max(var_u, 1e-30))`).
+    /// - `vectors`: `[n_rows, d_model]` site activations `h`.
+    /// - `neutral_mean`: optional `[d_model]` centering vector subtracted from `h`.
+    /// - `k_matrix`: optional `[d_model, d_model]` row-major projection (`u = (h - μ) @ K^T`).
+    /// - `mean_e`: `[d_model]` mean scaled embedding vector (`E[s_E * E[v]]`).
+    /// - `cov_e`: optional `[d_model, d_model]` scaled embedding covariance (used if `var_u` is `None`).
+    /// - `var_u`: optional `[n_rows]` precomputed denominator variance `u^T Σ_E u`.
+    /// - `mask_ids`: token IDs masked to `-inf` (e.g. non-word / special tokens).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn s_lens_footprint_async(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        k_matrix: Option<&[f32]>,
+        neutral_mean: Option<&[f32]>,
+        mean_e: &[f32],
+        cov_e: Option<&[f32]>,
+        var_u: Option<&[f32]>,
+        mask_ids: &[u32],
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<FootprintReadResult> {
+        let d = self.info().hidden_size;
+        if vectors.len() != n_rows * d {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "s_lens_footprint vectors len {} != {n_rows} * {d}",
+                vectors.len()
+            )));
+        }
+        if mean_e.len() != d {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "mean_e len {} != d_model {d}",
+                mean_e.len()
+            )));
+        }
+        if let Some(mu) = neutral_mean
+            && mu.len() != d
+        {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "neutral_mean len {} != d_model {d}",
+                mu.len()
+            )));
+        }
+
+        // Compute centered h and u = h_centered @ K^T
+        let mut h_c = vectors.to_vec();
+        if let Some(mu) = neutral_mean {
+            for r in 0..n_rows {
+                for j in 0..d {
+                    h_c[r * d + j] -= mu[j];
+                }
+            }
+        }
+        let u_host = if let Some(k_mat) = k_matrix {
+            if k_mat.len() != d * d {
+                return Err(LoupeError::ShapeMismatch(format!(
+                    "k_matrix len {} != d_model^2 ({})",
+                    k_mat.len(),
+                    d * d
+                )));
+            }
+            let h_t = Tensor::from_f32_slice(self.ctx(), "sl-h", vec![n_rows, d], &h_c)?;
+            let k_m = Matrix::from_f32(self.ctx(), "sl-k", d, d, k_mat)?;
+            let ops = self.ops();
+            let mut uniforms = ops.new_uniform_arena();
+            let mut enc = ops
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("slens-proj"),
+                });
+            let u_t = ops.linear(&mut enc, &mut uniforms, &h_t, &k_m, None)?;
+            uniforms.upload();
+            ops.ctx.queue.submit([enc.finish()]);
+            u_t.to_vec_f32_async(self.ctx()).await?
+        } else {
+            h_c
+        };
+
+        let mut u_dot_mean = vec![0.0f32; n_rows];
+        let mut inv_denom = vec![1.0f32; n_rows];
+        for r in 0..n_rows {
+            let ur = &u_host[r * d..(r + 1) * d];
+            let mut dm = 0.0f64;
+            for j in 0..d {
+                dm += (ur[j] as f64) * (mean_e[j] as f64);
+            }
+            u_dot_mean[r] = dm as f32;
+
+            let var = if let Some(vu) = var_u {
+                if vu.len() != n_rows {
+                    return Err(LoupeError::ShapeMismatch(format!(
+                        "var_u len {} != n_rows {n_rows}",
+                        vu.len()
+                    )));
+                }
+                vu[r] as f64
+            } else if let Some(cov) = cov_e {
+                if cov.len() != d * d {
+                    return Err(LoupeError::ShapeMismatch(format!(
+                        "cov_e len {} != d_model^2 ({})",
+                        cov.len(),
+                        d * d
+                    )));
+                }
+                let mut quad = 0.0f64;
+                for i in 0..d {
+                    let ui = ur[i] as f64;
+                    if ui == 0.0 {
+                        continue;
+                    }
+                    let row = &cov[i * d..(i + 1) * d];
+                    let mut inner = 0.0f64;
+                    for j in 0..d {
+                        inner += (row[j] as f64) * (ur[j] as f64);
+                    }
+                    quad += ui * inner;
+                }
+                quad
+            } else {
+                1.0
+            };
+            inv_denom[r] = (1.0 / var.max(1e-30).sqrt()) as f32;
+        }
+
+        let u_tensor = Tensor::from_f32_slice(self.ctx(), "sl-u", vec![n_rows, d], &u_host)?;
+        self.ops()
+            .s_lens_footprint_async(
+                &u_tensor,
+                &u_dot_mean,
+                &inv_denom,
+                self.embed_tokens(),
+                self.embed_scale(),
+                mask_ids,
+                top_k,
+                probe_token_ids,
+            )
+            .await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn s_lens_footprint_blocking(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        k_matrix: Option<&[f32]>,
+        neutral_mean: Option<&[f32]>,
+        mean_e: &[f32],
+        cov_e: Option<&[f32]>,
+        var_u: Option<&[f32]>,
+        mask_ids: &[u32],
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<FootprintReadResult> {
+        pollster::block_on(self.s_lens_footprint_async(
+            vectors,
+            n_rows,
+            k_matrix,
+            neutral_mean,
+            mean_e,
+            cov_e,
+            var_u,
+            mask_ids,
+            top_k,
+            probe_token_ids,
+        ))
+    }
+
+    /// Encode host vectors `[n_rows, d_model]` with a GPU-resident `SaeWeights` into dense `[n_rows, F]`.
+    pub async fn sae_encode_async(
+        &self,
+        sae: &SaeWeights,
+        x: &[f32],
+        n_rows: usize,
+    ) -> Result<Vec<f32>> {
+        let d = sae.d_model();
+        if x.len() != n_rows * d {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "sae_encode x len {} != {n_rows} * {d}",
+                x.len()
+            )));
+        }
+        let xt = Tensor::from_f32_slice(self.ctx(), "sae-x", vec![n_rows, d], x)?;
+        let ops = self.ops();
+        let mut uniforms = ops.new_uniform_arena();
+        let mut enc = ops
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sae-encode"),
+            });
+        let acts = ops.sae_encode(&mut enc, &mut uniforms, &xt, sae)?;
+        uniforms.upload();
+        ops.ctx.queue.submit([enc.finish()]);
+        acts.to_vec_f32_async(self.ctx()).await
+    }
+
+    /// Encode host vectors `[n_rows, d_model]` with a GPU-resident `SaeWeights` into sparse top-k features.
+    pub async fn sae_encode_topk_async(
+        &self,
+        sae: &SaeWeights,
+        x: &[f32],
+        n_rows: usize,
+        top_k: usize,
+    ) -> Result<SaeTopKResult> {
+        let d = sae.d_model();
+        if x.len() != n_rows * d {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "sae_encode_topk x len {} != {n_rows} * {d}",
+                x.len()
+            )));
+        }
+        let xt = Tensor::from_f32_slice(self.ctx(), "sae-x", vec![n_rows, d], x)?;
+        self.ops().sae_encode_topk_async(&xt, sae, top_k).await
+    }
+
+    /// Decode SAE feature activations `[n_rows, F]` back to `[n_rows, d_model]`.
+    pub async fn sae_decode_async(
+        &self,
+        sae: &SaeWeights,
+        acts: &[f32],
+        n_rows: usize,
+    ) -> Result<Vec<f32>> {
+        let f = sae.n_features();
+        if acts.len() != n_rows * f {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "sae_decode acts len {} != {n_rows} * {f}",
+                acts.len()
+            )));
+        }
+        let at = Tensor::from_f32_slice(self.ctx(), "sae-acts", vec![n_rows, f], acts)?;
+        let ops = self.ops();
+        let mut uniforms = ops.new_uniform_arena();
+        let mut enc = ops
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sae-decode"),
+            });
+        let recon = ops.sae_decode(&mut enc, &mut uniforms, &at, sae)?;
+        uniforms.upload();
+        ops.ctx.queue.submit([enc.finish()]);
+        recon.to_vec_f32_async(self.ctx()).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sae_encode_blocking(&self, sae: &SaeWeights, x: &[f32], n_rows: usize) -> Result<Vec<f32>> {
+        pollster::block_on(self.sae_encode_async(sae, x, n_rows))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sae_encode_topk_blocking(
+        &self,
+        sae: &SaeWeights,
+        x: &[f32],
+        n_rows: usize,
+        top_k: usize,
+    ) -> Result<SaeTopKResult> {
+        pollster::block_on(self.sae_encode_topk_async(sae, x, n_rows, top_k))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sae_decode_blocking(
+        &self,
+        sae: &SaeWeights,
+        acts: &[f32],
+        n_rows: usize,
+    ) -> Result<Vec<f32>> {
+        pollster::block_on(self.sae_decode_async(sae, acts, n_rows))
+    }
+
+    /// Per-position unit activity reducer (`act_top` per `+` and `-` pole) normalized by
+    /// caller-supplied per-unit scales.
+    pub async fn top_units_async(
+        &self,
+        acts: &[f32],
+        n_rows: usize,
+        scale_pos: &[f32],
+        scale_neg: Option<&[f32]>,
+        top_k: usize,
+    ) -> Result<TopUnitsResult> {
+        let n_units = scale_pos.len();
+        if acts.len() != n_rows * n_units {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "top_units acts len {} != {n_rows} * {n_units}",
+                acts.len()
+            )));
+        }
+        let at = Tensor::from_f32_slice(self.ctx(), "tu-acts", vec![n_rows, n_units], acts)?;
+        self.ops()
+            .top_units_async(&at, scale_pos, scale_neg, top_k)
+            .await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn top_units_blocking(
+        &self,
+        acts: &[f32],
+        n_rows: usize,
+        scale_pos: &[f32],
+        scale_neg: Option<&[f32]>,
+        top_k: usize,
+    ) -> Result<TopUnitsResult> {
+        pollster::block_on(self.top_units_async(acts, n_rows, scale_pos, scale_neg, top_k))
+    }
+
+    /// Capture post-softmax attention pattern rows for chosen `heads` and query `positions` at `layer`.
+    /// Empty `heads` selects all heads; empty `positions` selects all query positions in the pass.
+    pub async fn read_attn_rows_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        layer: usize,
+        heads: &[u32],
+        positions: &[u32],
+    ) -> Result<(Vec<usize>, Vec<f32>)> {
+        let site = format!("blocks.{layer}.attn.pattern");
+        let mut hooks = HookProgram::new();
+        hooks.read_full(&site);
+        let out = self
+            .forward_async(input_ids, batch_size, session, &hooks)
+            .await?;
+        let pat = out.reads.get(&site).ok_or_else(|| {
+            LoupeError::InvalidHook(format!(
+                "site '{site}' did not fire (layer {layer} may not be softmax attention)"
+            ))
+        })?;
+        if pat.shape.len() != 4 {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "unexpected attn.pattern shape {:?}",
+                pat.shape
+            )));
+        }
+        let (b, nh, tq, tk) = (pat.shape[0], pat.shape[1], pat.shape[2], pat.shape[3]);
+        let sel_h: Vec<usize> = if heads.is_empty() {
+            (0..nh).collect()
+        } else {
+            for &h in heads {
+                if (h as usize) >= nh {
+                    return Err(LoupeError::ShapeMismatch(format!(
+                        "head {h} out of range (n_heads={nh})"
+                    )));
+                }
+            }
+            heads.iter().map(|&h| h as usize).collect()
+        };
+        let sel_p: Vec<usize> = if positions.is_empty() {
+            (0..tq).collect()
+        } else {
+            for &p in positions {
+                if (p as usize) >= tq {
+                    return Err(LoupeError::ShapeMismatch(format!(
+                        "position {p} out of range (T_q={tq})"
+                    )));
+                }
+            }
+            positions.iter().map(|&p| p as usize).collect()
+        };
+        let mut sliced = Vec::with_capacity(b * sel_h.len() * sel_p.len() * tk);
+        for bi in 0..b {
+            for &hi in &sel_h {
+                for &pi in &sel_p {
+                    let base = ((bi * nh + hi) * tq + pi) * tk;
+                    sliced.extend_from_slice(&pat.data[base..base + tk]);
+                }
+            }
+        }
+        Ok((vec![b, sel_h.len(), sel_p.len(), tk], sliced))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_attn_rows_blocking(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        layer: usize,
+        heads: &[u32],
+        positions: &[u32],
+    ) -> Result<(Vec<usize>, Vec<f32>)> {
+        pollster::block_on(self.read_attn_rows_async(
+            input_ids, batch_size, session, layer, heads, positions,
+        ))
+    }
+
+    /// Read rows of `embed_tokens` directly from GPU storage (dequantizing f16 if needed).
+    pub async fn embed_rows_async(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        self.ops()
+            .gather_matrix_rows_async(self.embed_tokens(), token_ids)
+            .await
+    }
+
+    /// Read rows of `lm_head` directly from GPU storage (dequantizing f16 if needed).
+    pub async fn unembed_rows_async(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        self.ops()
+            .gather_matrix_rows_async(self.lm_head(), token_ids)
+            .await
+    }
+
+    /// Read static gate/up/down weight vectors for selected MLP neurons at `layer`.
+    pub async fn neuron_weights_async(
+        &self,
+        layer: usize,
+        neuron_ids: &[u32],
+    ) -> Result<NeuronWeights> {
+        let d_model = self.info().hidden_size;
+        let ops = self.ops();
+        match self {
+            LoadedModel::Qwen3(m) => {
+                let (gate_m, up_m, down_m) = m.layer_mlp_matrices(layer)?;
+                let gate = ops.gather_matrix_rows_async(gate_m, neuron_ids).await?;
+                let up = ops.gather_matrix_rows_async(up_m, neuron_ids).await?;
+                let down = ops.gather_matrix_cols_async(down_m, neuron_ids).await?;
+                Ok(NeuronWeights {
+                    d_model,
+                    gate: Some(gate),
+                    up,
+                    down,
+                })
+            }
+            LoadedModel::Decoder(m) => {
+                let blk = m.blocks.get(layer).ok_or_else(|| {
+                    LoupeError::ShapeMismatch(format!(
+                        "layer {layer} out of range (num_layers={})",
+                        m.blocks.len()
+                    ))
+                })?;
+                match &blk.mlp {
+                    decoder::MlpLayer::DenseGated {
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                        ..
+                    } => {
+                        let gate = ops.gather_matrix_rows_async(gate_proj, neuron_ids).await?;
+                        let up = ops.gather_matrix_rows_async(up_proj, neuron_ids).await?;
+                        let down = ops.gather_matrix_cols_async(down_proj, neuron_ids).await?;
+                        Ok(NeuronWeights {
+                            d_model,
+                            gate: Some(gate),
+                            up,
+                            down,
+                        })
+                    }
+                    decoder::MlpLayer::DenseUngated {
+                        fc_proj, out_proj, ..
+                    } => {
+                        let up = ops.gather_matrix_rows_async(fc_proj, neuron_ids).await?;
+                        let down = ops.gather_matrix_cols_async(out_proj, neuron_ids).await?;
+                        Ok(NeuronWeights {
+                            d_model,
+                            gate: None,
+                            up,
+                            down,
+                        })
+                    }
+                    decoder::MlpLayer::SparseMoe(moe) => {
+                        let total_routed = moe.num_experts * moe.inter_dim;
+                        let sh_dim = moe.shared_expert.as_ref().map(|s| s.inter_dim).unwrap_or(0);
+                        let mut gate_out = Vec::with_capacity(neuron_ids.len() * d_model);
+                        let mut up_out = Vec::with_capacity(neuron_ids.len() * d_model);
+                        let mut down_out = Vec::with_capacity(neuron_ids.len() * d_model);
+                        let gu_all = moe.gate_up_proj.to_vec_f32_async(self.ctx()).await?;
+                        let dn_all = moe.down_proj.to_vec_f32_async(self.ctx()).await?;
+                        for &nid in neuron_ids {
+                            let idx = nid as usize;
+                            if idx < total_routed {
+                                let e = idx / moe.inter_dim;
+                                let i = idx % moe.inter_dim;
+                                let g_base = (e * 2 * moe.inter_dim + i) * d_model;
+                                let u_base = (e * 2 * moe.inter_dim + moe.inter_dim + i) * d_model;
+                                gate_out.extend_from_slice(&gu_all[g_base..g_base + d_model]);
+                                up_out.extend_from_slice(&gu_all[u_base..u_base + d_model]);
+                                for row in 0..d_model {
+                                    down_out.push(dn_all[(e * d_model + row) * moe.inter_dim + i]);
+                                }
+                            } else if idx < total_routed + sh_dim {
+                                let sh = moe.shared_expert.as_ref().unwrap();
+                                let local = (idx - total_routed) as u32;
+                                let g = ops.gather_matrix_rows_async(&sh.gate_proj, &[local]).await?;
+                                let u = ops.gather_matrix_rows_async(&sh.up_proj, &[local]).await?;
+                                let dn = ops.gather_matrix_cols_async(&sh.down_proj, &[local]).await?;
+                                gate_out.extend_from_slice(&g);
+                                up_out.extend_from_slice(&u);
+                                down_out.extend_from_slice(&dn);
+                            } else {
+                                return Err(LoupeError::ShapeMismatch(format!(
+                                    "MoE neuron id {nid} out of range (total={})",
+                                    total_routed + sh_dim
+                                )));
+                            }
+                        }
+                        Ok(NeuronWeights {
+                            d_model,
+                            gate: Some(gate_out),
+                            up: up_out,
+                            down: down_out,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read static Q/K/V/O weight slices for selected softmax attention heads at `layer`.
+    pub async fn head_weights_async(
+        &self,
+        layer: usize,
+        head_ids: &[u32],
+    ) -> Result<HeadWeights> {
+        let d_model = self.info().hidden_size;
+        let ops = self.ops();
+        match self {
+            LoadedModel::Qwen3(m) => {
+                let (q_m, k_m, v_m, o_m) = m.layer_attn_matrices(layer)?;
+                let n_heads = self.info().num_attention_heads;
+                let n_kv = self.info().num_key_value_heads;
+                let hd = self.info().head_dim;
+                let groups = n_heads / n_kv;
+                let mut q_rows = Vec::with_capacity(head_ids.len() * hd);
+                let mut kv_rows = Vec::with_capacity(head_ids.len() * hd);
+                let mut o_cols = Vec::with_capacity(head_ids.len() * hd);
+                for &h in head_ids {
+                    if (h as usize) >= n_heads {
+                        return Err(LoupeError::ShapeMismatch(format!(
+                            "head {h} out of range (n_heads={n_heads})"
+                        )));
+                    }
+                    let kv_h = (h as usize) / groups;
+                    for c in 0..hd {
+                        q_rows.push(h * (hd as u32) + c as u32);
+                        kv_rows.push((kv_h * hd + c) as u32);
+                        o_cols.push(h * (hd as u32) + c as u32);
+                    }
+                }
+                let q = ops.gather_matrix_rows_async(q_m, &q_rows).await?;
+                let k = ops.gather_matrix_rows_async(k_m, &kv_rows).await?;
+                let v = ops.gather_matrix_rows_async(v_m, &kv_rows).await?;
+                let o = ops.gather_matrix_cols_async(o_m, &o_cols).await?;
+                Ok(HeadWeights {
+                    head_dim: hd,
+                    d_model,
+                    n_heads,
+                    n_kv_heads: n_kv,
+                    q,
+                    k,
+                    v,
+                    o,
+                })
+            }
+            LoadedModel::Decoder(m) => {
+                let blk = m.blocks.get(layer).ok_or_else(|| {
+                    LoupeError::ShapeMismatch(format!(
+                        "layer {layer} out of range (num_layers={})",
+                        m.blocks.len()
+                    ))
+                })?;
+                let a = match &blk.mixer {
+                    decoder::MixerLayer::SoftmaxAttn(a) => a,
+                    decoder::MixerLayer::GatedDeltaNet(_) => {
+                        return Err(LoupeError::Unsupported(format!(
+                            "layer {layer} is Gated DeltaNet, not softmax attention"
+                        )));
+                    }
+                };
+                let n_heads = a.n_heads;
+                let n_kv = a.n_kv_heads;
+                let hd = a.head_dim;
+                let groups = n_heads / n_kv;
+                for &h in head_ids {
+                    if (h as usize) >= n_heads {
+                        return Err(LoupeError::ShapeMismatch(format!(
+                            "head {h} out of range (n_heads={n_heads})"
+                        )));
+                    }
+                }
+                let mut o_cols = Vec::with_capacity(head_ids.len() * hd);
+                for &h in head_ids {
+                    for c in 0..hd {
+                        o_cols.push(h * (hd as u32) + c as u32);
+                    }
+                }
+                let o = ops.gather_matrix_cols_async(&a.o_proj, &o_cols).await?;
+
+                let (q, k, v) = match &a.qkv {
+                    decoder::QkvProjection::Separate {
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        q_has_gate,
+                        k_eq_v,
+                        ..
+                    } => {
+                        let q_stride = if *q_has_gate { 2 * hd } else { hd };
+                        let mut q_rows = Vec::with_capacity(head_ids.len() * hd);
+                        let mut kv_rows = Vec::with_capacity(head_ids.len() * hd);
+                        for &h in head_ids {
+                            let kv_h = (h as usize) / groups;
+                            for c in 0..hd {
+                                q_rows.push((h as usize * q_stride + c) as u32);
+                                kv_rows.push((kv_h * hd + c) as u32);
+                            }
+                        }
+                        let q = ops.gather_matrix_rows_async(q_proj, &q_rows).await?;
+                        // Resolve KV matrices (following kv_shared_source for Gemma 4 E2B if needed)
+                        let (k_mat, v_mat): (&Matrix, &Matrix) = if let Some(kp) = k_proj {
+                            let vp = if *k_eq_v {
+                                kp
+                            } else {
+                                v_proj.as_ref().unwrap_or(kp)
+                            };
+                            (kp, vp)
+                        } else if let Some(src_l) = a.kv_shared_source {
+                            match &m.blocks[src_l].mixer {
+                                decoder::MixerLayer::SoftmaxAttn(sa) => match &sa.qkv {
+                                    decoder::QkvProjection::Separate {
+                                        k_proj: Some(kp),
+                                        v_proj: vp,
+                                        k_eq_v: keqv,
+                                        ..
+                                    } => (kp, if *keqv { kp } else { vp.as_ref().unwrap_or(kp) }),
+                                    _ => {
+                                        return Err(LoupeError::Unsupported(
+                                            "invalid kv_shared_source projection".into(),
+                                        ));
+                                    }
+                                },
+                                _ => {
+                                    return Err(LoupeError::Unsupported(
+                                        "invalid kv_shared_source mixer".into(),
+                                    ));
+                                }
+                            }
+                        } else {
+                            return Err(LoupeError::Unsupported(format!(
+                                "layer {layer} has no k_proj"
+                            )));
+                        };
+                        let k = ops.gather_matrix_rows_async(k_mat, &kv_rows).await?;
+                        let v = ops.gather_matrix_rows_async(v_mat, &kv_rows).await?;
+                        (q, k, v)
+                    }
+                    decoder::QkvProjection::Fused {
+                        qkv_proj,
+                        interleaved,
+                        ..
+                    } => {
+                        let mut q_rows = Vec::with_capacity(head_ids.len() * hd);
+                        let mut k_rows = Vec::with_capacity(head_ids.len() * hd);
+                        let mut v_rows = Vec::with_capacity(head_ids.len() * hd);
+                        for &h in head_ids {
+                            let hu = h as usize;
+                            if *interleaved {
+                                // GPT-NeoX: [H, 3*Dh]
+                                for c in 0..hd {
+                                    q_rows.push((hu * 3 * hd + c) as u32);
+                                    k_rows.push((hu * 3 * hd + hd + c) as u32);
+                                    v_rows.push((hu * 3 * hd + 2 * hd + c) as u32);
+                                }
+                            } else {
+                                // GPT-2: [3, H*Dh]
+                                let qkv_span = n_heads * hd;
+                                for c in 0..hd {
+                                    q_rows.push((hu * hd + c) as u32);
+                                    k_rows.push((qkv_span + hu * hd + c) as u32);
+                                    v_rows.push((2 * qkv_span + hu * hd + c) as u32);
+                                }
+                            }
+                        }
+                        let q = ops.gather_matrix_rows_async(qkv_proj, &q_rows).await?;
+                        let k = ops.gather_matrix_rows_async(qkv_proj, &k_rows).await?;
+                        let v = ops.gather_matrix_rows_async(qkv_proj, &v_rows).await?;
+                        (q, k, v)
+                    }
+                };
+                Ok(HeadWeights {
+                    head_dim: hd,
+                    d_model,
+                    n_heads,
+                    n_kv_heads: n_kv,
+                    q,
+                    k,
+                    v,
+                    o,
+                })
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn embed_rows_blocking(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        pollster::block_on(self.embed_rows_async(token_ids))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn unembed_rows_blocking(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        pollster::block_on(self.unembed_rows_async(token_ids))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn neuron_weights_blocking(&self, layer: usize, neuron_ids: &[u32]) -> Result<NeuronWeights> {
+        pollster::block_on(self.neuron_weights_async(layer, neuron_ids))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn head_weights_blocking(&self, layer: usize, head_ids: &[u32]) -> Result<HeadWeights> {
+        pollster::block_on(self.head_weights_async(layer, head_ids))
+    }
+
+    /// Sample one next token on GPU from an existing logits tensor.
+    pub async fn sample_from_logits_async(
+        &self,
+        logits: &Tensor,
+        params: SampleParams,
+    ) -> Result<SampleResult> {
+        self.ops().sample_next_async(logits, params).await
+    }
+
+    /// Run one forward step (with optional cached `session` and `hooks`/`prepared`) and sample
+    /// the next token on GPU, returning both `SampleResult` and `ForwardOutput`.
+    pub async fn sample_next_async(
+        &self,
+        input_ids: &[u32],
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+        prepared: Option<&PreparedHookProgram>,
+        params: SampleParams,
+    ) -> Result<(SampleResult, ForwardOutput)> {
+        let out = if let Some(prep) = prepared {
+            self.forward_prepared_async(input_ids, 1, session, prep)
+                .await?
+                .0
+        } else {
+            self.forward_async(input_ids, 1, session, hooks).await?
+        };
+        let sample = self.ops().sample_next_async(&out.logits, params).await?;
+        Ok((sample, out))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sample_next_blocking(
+        &self,
+        input_ids: &[u32],
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+        prepared: Option<&PreparedHookProgram>,
+        params: SampleParams,
+    ) -> Result<(SampleResult, ForwardOutput)> {
+        pollster::block_on(self.sample_next_async(input_ids, session, hooks, prepared, params))
     }
 }

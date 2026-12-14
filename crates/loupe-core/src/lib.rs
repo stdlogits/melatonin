@@ -14,9 +14,13 @@ pub use device::GpuContext;
 pub use error::{LoupeError, Result};
 pub use hooks::{
     ForwardOutput, HookAction, HookProgram, PatchSource, Phase, PhaseFilter, PositionSpec,
-    ReadResult, ReadSpec, RunContext, WriteOp,
+    PreparedHookProgram, ReadResult, ReadSpec, RunContext, WriteOp,
 };
-pub use model::{LoadedModel, ModelInfo};
+pub use model::{HeadWeights, LoadedModel, ModelInfo, NeuronWeights};
+pub use ops::interp::{
+    FootprintReadResult, LensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
+    TopUnitsResult,
+};
 pub use ops::Ops;
 pub use site::{SiteDescriptor, SiteId, SiteKind};
 pub use tensor::{DType, Matrix, Tensor, WeightDtype};

@@ -5,6 +5,8 @@
 import initWasm, {
   WasmGpuContext,
   WasmModel,
+  WasmPreparedHookProgram,
+  WasmSae,
   WasmSession,
   WasmWeightBuilder,
 } from "./wasm/loupe_wasm.js";
@@ -82,7 +84,77 @@ export interface LoadModelOptions {
 export interface ForwardOptions {
   batchSize?: number;
   session?: LoupeSession;
-  hooks?: HookProgram;
+  hooks?: HookProgram | PreparedHookProgram;
+}
+
+export interface LensReadResult {
+  nRows: number;
+  topK: number;
+  topIds: Uint32Array;
+  topProbs: Float32Array;
+  probeProbs: Float32Array;
+  logsumexp: Float32Array;
+}
+
+export interface FootprintReadResult {
+  nRows: number;
+  topK: number;
+  topIds: Uint32Array;
+  topScores: Float32Array;
+  probeScores: Float32Array;
+}
+
+export interface SaeTopKResult {
+  nRows: number;
+  topK: number;
+  ids: Uint32Array;
+  acts: Float32Array;
+}
+
+export interface TopUnitsResult {
+  nRows: number;
+  topK: number;
+  posIds: Uint32Array;
+  posScores: Float32Array;
+  posRaw: Float32Array;
+  negIds: Uint32Array;
+  negScores: Float32Array;
+  negRaw: Float32Array;
+}
+
+export interface NeuronWeights {
+  dModel: number;
+  gate: Float32Array | null;
+  up: Float32Array;
+  down: Float32Array;
+}
+
+export interface HeadWeights {
+  headDim: number;
+  dModel: number;
+  q: Float32Array;
+  k: Float32Array;
+  v: Float32Array;
+  o: Float32Array;
+}
+
+export interface SampleOptions {
+  session?: LoupeSession;
+  hooks?: HookProgram | PreparedHookProgram;
+  temperature?: number;
+  topK?: number;
+  topP?: number;
+  seed?: number;
+  returnTopK?: number;
+}
+
+export interface SampleResult {
+  tokenId: number;
+  logprob: number;
+  entropy: number;
+  topIds: Uint32Array;
+  topProbs: Float32Array;
+  reads: Record<string, TensorRead>;
 }
 
 let wasmInitialized = false;
@@ -340,6 +412,68 @@ export class HookProgram {
   }
 }
 
+export class PreparedHookProgram {
+  /** @internal */
+  readonly _inner: WasmPreparedHookProgram;
+
+  constructor(inner: WasmPreparedHookProgram) {
+    this._inner = inner;
+  }
+
+  get numPreloadedBuffers(): number {
+    return this._inner.num_preloaded_buffers();
+  }
+
+  free(): void {
+    this._inner.free();
+  }
+}
+
+export class LoupeSae {
+  /** @internal */
+  readonly _inner: WasmSae;
+  private readonly model: WasmModel;
+
+  constructor(model: WasmModel, inner: WasmSae) {
+    this.model = model;
+    this._inner = inner;
+  }
+
+  get dModel(): number {
+    return this._inner.d_model();
+  }
+
+  get nFeatures(): number {
+    return this._inner.n_features();
+  }
+
+  async encode(x: Float32Array | number[], nRows?: number): Promise<Float32Array> {
+    const arr = toF32(x);
+    const rows = nRows ?? Math.floor(arr.length / this.dModel);
+    return this.model.sae_encode(this._inner, arr, rows);
+  }
+
+  async encodeTopK(
+    x: Float32Array | number[],
+    topK: number,
+    nRows?: number,
+  ): Promise<SaeTopKResult> {
+    const arr = toF32(x);
+    const rows = nRows ?? Math.floor(arr.length / this.dModel);
+    return (await this.model.sae_encode_topk(this._inner, arr, rows, topK)) as SaeTopKResult;
+  }
+
+  async decode(acts: Float32Array | number[], nRows?: number): Promise<Float32Array> {
+    const arr = toF32(acts);
+    const rows = nRows ?? Math.floor(arr.length / this.nFeatures);
+    return this.model.sae_decode(this._inner, arr, rows);
+  }
+
+  free(): void {
+    this._inner.free();
+  }
+}
+
 export class LoupeSession {
   /** @internal */
   readonly _inner: WasmSession;
@@ -434,12 +568,32 @@ export class LoupeModel {
     return new LoupeSession(this.inner.new_session(maxSeq));
   }
 
+  prepareHooks(hooks: HookProgram): PreparedHookProgram {
+    const ser = hooks._serialize();
+    return new PreparedHookProgram(this.inner.prepare_hooks(ser.json, ser.buffers));
+  }
+
   async forward(
     tokens: number[] | Uint32Array,
     options: ForwardOptions = {},
   ): Promise<ForwardOutput> {
     const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
     const batchSize = options.batchSize ?? 1;
+    if (options.hooks instanceof PreparedHookProgram) {
+      if (options.session) {
+        return (await this.inner.forward_prepared_with_session(
+          tokArr,
+          batchSize,
+          options.session._inner,
+          options.hooks._inner,
+        )) as ForwardOutput;
+      }
+      return (await this.inner.forward_prepared(
+        tokArr,
+        batchSize,
+        options.hooks._inner,
+      )) as ForwardOutput;
+    }
     const ser = options.hooks ? options.hooks._serialize() : null;
     if (options.session) {
       return (await this.inner.forward_with_session(
@@ -466,6 +620,203 @@ export class LoupeModel {
     const tokArr = prompt instanceof Uint32Array ? prompt : Uint32Array.from(prompt);
     const ser = hooks ? hooks._serialize() : null;
     return this.inner.generate_greedy(tokArr, maxNewTokens, ser?.json, ser?.buffers);
+  }
+
+  async lensRead(
+    vectors: Float32Array | number[],
+    opts: {
+      nRows?: number;
+      lensMatrix?: Float32Array | number[];
+      topK?: number;
+      probeTokenIds?: number[] | Uint32Array;
+    } = {},
+  ): Promise<LensReadResult> {
+    const vecArr = toF32(vectors);
+    const nRows = opts.nRows ?? Math.floor(vecArr.length / this.info.hidden_size);
+    const mat = opts.lensMatrix ? toF32(opts.lensMatrix) : undefined;
+    const probes = opts.probeTokenIds
+      ? opts.probeTokenIds instanceof Uint32Array
+        ? opts.probeTokenIds
+        : Uint32Array.from(opts.probeTokenIds)
+      : new Uint32Array(0);
+    return (await this.inner.lens_read(
+      vecArr,
+      nRows,
+      mat,
+      opts.topK ?? 10,
+      probes,
+    )) as LensReadResult;
+  }
+
+  async sLensFootprint(
+    vectors: Float32Array | number[],
+    meanE: Float32Array | number[],
+    opts: {
+      nRows?: number;
+      kMatrix?: Float32Array | number[];
+      neutralMean?: Float32Array | number[];
+      covE?: Float32Array | number[];
+      varU?: Float32Array | number[];
+      maskIds?: number[] | Uint32Array;
+      topK?: number;
+      probeTokenIds?: number[] | Uint32Array;
+    } = {},
+  ): Promise<FootprintReadResult> {
+    const vecArr = toF32(vectors);
+    const nRows = opts.nRows ?? Math.floor(vecArr.length / this.info.hidden_size);
+    const masks = opts.maskIds
+      ? opts.maskIds instanceof Uint32Array
+        ? opts.maskIds
+        : Uint32Array.from(opts.maskIds)
+      : new Uint32Array(0);
+    const probes = opts.probeTokenIds
+      ? opts.probeTokenIds instanceof Uint32Array
+        ? opts.probeTokenIds
+        : Uint32Array.from(opts.probeTokenIds)
+      : new Uint32Array(0);
+    return (await this.inner.s_lens_footprint(
+      vecArr,
+      nRows,
+      toF32(meanE),
+      opts.kMatrix ? toF32(opts.kMatrix) : undefined,
+      opts.neutralMean ? toF32(opts.neutralMean) : undefined,
+      opts.covE ? toF32(opts.covE) : undefined,
+      opts.varU ? toF32(opts.varU) : undefined,
+      masks,
+      opts.topK ?? 10,
+      probes,
+    )) as FootprintReadResult;
+  }
+
+  createSae(opts: {
+    dModel: number;
+    nFeatures: number;
+    wEnc: Float32Array | number[];
+    bEnc: Float32Array | number[];
+    wDec: Float32Array | number[];
+    bDec?: Float32Array | number[];
+    threshold?: Float32Array | number[];
+    maxAct?: Float32Array | number[];
+    subtractBDec?: boolean;
+  }): LoupeSae {
+    const inner = this.inner.create_sae(
+      opts.dModel,
+      opts.nFeatures,
+      toF32(opts.wEnc),
+      toF32(opts.bEnc),
+      toF32(opts.wDec),
+      opts.bDec ? toF32(opts.bDec) : undefined,
+      opts.threshold ? toF32(opts.threshold) : undefined,
+      opts.maxAct ? toF32(opts.maxAct) : undefined,
+      opts.subtractBDec ?? false,
+    );
+    return new LoupeSae(this.inner, inner);
+  }
+
+  async topUnits(
+    acts: Float32Array | number[],
+    scalePos: Float32Array | number[],
+    opts: { nRows?: number; scaleNeg?: Float32Array | number[]; topK?: number } = {},
+  ): Promise<TopUnitsResult> {
+    const actsArr = toF32(acts);
+    const spArr = toF32(scalePos);
+    const nRows = opts.nRows ?? Math.floor(actsArr.length / spArr.length);
+    return (await this.inner.top_units(
+      actsArr,
+      nRows,
+      spArr,
+      opts.scaleNeg ? toF32(opts.scaleNeg) : undefined,
+      opts.topK ?? 16,
+    )) as TopUnitsResult;
+  }
+
+  async attnRows(
+    tokens: number[] | Uint32Array,
+    layer: number,
+    opts: { batchSize?: number; heads?: number[]; positions?: number[] } = {},
+  ): Promise<TensorRead> {
+    const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
+    const heads = Uint32Array.from(opts.heads ?? []);
+    const positions = Uint32Array.from(opts.positions ?? []);
+    return (await this.inner.read_attn_rows(
+      tokArr,
+      opts.batchSize ?? 1,
+      layer,
+      heads,
+      positions,
+    )) as TensorRead;
+  }
+
+  async embedRows(tokenIds: number[] | Uint32Array): Promise<Float32Array> {
+    const ids = tokenIds instanceof Uint32Array ? tokenIds : Uint32Array.from(tokenIds);
+    return this.inner.embed_rows(ids);
+  }
+
+  async unembedRows(tokenIds: number[] | Uint32Array): Promise<Float32Array> {
+    const ids = tokenIds instanceof Uint32Array ? tokenIds : Uint32Array.from(tokenIds);
+    return this.inner.unembed_rows(ids);
+  }
+
+  async neuronWeights(layer: number, neuronIds: number[] | Uint32Array): Promise<NeuronWeights> {
+    const ids = neuronIds instanceof Uint32Array ? neuronIds : Uint32Array.from(neuronIds);
+    return (await this.inner.neuron_weights(layer, ids)) as NeuronWeights;
+  }
+
+  async headWeights(layer: number, headIds: number[] | Uint32Array): Promise<HeadWeights> {
+    const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
+    return (await this.inner.head_weights(layer, ids)) as HeadWeights;
+  }
+
+  async sampleNext(
+    tokens: number[] | Uint32Array,
+    opts: SampleOptions = {},
+  ): Promise<SampleResult> {
+    const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
+    const temp = opts.temperature ?? 1.0;
+    const topK = opts.topK ?? 64;
+    const topP = opts.topP ?? 1.0;
+    const seed = opts.seed ?? 0;
+    const retTopK = opts.returnTopK ?? 8;
+
+    if (opts.hooks instanceof PreparedHookProgram) {
+      if (!opts.session) {
+        throw new Error("sampleNext with PreparedHookProgram requires a LoupeSession");
+      }
+      return (await this.inner.sample_next_prepared_with_session(
+        tokArr,
+        opts.session._inner,
+        opts.hooks._inner,
+        temp,
+        topK,
+        topP,
+        seed,
+        retTopK,
+      )) as SampleResult;
+    }
+    const ser = opts.hooks ? opts.hooks._serialize() : null;
+    if (opts.session) {
+      return (await this.inner.sample_next_with_session(
+        tokArr,
+        opts.session._inner,
+        temp,
+        topK,
+        topP,
+        seed,
+        retTopK,
+        ser?.json,
+        ser?.buffers,
+      )) as SampleResult;
+    }
+    return (await this.inner.sample_next(
+      tokArr,
+      temp,
+      topK,
+      topP,
+      seed,
+      retTopK,
+      ser?.json,
+      ser?.buffers,
+    )) as SampleResult;
   }
 
   free(): void {

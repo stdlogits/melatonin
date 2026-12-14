@@ -69,6 +69,20 @@ hp3_w.add("blocks.0.resid_pre", vec, scale=1.0)
 hp3_w.set_units("blocks.1.mlp.act", [0, 3, 7], 0.0)
 out3_w = m3.forward(q3_tokens, hooks=hp3_w)
 
+# C2 native references on qwen3_tiny
+hp3_r = loupe.HookProgram()
+hp3_r.read("blocks.1.resid_post")
+hp3_r.read("blocks.0.mlp.act")
+out3_r = m3.forward(q3_tokens, hooks=hp3_r)
+lens_ref = m3.lens_read(out3_r.reads["blocks.1.resid_post"][0], top_k=8, probe_token_ids=[0, 7, 19, 127])
+acts0 = out3_r.reads["blocks.0.mlp.act"][0]
+scales = np.linspace(0.5, 2.0, acts0.shape[-1], dtype=np.float32)
+topu_ref = m3.top_units(acts0, scale_pos=scales, top_k=8)
+attn_ref = m3.attn_rows(q3_tokens, layer=1, heads=[1, 3], positions=[0, 5])
+emb_ref = m3.embed_rows([3, 19, 44])
+nw_ref = m3.neuron_weights(0, [2, 5])
+samp_ref = m3.sample_next(q3_tokens, temperature=0.8, top_k=16, top_p=0.9, seed=42, return_top_k=6)
+
 m35 = loupe.Model.load(str(root / "fixtures" / "qwen3_5_tiny"))
 hp35 = loupe.HookProgram()
 hp35.read("blocks.0.attn.query_key")
@@ -99,6 +113,17 @@ print(json.dumps({
     "q3_attn_z": np.asarray(out3.reads["blocks.1.attn.z"]).ravel().tolist(),
     "q3_hook_logits": np.asarray(out3_w.logits).ravel().tolist(),
     "q3_greedy": g3,
+    "q3_lens_ids": np.asarray(lens_ref["top_ids"]).ravel().tolist(),
+    "q3_lens_probs": np.asarray(lens_ref["top_probs"]).ravel().tolist(),
+    "q3_lens_probes": np.asarray(lens_ref["probe_probs"]).ravel().tolist(),
+    "q3_topu_pos_ids": np.asarray(topu_ref["pos_ids"]).ravel().tolist(),
+    "q3_topu_pos_scores": np.asarray(topu_ref["pos_scores"]).ravel().tolist(),
+    "q3_attn_rows": np.asarray(attn_ref).ravel().tolist(),
+    "q3_embed_rows": np.asarray(emb_ref).ravel().tolist(),
+    "q3_nw_down": np.asarray(nw_ref["down"]).ravel().tolist(),
+    "q3_samp_tok": int(samp_ref["token_id"]),
+    "q3_samp_ent": float(samp_ref["entropy"]),
+    "q3_samp_top_probs": list(samp_ref["top_probs"]),
     "q35_tokens": q35_tokens,
     "q35_logits": np.asarray(out35.logits).ravel().tolist(),
     "q35_query_key": np.asarray(out35.reads["blocks.0.attn.query_key"]).ravel().tolist(),
@@ -288,8 +313,34 @@ async function main() {
         const hp3W = new mod.HookProgram()
           .add("blocks.0.resid_pre", vec, { scale: 1.0 })
           .setUnits("blocks.1.mlp.act", [0, 3, 7], 0.0);
-        const out3W = await m3.forward(q3Tokens, { hooks: hp3W });
+        const prep3W = m3.prepareHooks(hp3W);
+        const out3W = await m3.forward(q3Tokens, { hooks: prep3W });
+        prep3W.free();
         const g3 = Array.from(await m3.generateGreedy(q3Tokens.slice(0, 4), 16));
+
+        // C2 ops in browser WebGPU
+        const hp3R = new mod.HookProgram().read("blocks.1.resid_post").read("blocks.0.mlp.act");
+        const out3R = await m3.forward(q3Tokens, { hooks: hp3R });
+        const lensOut = await m3.lensRead(out3R.reads["blocks.1.resid_post"].data, {
+          nRows: q3Tokens.length,
+          topK: 8,
+          probeTokenIds: [0, 7, 19, 127],
+        });
+        const acts0 = out3R.reads["blocks.0.mlp.act"].data;
+        const nUnits = acts0.length / q3Tokens.length;
+        const scales = new Float32Array(nUnits);
+        for (let i = 0; i < nUnits; i++) scales[i] = 0.5 + (1.5 * i) / (nUnits - 1);
+        const topuOut = await m3.topUnits(acts0, scales, { nRows: q3Tokens.length, topK: 8 });
+        const attnOut = await m3.attnRows(q3Tokens, 1, { heads: [1, 3], positions: [0, 5] });
+        const embOut = await m3.embedRows([3, 19, 44]);
+        const nwOut = await m3.neuronWeights(0, [2, 5]);
+        const sampOut = await m3.sampleNext(q3Tokens, {
+          temperature: 0.8,
+          topK: 16,
+          topP: 0.9,
+          seed: 42,
+          returnTopK: 6,
+        });
         m3.free();
 
         // 2. qwen3_tiny in packed f16 weights (browser default!)
@@ -341,6 +392,17 @@ async function main() {
           q3AttnZ: Array.from(out3.reads["blocks.1.attn.z"].data),
           q3HookLogits: Array.from(out3W.logits),
           q3Greedy: g3,
+          q3LensIds: Array.from(lensOut.topIds),
+          q3LensProbs: Array.from(lensOut.topProbs),
+          q3LensProbes: Array.from(lensOut.probeProbs),
+          q3TopuPosIds: Array.from(topuOut.posIds),
+          q3TopuPosScores: Array.from(topuOut.posScores),
+          q3AttnRows: Array.from(attnOut.data),
+          q3EmbedRows: Array.from(embOut),
+          q3NwDown: Array.from(nwOut.down),
+          q3SampTok: sampOut.tokenId,
+          q3SampEnt: sampOut.entropy,
+          q3SampTopProbs: Array.from(sampOut.topProbs),
           q3F16Logits: Array.from(out3f16.logits),
           q3F16Greedy: g3f16,
           q35Logits: Array.from(out35.logits),
@@ -368,6 +430,13 @@ async function main() {
       ["qwen3_tiny f32 blocks.0.mlp.act", maxAbs(res.q3MlpAct, ref.q3_mlp_act), cosSim(res.q3MlpAct, ref.q3_mlp_act), 1e-5],
       ["qwen3_tiny f32 blocks.1.attn.z", maxAbs(res.q3AttnZ, ref.q3_attn_z), cosSim(res.q3AttnZ, ref.q3_attn_z), 1e-5],
       ["qwen3_tiny f32 hooks (add+setUnits)", maxAbs(res.q3HookLogits, ref.q3_hook_logits), cosSim(res.q3HookLogits, ref.q3_hook_logits), 1e-5],
+      ["qwen3_tiny f32 C2 lensRead probs", maxAbs(res.q3LensProbs, ref.q3_lens_probs), cosSim(res.q3LensProbs, ref.q3_lens_probs), 1e-6],
+      ["qwen3_tiny f32 C2 lensRead probes", maxAbs(res.q3LensProbes, ref.q3_lens_probes), cosSim(res.q3LensProbes, ref.q3_lens_probes), 1e-6],
+      ["qwen3_tiny f32 C2 topUnits scores", maxAbs(res.q3TopuPosScores, ref.q3_topu_pos_scores), cosSim(res.q3TopuPosScores, ref.q3_topu_pos_scores), 1e-6],
+      ["qwen3_tiny f32 C2 attnRows", maxAbs(res.q3AttnRows, ref.q3_attn_rows), cosSim(res.q3AttnRows, ref.q3_attn_rows), 1e-6],
+      ["qwen3_tiny f32 C2 embedRows", maxAbs(res.q3EmbedRows, ref.q3_embed_rows), cosSim(res.q3EmbedRows, ref.q3_embed_rows), 1e-6],
+      ["qwen3_tiny f32 C2 neuronWeights.down", maxAbs(res.q3NwDown, ref.q3_nw_down), cosSim(res.q3NwDown, ref.q3_nw_down), 1e-6],
+      ["qwen3_tiny f32 C2 sampleNext probs", maxAbs(res.q3SampTopProbs, ref.q3_samp_top_probs), cosSim(res.q3SampTopProbs, ref.q3_samp_top_probs), 1e-6],
       ["qwen3_tiny f16 logits vs native f32", maxAbs(res.q3F16Logits, ref.q3_logits), cosSim(res.q3F16Logits, ref.q3_logits), 5e-3],
       ["qwen3_5_tiny f32 logits vs native", maxAbs(res.q35Logits, ref.q35_logits), cosSim(res.q35Logits, ref.q35_logits), 1e-5],
       ["qwen3_5_tiny f32 recurrent decode", maxAbs(res.q35StepLogits, res.q35Logits), cosSim(res.q35StepLogits, res.q35Logits), 1e-5],
@@ -393,7 +462,16 @@ async function main() {
     if (JSON.stringify(res.q35Greedy) !== JSON.stringify(ref.q35_greedy)) {
       throw new Error(`q35 f32 greedy mismatch: browser=${res.q35Greedy} native=${ref.q35_greedy}`);
     }
-    console.log(`  greedy 16 tokens: qwen3(f32)=match, qwen3(f16)=match, qwen3_5(f32)=match`);
+    if (JSON.stringify(res.q3LensIds) !== JSON.stringify(ref.q3_lens_ids)) {
+      throw new Error(`C2 lensRead topIds mismatch`);
+    }
+    if (JSON.stringify(res.q3TopuPosIds) !== JSON.stringify(ref.q3_topu_pos_ids)) {
+      throw new Error(`C2 topUnits posIds mismatch`);
+    }
+    if (res.q3SampTok !== ref.q3_samp_tok || Math.abs(res.q3SampEnt - ref.q3_samp_ent) > 1e-6) {
+      throw new Error(`C2 sampleNext mismatch: browser=(${res.q3SampTok},${res.q3SampEnt}) native=(${ref.q3_samp_tok},${ref.q3_samp_ent})`);
+    }
+    console.log(`  greedy 16 tokens: qwen3(f32)=match, qwen3(f16)=match, qwen3_5(f32)=match; C2 sampleNext token+entropy=exact match`);
 
     if (ref.tok_ref && res.tokOut) {
       if (JSON.stringify(res.tokOut.ids) !== JSON.stringify(ref.tok_ref.ids)) {

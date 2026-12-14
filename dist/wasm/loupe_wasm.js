@@ -81,6 +81,52 @@ export class WasmModel {
         wasm.__wbg_wasmmodel_free(ptr, 0);
     }
     /**
+     * @param {number} d_model
+     * @param {number} n_features
+     * @param {Float32Array | number[]} w_enc
+     * @param {Float32Array | number[]} b_enc
+     * @param {Float32Array | number[]} w_dec
+     * @param {Float32Array | null | undefined} b_dec
+     * @param {Float32Array | null | undefined} threshold
+     * @param {Float32Array | null | undefined} max_act
+     * @param {boolean} subtract_b_dec
+     * @returns {WasmSae}
+     */
+    create_sae(d_model, n_features, w_enc, b_enc, w_dec, b_dec, threshold, max_act, subtract_b_dec) {
+        const val4 = +d_model;
+        const val5 = +n_features;
+        const val6 = +subtract_b_dec;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passArrayF32ToWasm0(w_enc, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArrayF32ToWasm0(b_enc, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passArrayF32ToWasm0(w_dec, wasm.__wbindgen_malloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 4, 4); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.wasmmodel_create_sae(this.__wbg_ptr, val4, val5, ptr0, len0, ptr1, len1, ptr2, len2, isLikeNone(b_dec) ? 0 : addToExternrefTable0(b_dec), isLikeNone(threshold) ? 0 : addToExternrefTable0(threshold), isLikeNone(max_act) ? 0 : addToExternrefTable0(max_act), val6);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return WasmSae.__wrap(ret[0]);
+    }
+    /**
+     * @param {Uint32Array | number[]} token_ids
+     * @returns {Promise<Float32Array>}
+     */
+    embed_rows(token_ids) {
+        const ptr0 = passArray32ToWasm0(token_ids, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_embed_rows(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
      * Run a stateless forward pass asynchronously on WebGPU.
      * @param {Uint32Array | number[]} tokens
      * @param {number} batch_size
@@ -102,6 +148,36 @@ export class WasmModel {
             throw e;
         }
         const ret = wasm.wasmmodel_forward(this.__wbg_ptr, ptr0, len0, val3, ptr1, len1, isLikeNone(hook_buffers) ? 0 : addToExternrefTable0(hook_buffers));
+        return ret;
+    }
+    /**
+     * @param {Uint32Array | number[]} tokens
+     * @param {number} batch_size
+     * @param {WasmPreparedHookProgram} prepared
+     * @returns {Promise<any>}
+     */
+    forward_prepared(tokens, batch_size, prepared) {
+        _assertClass(prepared, WasmPreparedHookProgram);
+        const val2 = +batch_size;
+        const ptr0 = passArray32ToWasm0(tokens, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_forward_prepared(this.__wbg_ptr, ptr0, len0, val2, prepared.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @param {Uint32Array | number[]} tokens
+     * @param {number} batch_size
+     * @param {WasmSession} session
+     * @param {WasmPreparedHookProgram} prepared
+     * @returns {Promise<any>}
+     */
+    forward_prepared_with_session(tokens, batch_size, session, prepared) {
+        _assertClass(session, WasmSession);
+        _assertClass(prepared, WasmPreparedHookProgram);
+        const val2 = +batch_size;
+        const ptr0 = passArray32ToWasm0(tokens, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_forward_prepared_with_session(this.__wbg_ptr, ptr0, len0, val2, session.__wbg_ptr, prepared.__wbg_ptr);
         return ret;
     }
     /**
@@ -182,6 +258,18 @@ export class WasmModel {
         return ret;
     }
     /**
+     * @param {number} layer
+     * @param {Uint32Array | number[]} head_ids
+     * @returns {Promise<any>}
+     */
+    head_weights(layer, head_ids) {
+        const val2 = +layer;
+        const ptr0 = passArray32ToWasm0(head_ids, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_head_weights(this.__wbg_ptr, val2, ptr0, len0);
+        return ret;
+    }
+    /**
      * @returns {any}
      */
     info() {
@@ -192,12 +280,259 @@ export class WasmModel {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * @param {Float32Array | number[]} vectors
+     * @param {number} n_rows
+     * @param {Float32Array | null | undefined} lens_matrix
+     * @param {number} top_k
+     * @param {Uint32Array | number[]} probe_token_ids
+     * @returns {Promise<any>}
+     */
+    lens_read(vectors, n_rows, lens_matrix, top_k, probe_token_ids) {
+        const val3 = +n_rows;
+        const val4 = +top_k;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passArrayF32ToWasm0(vectors, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray32ToWasm0(probe_token_ids, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.wasmmodel_lens_read(this.__wbg_ptr, ptr0, len0, val3, isLikeNone(lens_matrix) ? 0 : addToExternrefTable0(lens_matrix), val4, ptr1, len1);
+        return ret;
+    }
+    /**
+     * @param {number} layer
+     * @param {Uint32Array | number[]} neuron_ids
+     * @returns {Promise<any>}
+     */
+    neuron_weights(layer, neuron_ids) {
+        const val2 = +layer;
+        const ptr0 = passArray32ToWasm0(neuron_ids, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_neuron_weights(this.__wbg_ptr, val2, ptr0, len0);
+        return ret;
+    }
+    /**
      * @param {number} max_seq
      * @returns {WasmSession}
      */
     new_session(max_seq) {
         const ret = wasm.wasmmodel_new_session(this.__wbg_ptr, max_seq);
         return WasmSession.__wrap(ret);
+    }
+    /**
+     * @param {string | null} [hooks_json]
+     * @param {Array<any> | null} [hook_buffers]
+     * @returns {WasmPreparedHookProgram}
+     */
+    prepare_hooks(hooks_json, hook_buffers) {
+        var ptr0 = isLikeNone(hooks_json) ? 0 : passStringToWasm0(hooks_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_prepare_hooks(this.__wbg_ptr, ptr0, len0, isLikeNone(hook_buffers) ? 0 : addToExternrefTable0(hook_buffers));
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return WasmPreparedHookProgram.__wrap(ret[0]);
+    }
+    /**
+     * @param {Uint32Array | number[]} tokens
+     * @param {number} batch_size
+     * @param {number} layer
+     * @param {Uint32Array | number[]} heads
+     * @param {Uint32Array | number[]} positions
+     * @returns {Promise<any>}
+     */
+    read_attn_rows(tokens, batch_size, layer, heads, positions) {
+        const val4 = +batch_size;
+        const val5 = +layer;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passArray32ToWasm0(tokens, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray32ToWasm0(heads, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passArray32ToWasm0(positions, wasm.__wbindgen_malloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 4, 4); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.wasmmodel_read_attn_rows(this.__wbg_ptr, ptr0, len0, val4, val5, ptr1, len1, ptr2, len2);
+        return ret;
+    }
+    /**
+     * @param {Float32Array | number[]} vectors
+     * @param {number} n_rows
+     * @param {Float32Array | number[]} mean_e
+     * @param {Float32Array | null | undefined} k_matrix
+     * @param {Float32Array | null | undefined} neutral_mean
+     * @param {Float32Array | null | undefined} cov_e
+     * @param {Float32Array | null | undefined} var_u
+     * @param {Uint32Array | number[]} mask_ids
+     * @param {number} top_k
+     * @param {Uint32Array | number[]} probe_token_ids
+     * @returns {Promise<any>}
+     */
+    s_lens_footprint(vectors, n_rows, mean_e, k_matrix, neutral_mean, cov_e, var_u, mask_ids, top_k, probe_token_ids) {
+        const val5 = +n_rows;
+        const val6 = +top_k;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        try {
+            ptr0 = passArrayF32ToWasm0(vectors, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArrayF32ToWasm0(mean_e, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passArray32ToWasm0(mask_ids, wasm.__wbindgen_malloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = passArray32ToWasm0(probe_token_ids, wasm.__wbindgen_malloc);
+            len3 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 4, 4); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 4, 4); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.wasmmodel_s_lens_footprint(this.__wbg_ptr, ptr0, len0, val5, ptr1, len1, isLikeNone(k_matrix) ? 0 : addToExternrefTable0(k_matrix), isLikeNone(neutral_mean) ? 0 : addToExternrefTable0(neutral_mean), isLikeNone(cov_e) ? 0 : addToExternrefTable0(cov_e), isLikeNone(var_u) ? 0 : addToExternrefTable0(var_u), ptr2, len2, val6, ptr3, len3);
+        return ret;
+    }
+    /**
+     * @param {WasmSae} sae
+     * @param {Float32Array | number[]} acts
+     * @param {number} n_rows
+     * @returns {Promise<Float32Array>}
+     */
+    sae_decode(sae, acts, n_rows) {
+        _assertClass(sae, WasmSae);
+        const val2 = +n_rows;
+        const ptr0 = passArrayF32ToWasm0(acts, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_sae_decode(this.__wbg_ptr, sae.__wbg_ptr, ptr0, len0, val2);
+        return ret;
+    }
+    /**
+     * @param {WasmSae} sae
+     * @param {Float32Array | number[]} x
+     * @param {number} n_rows
+     * @returns {Promise<Float32Array>}
+     */
+    sae_encode(sae, x, n_rows) {
+        _assertClass(sae, WasmSae);
+        const val2 = +n_rows;
+        const ptr0 = passArrayF32ToWasm0(x, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_sae_encode(this.__wbg_ptr, sae.__wbg_ptr, ptr0, len0, val2);
+        return ret;
+    }
+    /**
+     * @param {WasmSae} sae
+     * @param {Float32Array | number[]} x
+     * @param {number} n_rows
+     * @param {number} top_k
+     * @returns {Promise<any>}
+     */
+    sae_encode_topk(sae, x, n_rows, top_k) {
+        _assertClass(sae, WasmSae);
+        const val2 = +n_rows;
+        const val3 = +top_k;
+        const ptr0 = passArrayF32ToWasm0(x, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_sae_encode_topk(this.__wbg_ptr, sae.__wbg_ptr, ptr0, len0, val2, val3);
+        return ret;
+    }
+    /**
+     * @param {Uint32Array | number[]} tokens
+     * @param {number} temperature
+     * @param {number} top_k
+     * @param {number} top_p
+     * @param {number} seed
+     * @param {number} return_top_k
+     * @param {string | null} [hooks_json]
+     * @param {Array<any> | null} [hook_buffers]
+     * @returns {Promise<any>}
+     */
+    sample_next(tokens, temperature, top_k, top_p, seed, return_top_k, hooks_json, hook_buffers) {
+        const val3 = +temperature;
+        const val4 = +top_k;
+        const val5 = +top_p;
+        const val6 = +seed;
+        const val7 = +return_top_k;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passArray32ToWasm0(tokens, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = isLikeNone(hooks_json) ? 0 : passStringToWasm0(hooks_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.wasmmodel_sample_next(this.__wbg_ptr, ptr0, len0, val3, val4, val5, val6, val7, ptr1, len1, isLikeNone(hook_buffers) ? 0 : addToExternrefTable0(hook_buffers));
+        return ret;
+    }
+    /**
+     * @param {Uint32Array | number[]} tokens
+     * @param {WasmSession} session
+     * @param {WasmPreparedHookProgram} prepared
+     * @param {number} temperature
+     * @param {number} top_k
+     * @param {number} top_p
+     * @param {number} seed
+     * @param {number} return_top_k
+     * @returns {Promise<any>}
+     */
+    sample_next_prepared_with_session(tokens, session, prepared, temperature, top_k, top_p, seed, return_top_k) {
+        _assertClass(session, WasmSession);
+        _assertClass(prepared, WasmPreparedHookProgram);
+        const val2 = +temperature;
+        const val3 = +top_k;
+        const val4 = +top_p;
+        const val5 = +seed;
+        const val6 = +return_top_k;
+        const ptr0 = passArray32ToWasm0(tokens, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_sample_next_prepared_with_session(this.__wbg_ptr, ptr0, len0, session.__wbg_ptr, prepared.__wbg_ptr, val2, val3, val4, val5, val6);
+        return ret;
+    }
+    /**
+     * @param {Uint32Array | number[]} tokens
+     * @param {WasmSession} session
+     * @param {number} temperature
+     * @param {number} top_k
+     * @param {number} top_p
+     * @param {number} seed
+     * @param {number} return_top_k
+     * @param {string | null} [hooks_json]
+     * @param {Array<any> | null} [hook_buffers]
+     * @returns {Promise<any>}
+     */
+    sample_next_with_session(tokens, session, temperature, top_k, top_p, seed, return_top_k, hooks_json, hook_buffers) {
+        _assertClass(session, WasmSession);
+        const val3 = +temperature;
+        const val4 = +top_k;
+        const val5 = +top_p;
+        const val6 = +seed;
+        const val7 = +return_top_k;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passArray32ToWasm0(tokens, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = isLikeNone(hooks_json) ? 0 : passStringToWasm0(hooks_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.wasmmodel_sample_next_with_session(this.__wbg_ptr, ptr0, len0, session.__wbg_ptr, val3, val4, val5, val6, val7, ptr1, len1, isLikeNone(hook_buffers) ? 0 : addToExternrefTable0(hook_buffers));
+        return ret;
     }
     /**
      * @returns {Array<any>}
@@ -216,8 +551,110 @@ export class WasmModel {
         }
         return takeFromExternrefTable0(ret[0]);
     }
+    /**
+     * @param {Float32Array | number[]} acts
+     * @param {number} n_rows
+     * @param {Float32Array | number[]} scale_pos
+     * @param {Float32Array | null | undefined} scale_neg
+     * @param {number} top_k
+     * @returns {Promise<any>}
+     */
+    top_units(acts, n_rows, scale_pos, scale_neg, top_k) {
+        const val3 = +n_rows;
+        const val4 = +top_k;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passArrayF32ToWasm0(acts, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArrayF32ToWasm0(scale_pos, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.wasmmodel_top_units(this.__wbg_ptr, ptr0, len0, val3, ptr1, len1, isLikeNone(scale_neg) ? 0 : addToExternrefTable0(scale_neg), val4);
+        return ret;
+    }
+    /**
+     * @param {Uint32Array | number[]} token_ids
+     * @returns {Promise<Float32Array>}
+     */
+    unembed_rows(token_ids) {
+        const ptr0 = passArray32ToWasm0(token_ids, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmmodel_unembed_rows(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
 }
 if (Symbol.dispose) WasmModel.prototype[Symbol.dispose] = WasmModel.prototype.free;
+
+/**
+ * Pre-uploaded GPU hook program for zero-allocation reuse across decode steps.
+ */
+export class WasmPreparedHookProgram {
+    static __wrap(ptr) {
+        const obj = Object.create(WasmPreparedHookProgram.prototype);
+        obj.__wbg_ptr = ptr;
+        WasmPreparedHookProgramFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmPreparedHookProgramFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmpreparedhookprogram_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    num_preloaded_buffers() {
+        const ret = wasm.wasmpreparedhookprogram_num_preloaded_buffers(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+}
+if (Symbol.dispose) WasmPreparedHookProgram.prototype[Symbol.dispose] = WasmPreparedHookProgram.prototype.free;
+
+/**
+ * GPU-resident Sparse Autoencoder weights (ReLU or JumpReLU).
+ */
+export class WasmSae {
+    static __wrap(ptr) {
+        const obj = Object.create(WasmSae.prototype);
+        obj.__wbg_ptr = ptr;
+        WasmSaeFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmSaeFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmsae_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    d_model() {
+        const ret = wasm.wasmsae_d_model(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    n_features() {
+        const ret = wasm.wasmsae_n_features(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+}
+if (Symbol.dispose) WasmSae.prototype[Symbol.dispose] = WasmSae.prototype.free;
 
 /**
  * Persistent KV / recurrent cache, GPU activation cache, and `StateBank` across prefill & decode.
@@ -1046,23 +1483,23 @@ function __wbg_get_imports() {
             arg0.writeBuffer(arg1, arg2, getArrayU8FromWasm0(arg3, arg4), arg5, arg6);
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 283, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 394, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUDevice")], shim_idx: 231, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUDevice")], shim_idx: 342, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("any")], shim_idx: 231, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__23);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("any")], shim_idx: 342, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__44);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("undefined")], shim_idx: 231, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__24);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("undefined")], shim_idx: 342, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__45);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0) {
@@ -1119,15 +1556,15 @@ function wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bin
     }
 }
 
-function wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__23(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__23(arg0, arg1, arg2);
+function wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__44(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__44(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
 }
 
-function wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__24(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__24(arg0, arg1, arg2);
+function wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__45(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__45(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
@@ -1166,6 +1603,12 @@ const WasmGpuContextFinalization = (typeof FinalizationRegistry === 'undefined')
 const WasmModelFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmmodel_free(ptr, 1));
+const WasmPreparedHookProgramFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmpreparedhookprogram_free(ptr, 1));
+const WasmSaeFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmsae_free(ptr, 1));
 const WasmSessionFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmsession_free(ptr, 1));

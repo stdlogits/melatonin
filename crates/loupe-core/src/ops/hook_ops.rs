@@ -6,7 +6,8 @@ use crate::cache::StateBank;
 use crate::device::UniformArena;
 use crate::error::{LoupeError, Result};
 use crate::hooks::{
-    HookAction, HookProgram, PatchSource, PositionSpec, ReadResult, ReadSpec, RunContext, WriteOp,
+    HookAction, HookProgram, PatchSource, PositionSpec, PreparedHookProgram, ReadResult, ReadSpec,
+    RunContext, WriteOp,
 };
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic, LayoutKind};
 use crate::ops::shaders::{
@@ -138,15 +139,181 @@ pub struct PendingRead {
     pub dtype: DType,
 }
 
+impl PreparedHookProgram {
+    /// Pre-upload all static hook payloads onto the GPU and pre-compile any custom WGSL
+    /// pipelines so subsequent decode steps execute with zero payload allocations/uploads.
+    pub fn prepare(ops: &Ops, program: &HookProgram) -> Result<Self> {
+        let mut buffers = HashMap::new();
+        for (site, actions) in &program.sites {
+            for (action_idx, action) in actions.iter().enumerate() {
+                match action {
+                    HookAction::Read {
+                        spec: ReadSpec::Units { indices, .. },
+                        ..
+                    } => {
+                        if !indices.is_empty() {
+                            buffers.insert(
+                                (site.clone(), action_idx, 0),
+                                Tensor::from_u32_slice(
+                                    &ops.ctx,
+                                    "prep-read-units",
+                                    vec![indices.len()],
+                                    indices,
+                                )?,
+                            );
+                        }
+                    }
+                    HookAction::Write { op, .. } => match op {
+                        WriteOp::Add { vector, .. } => {
+                            if !vector.is_empty() {
+                                buffers.insert(
+                                    (site.clone(), action_idx, 0),
+                                    Tensor::from_f32_slice(
+                                        &ops.ctx,
+                                        "prep-add-vec",
+                                        vec![vector.len()],
+                                        vector,
+                                    )?,
+                                );
+                            }
+                        }
+                        WriteOp::ProjectOut {
+                            read_rows,
+                            write_rows,
+                            rank,
+                            dim,
+                            ..
+                        } => {
+                            if *rank > 0 && !read_rows.is_empty() && !write_rows.is_empty() {
+                                buffers.insert(
+                                    (site.clone(), action_idx, 0),
+                                    Tensor::from_f32_slice(
+                                        &ops.ctx,
+                                        "prep-proj-r",
+                                        vec![*rank, *dim],
+                                        read_rows,
+                                    )?,
+                                );
+                                buffers.insert(
+                                    (site.clone(), action_idx, 1),
+                                    Tensor::from_f32_slice(
+                                        &ops.ctx,
+                                        "prep-proj-w",
+                                        vec![*rank, *dim],
+                                        write_rows,
+                                    )?,
+                                );
+                            }
+                        }
+                        WriteOp::SetUnits {
+                            indices, values, ..
+                        } => {
+                            if !indices.is_empty() {
+                                buffers.insert(
+                                    (site.clone(), action_idx, 0),
+                                    Tensor::from_u32_slice(
+                                        &ops.ctx,
+                                        "prep-set-units",
+                                        vec![indices.len()],
+                                        indices,
+                                    )?,
+                                );
+                            }
+                            if !values.is_empty() {
+                                buffers.insert(
+                                    (site.clone(), action_idx, 1),
+                                    Tensor::from_f32_slice(
+                                        &ops.ctx,
+                                        "prep-set-vals",
+                                        vec![values.len()],
+                                        values,
+                                    )?,
+                                );
+                            }
+                        }
+                        WriteOp::MeanAblateUnits { indices, .. } => {
+                            if !indices.is_empty() {
+                                buffers.insert(
+                                    (site.clone(), action_idx, 0),
+                                    Tensor::from_u32_slice(
+                                        &ops.ctx,
+                                        "prep-mean-units",
+                                        vec![indices.len()],
+                                        indices,
+                                    )?,
+                                );
+                            }
+                        }
+                        WriteOp::Patch {
+                            source: PatchSource::HostData { values, shape },
+                            ..
+                        } => {
+                            if !values.is_empty() {
+                                buffers.insert(
+                                    (site.clone(), action_idx, 0),
+                                    Tensor::from_f32_slice(
+                                        &ops.ctx,
+                                        "prep-patch-src",
+                                        shape.clone(),
+                                        values,
+                                    )?,
+                                );
+                            }
+                        }
+                        WriteOp::CustomWgsl {
+                            source,
+                            entry_point,
+                            params,
+                            ..
+                        } => {
+                            let _ = ops.kernels.get_or_compile(
+                                &format!("custom-hook:{site}"),
+                                source,
+                                entry_point,
+                                LayoutKind::CustomHook,
+                            );
+                            if !params.is_empty() {
+                                buffers.insert(
+                                    (site.clone(), action_idx, 0),
+                                    Tensor::from_f32_slice(
+                                        &ops.ctx,
+                                        "prep-custom-params",
+                                        vec![params.len()],
+                                        params,
+                                    )?,
+                                );
+                            }
+                        }
+                        WriteOp::Patch {
+                            source: PatchSource::GpuTensor(_),
+                            ..
+                        } => {}
+                    },
+                    HookAction::Read { .. } | HookAction::CacheToGpu { .. } => {}
+                }
+            }
+        }
+        let pos_zero = Tensor::from_u32_slice(&ops.ctx, "prep-pos-0", vec![1], &[0u32])?;
+        Ok(Self {
+            program: program.clone(),
+            buffers,
+            pos_zero,
+        })
+    }
+}
+
 /// Executes attached hooks at named sites during a forward pass, collecting pending staging
 /// readbacks and GPU-cached tensors.
 pub struct HookRunner<'a> {
     ops: &'a Ops,
     program: &'a HookProgram,
+    prepared: Option<&'a PreparedHookProgram>,
     run_ctx: RunContext,
     state_bank: Option<&'a StateBank>,
     pub pending_reads: Vec<PendingRead>,
     pub gpu_cache: HashMap<String, Tensor>,
+    /// Number of host-to-GPU payload uploads performed during this pass (`0` for prepared decode steps).
+    pub payload_uploads: usize,
 }
 
 impl<'a> HookRunner<'a> {
@@ -159,11 +326,73 @@ impl<'a> HookRunner<'a> {
         Self {
             ops,
             program,
+            prepared: None,
             run_ctx,
             state_bank,
             pending_reads: Vec::new(),
             gpu_cache: HashMap::new(),
+            payload_uploads: 0,
         }
+    }
+
+    pub fn with_prepared(
+        ops: &'a Ops,
+        prepared: &'a PreparedHookProgram,
+        run_ctx: RunContext,
+        state_bank: Option<&'a StateBank>,
+    ) -> Self {
+        Self {
+            ops,
+            program: &prepared.program,
+            prepared: Some(prepared),
+            run_ctx,
+            state_bank,
+            pending_reads: Vec::new(),
+            gpu_cache: HashMap::new(),
+            payload_uploads: 0,
+        }
+    }
+
+    fn get_or_upload_pos(&mut self, pos: &[u32]) -> Result<Tensor> {
+        if pos == [0u32]
+            && let Some(prep) = self.prepared
+        {
+            return Ok(prep.pos_zero.clone());
+        }
+        self.payload_uploads += 1;
+        Tensor::from_u32_slice(&self.ops.ctx, "hook-pos", vec![pos.len()], pos)
+    }
+
+    fn get_or_upload_f32(
+        &mut self,
+        site: &str,
+        action_idx: usize,
+        sub_id: u8,
+        label: &str,
+        shape: Vec<usize>,
+        data: &[f32],
+    ) -> Result<Tensor> {
+        if let Some(t) = self.prepared.and_then(|p| p.get_buf(site, action_idx, sub_id)) {
+            return Ok(t.clone());
+        }
+        self.payload_uploads += 1;
+        Tensor::from_f32_slice(&self.ops.ctx, label, shape, data)
+    }
+
+    fn get_or_upload_u32(
+        &mut self,
+        site: &str,
+        action_idx: usize,
+        sub_id: u8,
+        label: &str,
+        shape: Vec<usize>,
+        data: &[u32],
+    ) -> Result<Tensor> {
+        if let Some(t) = self.prepared.and_then(|p| p.get_buf(site, action_idx, sub_id)) {
+            return Ok(t.clone());
+        }
+        self.payload_uploads += 1;
+        Tensor::from_u32_slice(&self.ops.ctx, label, shape, data)
     }
 
     pub fn has_site(&self, site: &str) -> bool {
@@ -190,7 +419,7 @@ impl<'a> HookRunner<'a> {
         let Some(actions) = self.program.actions(site) else {
             return Ok(());
         };
-        for action in actions {
+        for (action_idx, action) in actions.iter().enumerate() {
             match action {
                 HookAction::Read {
                     tag,
@@ -201,7 +430,9 @@ impl<'a> HookRunner<'a> {
                     if !phase.matches(self.run_ctx.phase, self.run_ctx.step) {
                         continue;
                     }
-                    self.exec_read(site, tag, tensor, spec, positions, encoder, uniforms)?;
+                    self.exec_read(
+                        site, action_idx, tag, tensor, spec, positions, encoder, uniforms,
+                    )?;
                 }
                 HookAction::CacheToGpu {
                     slot,
@@ -221,7 +452,7 @@ impl<'a> HookRunner<'a> {
                     if !phase.matches(self.run_ctx.phase, self.run_ctx.step) {
                         continue;
                     }
-                    self.exec_write(site, tensor, op, positions, encoder, uniforms)?;
+                    self.exec_write(site, action_idx, tensor, op, positions, encoder, uniforms)?;
                 }
             }
         }
@@ -246,6 +477,7 @@ impl<'a> HookRunner<'a> {
     fn exec_read(
         &mut self,
         site: &str,
+        action_idx: usize,
         tag: &str,
         tensor: &Tensor,
         spec: &ReadSpec,
@@ -346,9 +578,15 @@ impl<'a> HookRunner<'a> {
                 }
 
                 let gathered = self.ops.alloc_tensor("hook-gather-units", out_shape.clone(), DType::F32);
-                let pos_buf = Tensor::from_u32_slice(&self.ops.ctx, "hook-pos", vec![pos.len()], &pos)?;
-                let unit_buf =
-                    Tensor::from_u32_slice(&self.ops.ctx, "hook-units", vec![indices.len()], indices)?;
+                let pos_buf = self.get_or_upload_pos(&pos)?;
+                let unit_buf = self.get_or_upload_u32(
+                    site,
+                    action_idx,
+                    0,
+                    "hook-units",
+                    vec![indices.len()],
+                    indices,
+                )?;
 
                 let entries = [
                     bgl_uniform_dynamic(0),
@@ -470,7 +708,7 @@ impl<'a> HookRunner<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn gather_rows(
-        &self,
+        &mut self,
         tensor: &Tensor,
         batch: usize,
         seq_len: usize,
@@ -482,7 +720,7 @@ impl<'a> HookRunner<'a> {
         let out = self
             .ops
             .alloc_tensor("hook-gather-rows", vec![batch, pos.len(), dim], DType::F32);
-        let pos_buf = Tensor::from_u32_slice(&self.ops.ctx, "hook-pos", vec![pos.len()], pos)?;
+        let pos_buf = self.get_or_upload_pos(pos)?;
         let entries = [
             bgl_uniform_dynamic(0),
             bgl_storage(1, true),
@@ -535,9 +773,11 @@ impl<'a> HookRunner<'a> {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_write(
         &mut self,
         site: &str,
+        action_idx: usize,
         tensor: &Tensor,
         op: &WriteOp,
         positions: &PositionSpec,
@@ -566,8 +806,15 @@ impl<'a> HookRunner<'a> {
                     )));
                 };
 
-                let pos_buf = Tensor::from_u32_slice(&self.ops.ctx, "hook-pos", vec![pos.len()], &pos)?;
-                let vec_buf = Tensor::from_f32_slice(&self.ops.ctx, "hook-add-vec", vec![vector.len()], vector)?;
+                let pos_buf = self.get_or_upload_pos(&pos)?;
+                let vec_buf = self.get_or_upload_f32(
+                    site,
+                    action_idx,
+                    0,
+                    "hook-add-vec",
+                    vec![vector.len()],
+                    vector,
+                )?;
                 let entries = [
                     bgl_uniform_dynamic(0),
                     bgl_storage(1, false),
@@ -643,9 +890,23 @@ impl<'a> HookRunner<'a> {
                     return Ok(());
                 }
 
-                let pos_buf = Tensor::from_u32_slice(&self.ops.ctx, "hook-pos", vec![pos.len()], &pos)?;
-                let r_buf = Tensor::from_f32_slice(&self.ops.ctx, "hook-proj-r", vec![*rank, dim], read_rows)?;
-                let w_buf = Tensor::from_f32_slice(&self.ops.ctx, "hook-proj-w", vec![*rank, dim], write_rows)?;
+                let pos_buf = self.get_or_upload_pos(&pos)?;
+                let r_buf = self.get_or_upload_f32(
+                    site,
+                    action_idx,
+                    0,
+                    "hook-proj-r",
+                    vec![*rank, dim],
+                    read_rows,
+                )?;
+                let w_buf = self.get_or_upload_f32(
+                    site,
+                    action_idx,
+                    1,
+                    "hook-proj-w",
+                    vec![*rank, dim],
+                    write_rows,
+                )?;
                 let coeffs = self
                     .ops
                     .alloc_tensor("hook-proj-coeffs", vec![batch * pos.len(), *rank], DType::F32);
@@ -809,11 +1070,23 @@ impl<'a> HookRunner<'a> {
                     )));
                 };
 
-                let pos_buf = Tensor::from_u32_slice(&self.ops.ctx, "hook-pos", vec![pos.len()], &pos)?;
-                let unit_buf =
-                    Tensor::from_u32_slice(&self.ops.ctx, "hook-units", vec![indices.len()], indices)?;
-                let val_buf =
-                    Tensor::from_f32_slice(&self.ops.ctx, "hook-vals", vec![values.len()], values)?;
+                let pos_buf = self.get_or_upload_pos(&pos)?;
+                let unit_buf = self.get_or_upload_u32(
+                    site,
+                    action_idx,
+                    0,
+                    "hook-units",
+                    vec![indices.len()],
+                    indices,
+                )?;
+                let val_buf = self.get_or_upload_f32(
+                    site,
+                    action_idx,
+                    1,
+                    "hook-vals",
+                    vec![values.len()],
+                    values,
+                )?;
                 self.dispatch_set_units(
                     tensor,
                     &pos_buf,
@@ -848,9 +1121,15 @@ impl<'a> HookRunner<'a> {
                     }
                 }
 
-                let pos_buf = Tensor::from_u32_slice(&self.ops.ctx, "hook-pos", vec![pos.len()], &pos)?;
-                let unit_buf =
-                    Tensor::from_u32_slice(&self.ops.ctx, "hook-units", vec![indices.len()], indices)?;
+                let pos_buf = self.get_or_upload_pos(&pos)?;
+                let unit_buf = self.get_or_upload_u32(
+                    site,
+                    action_idx,
+                    0,
+                    "hook-units",
+                    vec![indices.len()],
+                    indices,
+                )?;
                 let means = self
                     .ops
                     .alloc_tensor("hook-unit-means", vec![indices.len() * uw], DType::F32);
@@ -937,9 +1216,14 @@ impl<'a> HookRunner<'a> {
                 }
                 let src_tensor = match source {
                     PatchSource::GpuTensor(t) => t.clone(),
-                    PatchSource::HostData { values, shape } => {
-                        Tensor::from_f32_slice(&self.ops.ctx, "hook-patch-src", shape.clone(), values)?
-                    }
+                    PatchSource::HostData { values, shape } => self.get_or_upload_f32(
+                        site,
+                        action_idx,
+                        0,
+                        "hook-patch-src",
+                        shape.clone(),
+                        values,
+                    )?,
                 };
                 let src_mode = if src_tensor.numel() == dim {
                     0u32
@@ -956,7 +1240,7 @@ impl<'a> HookRunner<'a> {
                     )));
                 };
 
-                let pos_buf = Tensor::from_u32_slice(&self.ops.ctx, "hook-pos", vec![pos.len()], &pos)?;
+                let pos_buf = self.get_or_upload_pos(&pos)?;
                 let entries = [
                     bgl_uniform_dynamic(0),
                     bgl_storage(1, false),
@@ -1052,8 +1336,10 @@ impl<'a> HookRunner<'a> {
                 let params_tensor = if params.is_empty() {
                     None
                 } else {
-                    Some(Tensor::from_f32_slice(
-                        &self.ops.ctx,
+                    Some(self.get_or_upload_f32(
+                        site,
+                        action_idx,
+                        0,
                         "custom-hook-params",
                         vec![params.len()],
                         params,
