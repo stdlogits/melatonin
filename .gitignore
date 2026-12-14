@@ -1,0 +1,11 @@
+/target
+/.cargo-home
+/fixtures
+/python/build
+*.so
+*.dylib
+__pycache__/
+/node_modules
+/pkg
+/dist
+.DS_Store
