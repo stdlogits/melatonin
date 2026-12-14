@@ -16,6 +16,7 @@ pub struct GpuContext {
     pub adapter_name: String,
     pub has_timestamp_query: bool,
     pub dummy_storage: wgpu::Buffer,
+    pub dummy_storage_rw: wgpu::Buffer,
 }
 
 impl GpuContext {
@@ -81,6 +82,11 @@ impl GpuContext {
             contents: &[0u8; 16],
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        let dummy_storage_rw = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("melatonin-dummy-storage-rw"),
+            contents: &[0u8; 16],
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
 
         Ok(Arc::new(Self {
             device,
@@ -89,6 +95,7 @@ impl GpuContext {
             adapter_name: adapter_info.name,
             has_timestamp_query,
             dummy_storage,
+            dummy_storage_rw,
         }))
     }
 

@@ -1569,7 +1569,7 @@ impl<'a> HookRunner<'a> {
                             ))
                         })?
                 } else {
-                    &self.ops.ctx.dummy_storage
+                    &self.ops.ctx.dummy_storage_rw
                 };
 
                 let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
