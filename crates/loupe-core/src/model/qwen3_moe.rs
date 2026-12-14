@@ -53,7 +53,7 @@ struct Qwen3MoeConfig {
     moe_intermediate_size: usize,
     #[serde(default)]
     num_experts_per_tok: usize,
-    #[serde(default)]
+    #[serde(default, alias = "num_local_experts")]
     num_experts: usize,
     #[serde(default)]
     norm_topk_prob: bool,

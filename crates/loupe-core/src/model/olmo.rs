@@ -131,19 +131,30 @@ pub fn load_olmo_hybrid_or_olmicro(
             .unwrap_or("full_attention");
         let is_linear = layer_type == "linear_attention";
 
+        let load_norm_vec = |primary: &str, fallback: &str| -> Result<_> {
+            let p = format!("{lp}.{primary}");
+            if source.contains(&p) {
+                load_vec(&ctx, source, &p)
+            } else {
+                load_vec(&ctx, source, &format!("{lp}.{fallback}"))
+            }
+        };
+
         let (n1, post1, n2, post2) = if is_olmicro {
             // Olmicro: sandwich / peri-norm on both attention and DeltaNet layers
             (
                 Some(NormLayer::Rms {
-                    weight: Some(load_vec(&ctx, source, &format!("{lp}.input_layernorm.weight"))?),
+                    weight: Some(load_norm_vec(
+                        "input_layernorm.weight",
+                        "attention_layer_norm.weight",
+                    )?),
                     eps: cfg.rms_norm_eps,
                     mode: RmsNormMode::Standard,
                 }),
                 Some(NormLayer::Rms {
-                    weight: Some(load_vec(
-                        &ctx,
-                        source,
-                        &format!("{lp}.post_attention_layernorm.weight"),
+                    weight: Some(load_norm_vec(
+                        "post_attention_layernorm.weight",
+                        "feedforward_layer_norm.weight",
                     )?),
                     eps: cfg.rms_norm_eps,
                     mode: RmsNormMode::Standard,
@@ -167,16 +178,18 @@ pub fn load_olmo_hybrid_or_olmicro(
             // OlmoHybrid DeltaNet: pre-norm
             (
                 Some(NormLayer::Rms {
-                    weight: Some(load_vec(&ctx, source, &format!("{lp}.input_layernorm.weight"))?),
+                    weight: Some(load_norm_vec(
+                        "input_layernorm.weight",
+                        "attention_layer_norm.weight",
+                    )?),
                     eps: cfg.rms_norm_eps,
                     mode: RmsNormMode::Standard,
                 }),
                 None,
                 Some(NormLayer::Rms {
-                    weight: Some(load_vec(
-                        &ctx,
-                        source,
-                        &format!("{lp}.post_attention_layernorm.weight"),
+                    weight: Some(load_norm_vec(
+                        "post_attention_layernorm.weight",
+                        "feedforward_layer_norm.weight",
                     )?),
                     eps: cfg.rms_norm_eps,
                     mode: RmsNormMode::Standard,
@@ -188,10 +201,9 @@ pub fn load_olmo_hybrid_or_olmicro(
             (
                 None,
                 Some(NormLayer::Rms {
-                    weight: Some(load_vec(
-                        &ctx,
-                        source,
-                        &format!("{lp}.post_attention_layernorm.weight"),
+                    weight: Some(load_norm_vec(
+                        "post_attention_layernorm.weight",
+                        "feedforward_layer_norm.weight",
                     )?),
                     eps: cfg.rms_norm_eps,
                     mode: RmsNormMode::Standard,

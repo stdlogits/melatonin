@@ -230,7 +230,7 @@ struct Uniforms {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x + gid.y * 65535u * 256u;
     if (idx >= u.len) { return; }
-    out[idx] = tanh(x[idx] / u.cap) * u.cap;
+    out[idx] = tanh(clamp(x[idx] / u.cap, -20.0, 20.0)) * u.cap;
 }
 "#;
 
@@ -265,7 +265,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (u.mode == 1u) {
         out[idx] = 0.5 * v * (1.0 + erf_approx(v * 0.7071067811865475));
     } else {
-        let inner = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+        let inner = clamp(0.7978845608028654 * (v + 0.044715 * v * v * v), -20.0, 20.0);
         out[idx] = 0.5 * v * (1.0 + tanh(inner));
     }
 }
@@ -302,7 +302,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (u.mode == 0u) {
         ag = 0.5 * g * (1.0 + erf_approx(g * 0.7071067811865475));
     } else {
-        let inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+        let inner = clamp(0.7978845608028654 * (g + 0.044715 * g * g * g), -20.0, 20.0);
         ag = 0.5 * g * (1.0 + tanh(inner));
     }
     out[idx] = ag * up[idx];
@@ -1081,7 +1081,7 @@ fn main(
         if (u.act_mode == 0u) {
             ag = g / (1.0 + exp(-g));
         } else {
-            let inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+            let inner = clamp(0.7978845608028654 * (g + 0.044715 * g * g * g), -20.0, 20.0);
             ag = 0.5 * g * (1.0 + tanh(inner));
         }
         let rho = top_weights[pair];

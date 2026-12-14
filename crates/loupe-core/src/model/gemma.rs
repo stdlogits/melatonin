@@ -54,8 +54,6 @@ struct Gemma3TextConfig {
     #[serde(default)]
     query_pre_attn_scalar: Option<f32>,
     #[serde(default)]
-    attn_logit_softcapping: Option<f32>,
-    #[serde(default)]
     final_logit_softcapping: Option<f32>,
     #[serde(default)]
     rope_theta: Option<f64>,
@@ -137,7 +135,8 @@ pub fn load_gemma3(
             head_dim,
             scale,
             sliding_window: if is_sliding { cfg.sliding_window } else { None },
-            softcap: cfg.attn_logit_softcapping,
+            // Gemma3Attention.forward does not apply attn_logit_softcapping (only final_logit_softcapping)
+            softcap: None,
             qkv: QkvProjection::Separate {
                 q_proj: load_matrix(&ctx, source, &format!("{mp}.q_proj.weight"))?,
                 q_bias: if cfg.attention_bias {
@@ -311,6 +310,8 @@ struct Gemma4TextConfig {
     #[serde(default)]
     rope_parameters: Option<serde_json::Value>,
     #[serde(default)]
+    per_layer_config: Option<serde_json::Value>,
+    #[serde(default)]
     model_type: Option<String>,
 }
 
@@ -373,6 +374,15 @@ pub fn load_gemma4(
         .unwrap_or(cfg.hidden_size / cfg.num_attention_heads);
     let full_head_dim = cfg.global_head_dim.unwrap_or(sliding_head_dim);
 
+    let per_layer_usize = |l: usize, key: &str| -> Option<usize> {
+        cfg.per_layer_config
+            .as_ref()
+            .and_then(|m| m.get(l.to_string()))
+            .and_then(|entry| entry.get(key))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+    };
+
     let prefix = detect_prefix(source, "embed_tokens.weight")?;
     let ops = Ops::new(Arc::clone(&ctx));
 
@@ -419,11 +429,9 @@ pub fn load_gemma4(
         None
     };
 
-    let rope_sliding = build_gemma4_rope(&ctx, &cfg, "sliding_attention", sliding_head_dim)?;
-    let rope_full = build_gemma4_rope(&ctx, &cfg, "full_attention", full_head_dim)?;
-
     let first_shared = cfg.num_hidden_layers.saturating_sub(cfg.num_kv_shared_layers);
     let mut last_non_shared_by_type = std::collections::HashMap::<String, usize>::new();
+    let mut rope_cache = std::collections::HashMap::<(String, usize), RopeConfig>::new();
 
     let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
     for l in 0..cfg.num_hidden_layers {
@@ -435,18 +443,18 @@ pub fn load_gemma4(
             .map(String::as_str)
             .unwrap_or("sliding_attention");
         let is_sliding = layer_type == "sliding_attention";
-        let l_head_dim = if is_sliding {
+        let l_head_dim = per_layer_usize(l, "head_dim").unwrap_or(if is_sliding {
             sliding_head_dim
         } else {
             full_head_dim
-        };
+        });
         let k_eq_v = cfg.attention_k_eq_v && !is_sliding;
-        let l_n_kv_heads = if k_eq_v {
+        let l_n_kv_heads = per_layer_usize(l, "num_key_value_heads").unwrap_or(if k_eq_v {
             cfg.num_global_key_value_heads
                 .unwrap_or(cfg.num_key_value_heads)
         } else {
             cfg.num_key_value_heads
-        };
+        });
 
         let kv_shared_source = if l >= first_shared {
             last_non_shared_by_type.get(layer_type).copied()
@@ -456,7 +464,12 @@ pub fn load_gemma4(
         };
         let is_kv_shared = kv_shared_source.is_some();
 
-        let rc = if is_sliding { &rope_sliding } else { &rope_full };
+        let rope_key = (layer_type.to_owned(), l_head_dim);
+        if !rope_cache.contains_key(&rope_key) {
+            let built = build_gemma4_rope(&ctx, &cfg, layer_type, l_head_dim)?;
+            rope_cache.insert(rope_key.clone(), built);
+        }
+        let rc = &rope_cache[&rope_key];
         let mixer = MixerLayer::SoftmaxAttn(Box::new(SoftmaxAttnWeights {
             n_heads: cfg.num_attention_heads,
             n_kv_heads: l_n_kv_heads,

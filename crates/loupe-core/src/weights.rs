@@ -20,7 +20,12 @@ fn decode_view_f32(name: &str, view: safetensors::tensor::TensorView<'_>) -> Res
     let shape = view.shape().to_vec();
     let raw = view.data();
     let out = match view.dtype() {
-        StDtype::F32 => bytemuck::cast_slice::<u8, f32>(raw).to_vec(),
+        StDtype::F32 => raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect(),
         StDtype::BF16 => raw
             .as_chunks::<2>()
             .0
