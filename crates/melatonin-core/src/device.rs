@@ -14,6 +14,7 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub limits: wgpu::Limits,
     pub adapter_name: String,
+    pub has_timestamp_query: bool,
     pub dummy_storage: wgpu::Buffer,
 }
 
@@ -51,10 +52,23 @@ impl GpuContext {
             ..Default::default()
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let required_features = if adapter
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let required_features = wgpu::Features::empty();
+        let has_timestamp_query = required_features.contains(wgpu::Features::TIMESTAMP_QUERY);
+
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("melatonin-device"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits,
                 ..Default::default()
             })
@@ -73,6 +87,7 @@ impl GpuContext {
             queue,
             limits,
             adapter_name: adapter_info.name,
+            has_timestamp_query,
             dummy_storage,
         }))
     }

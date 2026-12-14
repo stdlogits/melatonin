@@ -314,6 +314,15 @@ export class MelatoninModel {
     newSession(maxSeq) {
         return new MelatoninSession(this.inner.new_session(maxSeq));
     }
+    memoryStats(session) {
+        if (session) {
+            return this.inner.memory_stats_with_session(session._inner);
+        }
+        return this.inner.memory_stats();
+    }
+    resetPoolPeak() {
+        this.inner.reset_pool_peak();
+    }
     prepareHooks(hooks) {
         const ser = hooks._serialize();
         return new PreparedHookProgram(this.inner.prepare_hooks(ser.json, ser.buffers));

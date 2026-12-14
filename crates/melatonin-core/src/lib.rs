@@ -16,11 +16,12 @@ pub use hooks::{
     ForwardOutput, HookAction, HookProgram, PatchSource, Phase, PhaseFilter, PositionSpec,
     PreparedHookProgram, ReadResult, ReadSpec, RunContext, WriteOp,
 };
-pub use model::{HeadWeights, LoadedModel, ModelInfo, NeuronWeights};
+pub use model::{HeadWeights, LoadedModel, MemoryStats, ModelInfo, NeuronWeights};
 pub use ops::interp::{
     FootprintReadResult, LensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
     TopUnitsResult,
 };
+pub use ops::profiler::OpTimingEntry;
 pub use ops::Ops;
 pub use site::{SiteDescriptor, SiteId, SiteKind};
 pub use tensor::{DType, Matrix, Tensor, WeightDtype};

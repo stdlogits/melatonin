@@ -360,10 +360,7 @@ impl Ops {
                 },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("bias-shift"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.begin_pass(encoder, "bias-shift");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
         pass.dispatch_workgroups(wx, wy, 1);
@@ -462,10 +459,7 @@ impl Ops {
                     },
                 ],
             });
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("vocab-block-stats-topk"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(&mut enc, "vocab-block-stats-topk");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);
@@ -518,10 +512,7 @@ impl Ops {
                     },
                 ],
             });
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("vocab-gather-cols"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(&mut enc, "vocab-gather-cols");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);
@@ -900,10 +891,7 @@ impl Ops {
                     ],
                 });
                 let (wx, wy) = dispatch_2d(n_rows * chunk.rows, 256);
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("footprint-affine"),
-                    timestamp_writes: None,
-                });
+                let mut pass = self.begin_pass(&mut enc, "footprint-affine");
                 pass.set_pipeline(&cached.pipeline);
                 pass.set_bind_group(0, &bg, &[uo]);
                 pass.dispatch_workgroups(wx, wy, 1);
@@ -1007,10 +995,7 @@ impl Ops {
         });
         let (wx, wy) = dispatch_2d(acts.numel(), 256);
         if wx > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("sae-act"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(encoder, "sae-act");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);
@@ -1175,10 +1160,7 @@ impl Ops {
             ],
         });
         if wx > 0 {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("top-units-pole"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(&mut enc, "top-units-pole");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);
@@ -1320,10 +1302,7 @@ impl Ops {
                     },
                 ],
             });
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("matrix-gather-rows"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(&mut enc, "matrix-gather-rows");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);
@@ -1416,10 +1395,7 @@ impl Ops {
                     },
                 ],
             });
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("matrix-gather-cols"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(&mut enc, "matrix-gather-cols");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);

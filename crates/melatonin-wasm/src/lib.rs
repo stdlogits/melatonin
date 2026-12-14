@@ -639,6 +639,32 @@ impl WasmModel {
         }
     }
 
+    fn encode_memory_stats(s: melatonin_core::MemoryStats) -> Result<JsValue, JsValue> {
+        let val = serde_json::json!({
+            "weight_bytes": s.weight_bytes as f64,
+            "session_cache_bytes": s.session_cache_bytes as f64,
+            "pool_allocated_bytes": s.pool_allocated_bytes as f64,
+            "pool_in_use_bytes": s.pool_in_use_bytes as f64,
+            "pool_peak_allocated_bytes": s.pool_peak_allocated_bytes as f64,
+            "pool_peak_in_use_bytes": s.pool_peak_in_use_bytes as f64,
+            "total_peak_gpu_bytes": s.total_peak_gpu_bytes as f64,
+        });
+        val.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_err)
+    }
+
+    pub fn memory_stats(&self) -> Result<JsValue, JsValue> {
+        Self::encode_memory_stats(self.model.memory_stats(None))
+    }
+
+    pub fn memory_stats_with_session(&self, session: &WasmSession) -> Result<JsValue, JsValue> {
+        Self::encode_memory_stats(self.model.memory_stats(Some(&session.inner)))
+    }
+
+    pub fn reset_pool_peak(&self) {
+        self.model.reset_pool_peak();
+    }
+
     async fn build_forward_js(&self, out: melatonin_core::ForwardOutput) -> Result<JsValue, JsValue> {
         let logits_vec = out.logits.to_vec_f32_async(&self.ctx).await.map_err(js_err)?;
         let result = Object::new();

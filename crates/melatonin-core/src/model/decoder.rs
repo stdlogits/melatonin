@@ -272,6 +272,146 @@ impl DecoderModel {
         Session::new(layers, batch_size, max_seq)
     }
 
+    /// Total unique GPU weight bytes held by this model (deduplicating tied embeddings).
+    pub fn weight_bytes(&self) -> u64 {
+        let mut seen = std::collections::HashSet::<usize>::new();
+        let mut mat_bytes = |m: &Matrix| -> u64 {
+            let mut counted = false;
+            for c in &m.chunks {
+                if seen.insert(Arc::as_ptr(&c.buffer) as usize) {
+                    counted = true;
+                }
+            }
+            if counted { m.byte_size() } else { 0 }
+        };
+        let norm_bytes = |n: &NormLayer| -> u64 {
+            match n {
+                NormLayer::Rms { weight, .. } => weight.as_ref().map_or(0, Tensor::byte_size),
+                NormLayer::LayerNorm { weight, bias, .. } => {
+                    weight.byte_size() + bias.as_ref().map_or(0, Tensor::byte_size)
+                }
+            }
+        };
+        let opt_t = |t: &Option<Tensor>| -> u64 { t.as_ref().map_or(0, Tensor::byte_size) };
+
+        let mut total = mat_bytes(&self.embed_tokens)
+            + mat_bytes(&self.lm_head)
+            + self.embed_norm.as_ref().map_or(0, norm_bytes)
+            + opt_t(&self.pos_embed)
+            + norm_bytes(&self.norm_final);
+        if let Some(ple) = &self.ple {
+            total += mat_bytes(&ple.embed_tokens_per_layer)
+                + mat_bytes(&ple.model_projection)
+                + norm_bytes(&ple.projection_norm);
+        }
+        for blk in &self.blocks {
+            total += blk.n1.as_ref().map_or(0, norm_bytes)
+                + blk.post1.as_ref().map_or(0, norm_bytes)
+                + blk.n2.as_ref().map_or(0, norm_bytes)
+                + blk.post2.as_ref().map_or(0, norm_bytes);
+            match &blk.mixer {
+                MixerLayer::SoftmaxAttn(a) => {
+                    match &a.qkv {
+                        QkvProjection::Separate {
+                            q_proj,
+                            q_bias,
+                            k_proj,
+                            k_bias,
+                            v_proj,
+                            v_bias,
+                            ..
+                        } => {
+                            total += mat_bytes(q_proj)
+                                + opt_t(q_bias)
+                                + k_proj.as_ref().map_or(0, &mut mat_bytes)
+                                + opt_t(k_bias)
+                                + v_proj.as_ref().map_or(0, &mut mat_bytes)
+                                + opt_t(v_bias);
+                        }
+                        QkvProjection::Fused {
+                            qkv_proj, qkv_bias, ..
+                        } => {
+                            total += mat_bytes(qkv_proj) + opt_t(qkv_bias);
+                        }
+                    }
+                    if let Some((n, _)) = &a.q_norm {
+                        total += norm_bytes(n);
+                    }
+                    if let Some((n, _)) = &a.k_norm {
+                        total += norm_bytes(n);
+                    }
+                    if let Some(n) = &a.v_norm {
+                        total += norm_bytes(n);
+                    }
+                    if let Some(r) = &a.rope {
+                        total += r.inv_freq.byte_size();
+                    }
+                    if let Some(g) = &a.attn_gate {
+                        total += mat_bytes(g);
+                    }
+                    total += mat_bytes(&a.o_proj) + opt_t(&a.o_bias);
+                }
+                MixerLayer::GatedDeltaNet(dn) => {
+                    total += match &dn.qkv {
+                        DeltaNetQkv::Fused(m) => mat_bytes(m),
+                        DeltaNetQkv::Separate {
+                            q_proj,
+                            k_proj,
+                            v_proj,
+                        } => mat_bytes(q_proj) + mat_bytes(k_proj) + mat_bytes(v_proj),
+                    };
+                    total += dn.conv_weight.byte_size()
+                        + dn.a_log.byte_size()
+                        + dn.dt_bias.byte_size()
+                        + dn.o_norm_weight.byte_size()
+                        + mat_bytes(&dn.in_proj_z)
+                        + mat_bytes(&dn.in_proj_a)
+                        + mat_bytes(&dn.in_proj_b)
+                        + mat_bytes(&dn.out_proj);
+                }
+            }
+            match &blk.mlp {
+                MlpLayer::DenseGated {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                    ..
+                } => {
+                    total += mat_bytes(gate_proj) + mat_bytes(up_proj) + mat_bytes(down_proj);
+                }
+                MlpLayer::DenseUngated {
+                    fc_proj,
+                    fc_bias,
+                    out_proj,
+                    out_bias,
+                    ..
+                } => {
+                    total += mat_bytes(fc_proj)
+                        + opt_t(fc_bias)
+                        + mat_bytes(out_proj)
+                        + opt_t(out_bias);
+                }
+                MlpLayer::SparseMoe(moe) => {
+                    total += mat_bytes(&moe.router_weight)
+                        + moe.gate_up_proj.byte_size()
+                        + moe.down_proj.byte_size();
+                    if let Some(sh) = &moe.shared_expert {
+                        total += mat_bytes(&sh.gate_proj)
+                            + mat_bytes(&sh.up_proj)
+                            + mat_bytes(&sh.down_proj)
+                            + sh.gate.as_ref().map_or(0, &mut mat_bytes);
+                    }
+                }
+            }
+            if let Some(p) = &blk.ple {
+                total += mat_bytes(&p.gate_proj)
+                    + mat_bytes(&p.out_proj)
+                    + norm_bytes(&p.post_norm);
+            }
+        }
+        total
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_forward<'a>(
         &'a self,

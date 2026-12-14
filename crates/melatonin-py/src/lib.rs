@@ -601,6 +601,28 @@ impl PyModel {
         self.inner.cached_pipeline_count()
     }
 
+    #[pyo3(signature = (session=None))]
+    fn memory_stats<'py>(
+        &self,
+        py: Python<'py>,
+        session: Option<&PySession>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let s = self.inner.memory_stats(session.map(|x| &x.inner));
+        let d = PyDict::new(py);
+        d.set_item("weight_bytes", s.weight_bytes)?;
+        d.set_item("session_cache_bytes", s.session_cache_bytes)?;
+        d.set_item("pool_allocated_bytes", s.pool_allocated_bytes)?;
+        d.set_item("pool_in_use_bytes", s.pool_in_use_bytes)?;
+        d.set_item("pool_peak_allocated_bytes", s.pool_peak_allocated_bytes)?;
+        d.set_item("pool_peak_in_use_bytes", s.pool_peak_in_use_bytes)?;
+        d.set_item("total_peak_gpu_bytes", s.total_peak_gpu_bytes)?;
+        Ok(d)
+    }
+
+    fn reset_pool_peak(&self) {
+        self.inner.reset_pool_peak();
+    }
+
     #[pyo3(signature = (max_seq, batch_size=1))]
     fn new_session(&self, max_seq: usize, batch_size: usize) -> PySession {
         PySession {

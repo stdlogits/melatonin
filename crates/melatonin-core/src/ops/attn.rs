@@ -133,10 +133,7 @@ impl Ops {
             ],
         });
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("kv-update"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.begin_pass(encoder, "kv-update");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -227,10 +224,7 @@ impl Ops {
             ],
         });
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("attn-scores-softmax"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.begin_pass(encoder, "attn-scores-softmax");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -314,10 +308,7 @@ impl Ops {
             ],
         });
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("attn-weighted-v"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.begin_pass(encoder, "attn-weighted-v");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);

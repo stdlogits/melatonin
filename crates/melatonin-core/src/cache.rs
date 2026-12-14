@@ -200,4 +200,24 @@ impl Session {
             _ => None,
         }
     }
+
+    /// Total GPU storage bytes allocated by this session's KV / DeltaNet caches and state bank.
+    pub fn cache_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for layer in &self.layers {
+            match layer {
+                LayerCache::Kv(kv) => {
+                    total += kv.k.byte_size() + kv.v.byte_size();
+                }
+                LayerCache::Recurrent(rc) => {
+                    total += rc.state.byte_size() + rc.conv_tail.byte_size();
+                }
+                LayerCache::SharedKv { .. } | LayerCache::Empty => {}
+            }
+        }
+        for t in self.state_bank.slots.values() {
+            total += t.byte_size();
+        }
+        total
+    }
 }

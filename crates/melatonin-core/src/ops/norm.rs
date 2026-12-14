@@ -106,10 +106,7 @@ impl Ops {
             ],
         });
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("rms-norm"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.begin_pass(encoder, "rms-norm");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -201,10 +198,7 @@ impl Ops {
                 },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("layer-norm"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.begin_pass(encoder, "layer-norm");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -293,10 +287,7 @@ impl Ops {
                 },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("rms-norm-gated"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.begin_pass(encoder, "rms-norm-gated");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -374,10 +365,7 @@ impl Ops {
                 },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("l2-norm"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.begin_pass(encoder, "l2-norm");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);

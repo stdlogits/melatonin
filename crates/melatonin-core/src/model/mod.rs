@@ -68,6 +68,18 @@ pub struct ModelInfo {
     pub max_position_embeddings: usize,
 }
 
+/// GPU storage memory breakdown tracked by `melatonin` (exact across native and browser).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MemoryStats {
+    pub weight_bytes: u64,
+    pub session_cache_bytes: u64,
+    pub pool_allocated_bytes: u64,
+    pub pool_in_use_bytes: u64,
+    pub pool_peak_allocated_bytes: u64,
+    pub pool_peak_in_use_bytes: u64,
+    pub total_peak_gpu_bytes: u64,
+}
+
 /// Unified model enum dispatching to concrete architecture implementations.
 pub enum LoadedModel {
     Qwen3(Box<qwen3::Qwen3Model>),
@@ -268,6 +280,36 @@ impl LoadedModel {
 
     pub fn cached_pipeline_count(&self) -> usize {
         self.ops().kernels.cached_count()
+    }
+
+    pub fn weight_bytes(&self) -> u64 {
+        match self {
+            LoadedModel::Qwen3(m) => m.weight_bytes(),
+            LoadedModel::Decoder(m) => m.weight_bytes(),
+        }
+    }
+
+    pub fn memory_stats(&self, session: Option<&Session>) -> MemoryStats {
+        let weight_bytes = self.weight_bytes();
+        let session_cache_bytes = session.map(|s| s.cache_bytes()).unwrap_or(0);
+        let pool = &self.ops().pool;
+        let pool_allocated_bytes = pool.allocated_bytes();
+        let pool_in_use_bytes = pool.in_use_bytes();
+        let pool_peak_allocated_bytes = pool.peak_allocated_bytes();
+        let pool_peak_in_use_bytes = pool.peak_in_use_bytes();
+        MemoryStats {
+            weight_bytes,
+            session_cache_bytes,
+            pool_allocated_bytes,
+            pool_in_use_bytes,
+            pool_peak_allocated_bytes,
+            pool_peak_in_use_bytes,
+            total_peak_gpu_bytes: weight_bytes + session_cache_bytes + pool_peak_allocated_bytes,
+        }
+    }
+
+    pub fn reset_pool_peak(&self) {
+        self.ops().pool.reset_peak();
     }
 
     // -------------------------------------------------------------------------

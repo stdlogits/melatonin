@@ -288,6 +288,43 @@ impl Qwen3Model {
         &self.lm_head
     }
 
+    /// Total unique GPU weight bytes held by this model (deduplicating tied embeddings).
+    pub fn weight_bytes(&self) -> u64 {
+        let mut seen = std::collections::HashSet::<usize>::new();
+        let mut mat_bytes = |m: &Matrix| -> u64 {
+            let mut counted = false;
+            for c in &m.chunks {
+                if seen.insert(Arc::as_ptr(&c.buffer) as usize) {
+                    counted = true;
+                }
+            }
+            if counted { m.byte_size() } else { 0 }
+        };
+        let opt_bytes = |t: &Option<Tensor>| -> u64 { t.as_ref().map_or(0, Tensor::byte_size) };
+        let mut total = mat_bytes(&self.embed_tokens)
+            + mat_bytes(&self.lm_head)
+            + self.norm.byte_size()
+            + self.inv_freq.byte_size();
+        for l in &self.layers {
+            total += l.input_layernorm.byte_size()
+                + l.q_norm.byte_size()
+                + l.k_norm.byte_size()
+                + l.post_attention_layernorm.byte_size()
+                + mat_bytes(&l.q_proj)
+                + opt_bytes(&l.q_bias)
+                + mat_bytes(&l.k_proj)
+                + opt_bytes(&l.k_bias)
+                + mat_bytes(&l.v_proj)
+                + opt_bytes(&l.v_bias)
+                + mat_bytes(&l.o_proj)
+                + opt_bytes(&l.o_bias)
+                + mat_bytes(&l.gate_proj)
+                + mat_bytes(&l.up_proj)
+                + mat_bytes(&l.down_proj);
+        }
+        total
+    }
+
     pub(crate) fn apply_final_norm(
         &self,
         encoder: &mut wgpu::CommandEncoder,

@@ -123,10 +123,23 @@ impl Ops {
                 ],
             });
 
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
-            });
+            let pass_label = if self.profiler.is_active() {
+                if n_total >= 32_768 {
+                    format!("{label}(lm_head)")
+                } else {
+                    format!("{label}({n_total}x{k})")
+                }
+            } else {
+                String::new()
+            };
+            let mut pass = self.begin_pass(
+                encoder,
+                if pass_label.is_empty() {
+                    label
+                } else {
+                    &pass_label
+                },
+            );
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[u_off]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);

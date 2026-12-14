@@ -197,10 +197,7 @@ impl Ops {
             ],
         });
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("rope"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.begin_pass(encoder, "rope");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);

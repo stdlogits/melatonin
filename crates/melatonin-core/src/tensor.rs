@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::device::GpuContext;
@@ -30,6 +31,10 @@ pub enum WeightDtype {
 pub struct BufferPool {
     ctx: Arc<GpuContext>,
     free: Mutex<HashMap<u64, Vec<wgpu::Buffer>>>,
+    allocated_bytes: AtomicU64,
+    in_use_bytes: AtomicU64,
+    peak_allocated_bytes: AtomicU64,
+    peak_in_use_bytes: AtomicU64,
 }
 
 const MAX_POOLED_PER_SIZE: usize = 32;
@@ -39,16 +44,29 @@ impl BufferPool {
         Arc::new(Self {
             ctx,
             free: Mutex::new(HashMap::new()),
+            allocated_bytes: AtomicU64::new(0),
+            in_use_bytes: AtomicU64::new(0),
+            peak_allocated_bytes: AtomicU64::new(0),
+            peak_in_use_bytes: AtomicU64::new(0),
         })
     }
 
     pub fn acquire(self: &Arc<Self>, label: &str, size_bytes: u64) -> Arc<PooledBuffer> {
         let size = size_bytes.max(4);
-        let buf = {
+        let reused = {
             let mut map = self.free.lock().unwrap();
             map.get_mut(&size).and_then(|v| v.pop())
-        }
-        .unwrap_or_else(|| self.ctx.create_storage_buffer(label, size));
+        };
+        let buf = match reused {
+            Some(b) => b,
+            None => {
+                let alloc = self.allocated_bytes.fetch_add(size, Ordering::Relaxed) + size;
+                self.peak_allocated_bytes.fetch_max(alloc, Ordering::Relaxed);
+                self.ctx.create_storage_buffer(label, size)
+            }
+        };
+        let in_use = self.in_use_bytes.fetch_add(size, Ordering::Relaxed) + size;
+        self.peak_in_use_bytes.fetch_max(in_use, Ordering::Relaxed);
         Arc::new(PooledBuffer {
             buffer: Some(buf),
             size,
@@ -57,11 +75,37 @@ impl BufferPool {
     }
 
     fn release(&self, size: u64, buf: wgpu::Buffer) {
+        self.in_use_bytes.fetch_sub(size, Ordering::Relaxed);
         let mut map = self.free.lock().unwrap();
         let bucket = map.entry(size).or_default();
         if bucket.len() < MAX_POOLED_PER_SIZE {
             bucket.push(buf);
+        } else {
+            self.allocated_bytes.fetch_sub(size, Ordering::Relaxed);
         }
+    }
+
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn in_use_bytes(&self) -> u64 {
+        self.in_use_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn peak_allocated_bytes(&self) -> u64 {
+        self.peak_allocated_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn peak_in_use_bytes(&self) -> u64 {
+        self.peak_in_use_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_peak(&self) {
+        self.peak_allocated_bytes
+            .store(self.allocated_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.peak_in_use_bytes
+            .store(self.in_use_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 }
 

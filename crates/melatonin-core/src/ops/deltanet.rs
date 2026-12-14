@@ -171,10 +171,7 @@ impl Ops {
             });
             let (wx, wy) = dispatch_2d(batch * seq_len * channels, 256);
             if wx > 0 {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("causal-conv1d"),
-                    timestamp_writes: None,
-                });
+                let mut pass = self.begin_pass(encoder, "causal-conv1d");
                 pass.set_pipeline(&cached.pipeline);
                 pass.set_bind_group(0, &bg, &[uo]);
                 pass.dispatch_workgroups(wx, wy, 1);
@@ -228,10 +225,7 @@ impl Ops {
             });
             let (wx, wy) = dispatch_2d(batch * channels * tail_len, 256);
             {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("conv1d-tail-update"),
-                    timestamp_writes: None,
-                });
+                let mut pass = self.begin_pass(encoder, "conv1d-tail-update");
                 pass.set_pipeline(&cached.pipeline);
                 pass.set_bind_group(0, &bg, &[uo]);
                 pass.dispatch_workgroups(wx, wy, 1);
@@ -331,10 +325,7 @@ impl Ops {
         });
         let (wx, wy) = dispatch_2d(n_tokens * n_v_heads, 256);
         if wx > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("deltanet-beta-decay"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(encoder, "deltanet-beta-decay");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);
@@ -404,10 +395,7 @@ impl Ops {
         });
         let (wx, wy) = dispatch_2d(batch * seq_len * n_k_heads * d_k, 256);
         if wx > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("deltanet-query-key"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(encoder, "deltanet-query-key");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);
@@ -507,10 +495,7 @@ impl Ops {
                     },
                 ],
             });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("deltanet-rule"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(encoder, "deltanet-rule");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);
@@ -577,10 +562,7 @@ impl Ops {
                 ],
             });
             let (wx, wy) = dispatch_2d(batch * seq_len * n_v_heads * d_v, 256);
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("deltanet-gate-weight"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(encoder, "deltanet-gate-weight");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);
@@ -667,10 +649,7 @@ impl Ops {
                     },
                 ],
             });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("deltanet-rule-with-read"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(encoder, "deltanet-rule-with-read");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);
@@ -725,10 +704,7 @@ impl Ops {
                 ],
             });
             let (wx, wy) = dispatch_2d(batch * seq_len * n_k_heads * d_k, 256);
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("deltanet-query-read-reduce"),
-                timestamp_writes: None,
-            });
+            let mut pass = self.begin_pass(encoder, "deltanet-query-read-reduce");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx, wy, 1);

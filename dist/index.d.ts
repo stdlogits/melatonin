@@ -27,6 +27,15 @@ export interface ModelInfo {
     max_position_embeddings: number;
     weight_dtype: WeightDtype;
 }
+export interface MemoryStats {
+    weight_bytes: number;
+    session_cache_bytes: number;
+    pool_allocated_bytes: number;
+    pool_in_use_bytes: number;
+    pool_peak_allocated_bytes: number;
+    pool_peak_in_use_bytes: number;
+    total_peak_gpu_bytes: number;
+}
 export interface SiteDescriptor {
     name: string;
     layer: number | null;
@@ -243,6 +252,8 @@ export declare class MelatoninModel {
     siteNames(): string[];
     sites(): SiteDescriptor[];
     newSession(maxSeq: number): MelatoninSession;
+    memoryStats(session?: MelatoninSession): MemoryStats;
+    resetPoolPeak(): void;
     prepareHooks(hooks: HookProgram): PreparedHookProgram;
     forward(tokens: number[] | Uint32Array, options?: ForwardOptions): Promise<ForwardOutput>;
     generateGreedy(prompt: number[] | Uint32Array, maxNewTokens: number, hooks?: HookProgram): Promise<Uint32Array>;

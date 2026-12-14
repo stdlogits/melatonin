@@ -640,10 +640,7 @@ impl<'a> HookRunner<'a> {
                 });
                 let (wg_x, wg_y) = dispatch_2d(numel, 256);
                 {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("hook-gather-units"),
-                        timestamp_writes: None,
-                    });
+                    let mut pass = self.ops.begin_pass(encoder, "hook-gather-units");
                     pass.set_pipeline(&cached.pipeline);
                     pass.set_bind_group(0, &bg, &[u_off]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -763,10 +760,7 @@ impl<'a> HookRunner<'a> {
             ],
         });
         let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("hook-gather-rows"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.ops.begin_pass(encoder, "hook-gather-rows");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -861,10 +855,7 @@ impl<'a> HookRunner<'a> {
                     ],
                 });
                 let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("hook-add"),
-                    timestamp_writes: None,
-                });
+                let mut pass = self.ops.begin_pass(encoder, "hook-add");
                 pass.set_pipeline(&cached.pipeline);
                 pass.set_bind_group(0, &bg, &[u_off]);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -965,10 +956,7 @@ impl<'a> HookRunner<'a> {
                             },
                         ],
                     });
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("hook-project-dots"),
-                        timestamp_writes: None,
-                    });
+                    let mut pass = self.ops.begin_pass(encoder, "hook-project-dots");
                     pass.set_pipeline(&cached.pipeline);
                     pass.set_bind_group(0, &bg, &[u_off]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -1027,10 +1015,7 @@ impl<'a> HookRunner<'a> {
                         ],
                     });
                     let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("hook-project-apply"),
-                        timestamp_writes: None,
-                    });
+                    let mut pass = self.ops.begin_pass(encoder, "hook-project-apply");
                     pass.set_pipeline(&cached.pipeline);
                     pass.set_bind_group(0, &bg, &[u_off]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -1182,10 +1167,7 @@ impl<'a> HookRunner<'a> {
                         ],
                     });
                     let (wg_x, wg_y) = dispatch_2d(indices.len() * uw, 256);
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("hook-unit-means"),
-                        timestamp_writes: None,
-                    });
+                    let mut pass = self.ops.begin_pass(encoder, "hook-unit-means");
                     pass.set_pipeline(&cached.pipeline);
                     pass.set_bind_group(0, &bg, &[u_off]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -1287,10 +1269,7 @@ impl<'a> HookRunner<'a> {
                     ],
                 });
                 let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("hook-patch"),
-                    timestamp_writes: None,
-                });
+                let mut pass = self.ops.begin_pass(encoder, "hook-patch");
                 pass.set_pipeline(&cached.pipeline);
                 pass.set_bind_group(0, &bg, &[u_off]);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -1397,10 +1376,7 @@ impl<'a> HookRunner<'a> {
                     )));
                 }
                 if wg[0] > 0 && wg[1] > 0 && wg[2] > 0 {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("custom-hook"),
-                        timestamp_writes: None,
-                    });
+                    let mut pass = self.ops.begin_pass(encoder, "custom-hook");
                     pass.set_pipeline(&cached.pipeline);
                     pass.set_bind_group(0, &bg, &[u_off]);
                     pass.dispatch_workgroups(wg[0], wg[1], wg[2]);
@@ -1478,10 +1454,7 @@ impl<'a> HookRunner<'a> {
             ],
         });
         let (wg_x, wg_y) = dispatch_2d(batch * n_pos * n_units * unit_width, 256);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("hook-set-units"),
-            timestamp_writes: None,
-        });
+        let mut pass = self.ops.begin_pass(encoder, "hook-set-units");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);

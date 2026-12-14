@@ -52,6 +52,16 @@ export interface ModelInfo {
   weight_dtype: WeightDtype;
 }
 
+export interface MemoryStats {
+  weight_bytes: number;
+  session_cache_bytes: number;
+  pool_allocated_bytes: number;
+  pool_in_use_bytes: number;
+  pool_peak_allocated_bytes: number;
+  pool_peak_in_use_bytes: number;
+  total_peak_gpu_bytes: number;
+}
+
 export interface SiteDescriptor {
   name: string;
   layer: number | null;
@@ -566,6 +576,17 @@ export class MelatoninModel {
 
   newSession(maxSeq: number): MelatoninSession {
     return new MelatoninSession(this.inner.new_session(maxSeq));
+  }
+
+  memoryStats(session?: MelatoninSession): MemoryStats {
+    if (session) {
+      return this.inner.memory_stats_with_session(session._inner) as MemoryStats;
+    }
+    return this.inner.memory_stats() as MemoryStats;
+  }
+
+  resetPoolPeak(): void {
+    this.inner.reset_pool_peak();
   }
 
   prepareHooks(hooks: HookProgram): PreparedHookProgram {

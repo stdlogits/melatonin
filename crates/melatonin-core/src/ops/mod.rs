@@ -6,6 +6,7 @@ pub mod interp;
 pub mod matmul;
 pub mod moe;
 pub mod norm;
+pub mod profiler;
 pub mod rope;
 pub mod shaders;
 pub mod shaders_b;
@@ -15,6 +16,7 @@ use std::sync::Arc;
 
 use crate::device::{GpuContext, UniformArena};
 use crate::kernel::KernelCache;
+use crate::ops::profiler::PassProfiler;
 use crate::tensor::{BufferPool, DType, Tensor};
 
 /// Core GPU op dispatcher backed by a shared `GpuContext`, `KernelCache`, and `BufferPool`.
@@ -22,13 +24,33 @@ pub struct Ops {
     pub ctx: Arc<GpuContext>,
     pub kernels: Arc<KernelCache>,
     pub pool: Arc<BufferPool>,
+    pub profiler: PassProfiler,
 }
 
 impl Ops {
     pub fn new(ctx: Arc<GpuContext>) -> Arc<Self> {
         let kernels = KernelCache::new(Arc::clone(&ctx));
         let pool = BufferPool::new(Arc::clone(&ctx));
-        Arc::new(Self { ctx, kernels, pool })
+        let profiler = PassProfiler::new(&ctx);
+        Arc::new(Self {
+            ctx,
+            kernels,
+            pool,
+            profiler,
+        })
+    }
+
+    /// Begin a compute pass, attaching hardware timestamp queries only when `profiler` is active.
+    pub fn begin_pass<'a>(
+        &'a self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        label: &str,
+    ) -> wgpu::ComputePass<'a> {
+        let timestamp_writes = self.profiler.pass_timestamp_writes(label);
+        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes,
+        })
     }
 
     pub fn alloc_tensor(&self, label: &str, shape: Vec<usize>, dtype: DType) -> Tensor {
