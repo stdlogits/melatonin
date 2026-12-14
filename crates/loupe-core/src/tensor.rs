@@ -307,4 +307,108 @@ impl Matrix {
             chunks,
         })
     }
+
+    /// Create a packed-f16 weight matrix (`[rows, cols]` where each row holds `ceil(cols / 2)`
+    /// `u32` words, each packing two IEEE-754 f16 values via `pack2x16float` / `unpack2x16float`).
+    /// Requires no `shader-f16` WebGPU feature; activations and accumulation stay f32.
+    pub fn from_f16_packed(
+        ctx: &GpuContext,
+        label: &str,
+        rows: usize,
+        cols: usize,
+        packed: &[u32],
+    ) -> Result<Self> {
+        let k_packed = cols.div_ceil(2);
+        if rows * k_packed != packed.len() {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "f16 matrix {label} shape [{rows}, {cols}] expects {} packed u32s, got {}",
+                rows * k_packed,
+                packed.len()
+            )));
+        }
+        let max_binding = ctx.limits.max_storage_buffer_binding_size as usize;
+        let row_bytes = k_packed * std::mem::size_of::<u32>();
+        let max_rows_per_chunk = (max_binding / row_bytes.max(1)).max(1);
+        let chunk_rows = if max_rows_per_chunk >= rows {
+            rows
+        } else {
+            (max_rows_per_chunk / 16).max(1) * 16
+        };
+
+        let mut chunks = Vec::new();
+        let mut row_start = 0;
+        while row_start < rows {
+            let count = (rows - row_start).min(chunk_rows);
+            let slice = &packed[row_start * k_packed..(row_start + count) * k_packed];
+            let chunk_label = if chunks.is_empty() && count == rows {
+                label.to_owned()
+            } else {
+                format!("{label}#f16chunk{}", chunks.len())
+            };
+            let buffer = Arc::new(
+                ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)),
+            );
+            chunks.push(MatrixChunk {
+                buffer,
+                row_start,
+                rows: count,
+                cols,
+            });
+            row_start += count;
+        }
+
+        Ok(Self {
+            rows,
+            cols,
+            dtype: WeightDtype::F16,
+            chunks,
+        })
+    }
+
+    /// Convert f32 row-major `[rows, cols]` data into a packed-f16 GPU `Matrix`.
+    pub fn from_f32_as_f16(
+        ctx: &GpuContext,
+        label: &str,
+        rows: usize,
+        cols: usize,
+        data: &[f32],
+    ) -> Result<Self> {
+        if rows * cols != data.len() {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "matrix {label} shape [{rows}, {cols}] expects {}, got {}",
+                rows * cols,
+                data.len()
+            )));
+        }
+        let packed = pack_f32_rows_to_f16(rows, cols, data);
+        Self::from_f16_packed(ctx, label, rows, cols, &packed)
+    }
+
+    /// Total GPU weight bytes stored across all chunks.
+    pub fn byte_size(&self) -> u64 {
+        match self.dtype {
+            WeightDtype::F32 => (self.rows * self.cols * 4) as u64,
+            WeightDtype::F16 => (self.rows * self.cols.div_ceil(2) * 4) as u64,
+        }
+    }
+}
+
+/// Pack row-major `[rows, cols]` f32 values into `[rows, ceil(cols / 2)]` `u32` words
+/// (low 16 bits = col `2j`, high 16 bits = col `2j + 1`, zero-padded if `cols` is odd).
+pub fn pack_f32_rows_to_f16(rows: usize, cols: usize, data: &[f32]) -> Vec<u32> {
+    let k_packed = cols.div_ceil(2);
+    let mut out = Vec::with_capacity(rows * k_packed);
+    for r in 0..rows {
+        let row = &data[r * cols..(r + 1) * cols];
+        for j in 0..k_packed {
+            let lo = half::f16::from_f32(row[j * 2]).to_bits() as u32;
+            let hi = if j * 2 + 1 < cols {
+                half::f16::from_f32(row[j * 2 + 1]).to_bits() as u32
+            } else {
+                0
+            };
+            out.push(lo | (hi << 16));
+        }
+    }
+    out
 }

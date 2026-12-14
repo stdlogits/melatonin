@@ -2,6 +2,7 @@
 members = [
     "crates/loupe-core",
     "crates/loupe-py",
+    "crates/loupe-wasm",
 ]
 resolver = "2"
 
@@ -23,3 +24,7 @@ pollster = "1"
 memmap2 = "0.9"
 pyo3 = "0.30"
 numpy = "0.30"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde-wasm-bindgen = "0.6"

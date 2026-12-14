@@ -1,0 +1,68 @@
+/**
+ * Pluggable browser weight sources for loupe.
+ *
+ * Consumers with their own verified OPFS / IndexedDB artifact cache (such as drowse.ai)
+ * only need to implement the minimal 2-method `WeightSource` interface (`readText` + `readRange`).
+ */
+export interface WeightSource {
+    /** Read a small UTF-8 file (`config.json`, `model.safetensors.index.json`, `tokenizer.json`). */
+    readText(path: string): Promise<string>;
+    /** Read half-open byte range `[start, end)` from a binary shard file. */
+    readRange(path: string, start: number, end: number): Promise<Uint8Array>;
+    /** Optional existence check (avoids a 404 probe for `model.safetensors.index.json`). */
+    hasFile?(path: string): Promise<boolean>;
+}
+export interface LoadProgress {
+    loadedTensors: number;
+    totalTensors: number;
+    loadedBytes: number;
+    totalBytes: number;
+    currentTensor: string;
+}
+export interface SafetensorsEntry {
+    dtype: string;
+    shape: number[];
+    data_offsets: [number, number];
+}
+export interface ParsedShardHeader {
+    shardPath: string;
+    dataStart: number;
+    tensors: Record<string, SafetensorsEntry>;
+}
+/**
+ * Default HTTP weight source using `Range` requests against a base URL (including Hugging Face
+ * `resolve/main/` URLs, which serve CORS + byte ranges). Automatically falls back to full-file
+ * caching if a static server ignores `Range` headers and responds with 200.
+ */
+export declare class HttpRangeWeightSource implements WeightSource {
+    readonly baseUrl: string;
+    private readonly headers;
+    private readonly fullFileCache;
+    constructor(baseUrl: string, headers?: Record<string, string>);
+    /** Construct an HTTP range source pointing at a Hugging Face Hub repository. */
+    static fromHuggingFace(repoId: string, revision?: string, headers?: Record<string, string>): HttpRangeWeightSource;
+    private urlFor;
+    hasFile(path: string): Promise<boolean>;
+    readText(path: string): Promise<string>;
+    readRange(path: string, start: number, end: number): Promise<Uint8Array>;
+}
+/**
+ * In-memory `WeightSource` backed by a filename -> bytes/string map (useful for tests,
+ * bundled tiny models, or user-dropped files).
+ */
+export declare class InMemoryWeightSource implements WeightSource {
+    private readonly files;
+    private readonly decoder;
+    private readonly encoder;
+    constructor(files: Record<string, Uint8Array | ArrayBuffer | string>);
+    hasFile(path: string): Promise<boolean>;
+    readText(path: string): Promise<string>;
+    readRange(path: string, start: number, end: number): Promise<Uint8Array>;
+}
+/** Parse a safetensors header using only two small range reads (`8` bytes + JSON header). */
+export declare function parseSafetensorsHeader(source: WeightSource, shardPath: string): Promise<ParsedShardHeader>;
+/**
+ * Stream all text-model tensors from a `WeightSource` into a `WasmWeightBuilder` one tensor
+ * at a time so peak wasm linear memory stays bounded by the single largest tensor.
+ */
+export declare function streamWeightsToBuilder(source: WeightSource, addTensor: (name: string, dtype: string, shape: Uint32Array, raw: Uint8Array) => void, onProgress?: (p: LoadProgress) => void): Promise<void>;

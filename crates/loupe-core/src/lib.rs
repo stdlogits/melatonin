@@ -20,7 +20,9 @@ pub use model::{LoadedModel, ModelInfo};
 pub use ops::Ops;
 pub use site::{SiteDescriptor, SiteId, SiteKind};
 pub use tensor::{DType, Matrix, Tensor, WeightDtype};
-pub use weights::{InMemorySafetensors, WeightSource};
+pub use weights::{
+    decode_raw_f16_packed, decode_raw_f32, InMemorySafetensors, PreloadedWeightSource, WeightSource,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use weights::SafetensorsDir;

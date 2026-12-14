@@ -1,0 +1,421 @@
+#!/usr/bin/env node
+/**
+ * Browser WebGPU smoke test for @stdlogits/loupe in headless Chromium.
+ *
+ * Compares browser WebGPU (loaded over HTTP Range requests via HttpRangeWeightSource)
+ * directly against native loupe (Metal) on qwen3_tiny (f32 + packed f16) and qwen3_5_tiny
+ * (Gated DeltaNet + gated attention), including hooks, KV/recurrent decode, greedy generation,
+ * and Tokenizer parity against HF AutoTokenizer.
+ */
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+
+function findChromiumExecutable() {
+  const cacheRoot = path.join(os.homedir(), "Library", "Caches", "ms-playwright");
+  if (fs.existsSync(cacheRoot)) {
+    const dirs = fs
+      .readdirSync(cacheRoot)
+      .filter((d) => d.startsWith("chromium-"))
+      .sort()
+      .reverse();
+    for (const d of dirs) {
+      const candidates = [
+        path.join(
+          cacheRoot,
+          d,
+          "chrome-mac-arm64",
+          "Google Chrome for Testing.app",
+          "Contents",
+          "MacOS",
+          "Google Chrome for Testing",
+        ),
+        path.join(cacheRoot, d, "chrome-linux", "chrome"),
+      ];
+      for (const c of candidates) {
+        if (fs.existsSync(c)) return c;
+      }
+    }
+  }
+  return undefined;
+}
+
+function getNativeReference() {
+  const py = "/Users/a9lim/.venv/bin/python";
+  const script = `
+import json, pathlib, numpy as np, loupe
+root = pathlib.Path(${JSON.stringify(ROOT)})
+q3_tokens = [3, 19, 44, 128, 7, 91]
+q35_tokens = [3, 19, 44, 128, 7, 91]
+
+m3 = loupe.Model.load(str(root / "fixtures" / "qwen3_tiny"))
+hp3 = loupe.HookProgram()
+hp3.read("blocks.0.mlp.act")
+hp3.read("blocks.1.attn.z")
+out3 = m3.forward(q3_tokens, hooks=hp3)
+g3 = list(m3.generate_greedy(q3_tokens[:4], max_new_tokens=16))
+
+hp3_w = loupe.HookProgram()
+vec = np.linspace(-0.2, 0.2, 64, dtype=np.float32)
+hp3_w.add("blocks.0.resid_pre", vec, scale=1.0)
+hp3_w.set_units("blocks.1.mlp.act", [0, 3, 7], 0.0)
+out3_w = m3.forward(q3_tokens, hooks=hp3_w)
+
+m35 = loupe.Model.load(str(root / "fixtures" / "qwen3_5_tiny"))
+hp35 = loupe.HookProgram()
+hp35.read("blocks.0.attn.query_key")
+hp35.read("blocks.0.attn.query_read")
+hp35.read("blocks.2.attn.z")
+out35 = m35.forward(q35_tokens, hooks=hp35)
+g35 = list(m35.generate_greedy(q35_tokens[:4], max_new_tokens=16))
+
+# Optional tokenizer reference from cached Qwen/Qwen3-0.6B
+tok_ref = None
+snaps = sorted((pathlib.Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots").glob("*"))
+if snaps and (snaps[-1] / "tokenizer.json").exists():
+    from transformers import AutoTokenizer
+    tk = AutoTokenizer.from_pretrained(snaps[-1], local_files_only=True)
+    text = "The capital of France is Paris."
+    tok_ref = {
+        "tokenizer_path": str(snaps[-1] / "tokenizer.json"),
+        "text": text,
+        "ids": tk.encode(text, add_special_tokens=False),
+        "word": "Paris",
+        "word_id": tk.encode(" Paris", add_special_tokens=False)[0],
+    }
+
+print(json.dumps({
+    "q3_tokens": q3_tokens,
+    "q3_logits": np.asarray(out3.logits).ravel().tolist(),
+    "q3_mlp_act": np.asarray(out3.reads["blocks.0.mlp.act"]).ravel().tolist(),
+    "q3_attn_z": np.asarray(out3.reads["blocks.1.attn.z"]).ravel().tolist(),
+    "q3_hook_logits": np.asarray(out3_w.logits).ravel().tolist(),
+    "q3_greedy": g3,
+    "q35_tokens": q35_tokens,
+    "q35_logits": np.asarray(out35.logits).ravel().tolist(),
+    "q35_query_key": np.asarray(out35.reads["blocks.0.attn.query_key"]).ravel().tolist(),
+    "q35_query_read": np.asarray(out35.reads["blocks.0.attn.query_read"]).ravel().tolist(),
+    "q35_attn_z": np.asarray(out35.reads["blocks.2.attn.z"]).ravel().tolist(),
+    "q35_greedy": g35,
+    "tok_ref": {
+        "tokenizer_path": str(snaps[-1] / "tokenizer.json"),
+        "text": text,
+        "ids": tk.encode(text, add_special_tokens=False),
+        "word": "Paris",
+        "word_id": tk.encode("Paris", add_special_tokens=False)[0],
+        "spaced_word": " Paris",
+        "spaced_word_id": tk.encode(" Paris", add_special_tokens=False)[0],
+    } if snaps and (snaps[-1] / "tokenizer.json").exists() else None,
+}))
+`;
+  const env = {
+    ...process.env,
+    HF_HUB_OFFLINE: "1",
+    PYTHONPATH: `${ROOT}/python:${ROOT}/python/build`,
+  };
+  const stdout = execFileSync(py, ["-c", script], { env, maxBuffer: 64 * 1024 * 1024 });
+  return JSON.parse(stdout.toString("utf8"));
+}
+
+function startStaticRangeServer(tokPath) {
+  let rangeRequests = 0;
+  const mime = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".json": "application/json",
+    ".safetensors": "application/octet-stream",
+  };
+  const server = http.createServer((req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+    if (urlPath === "/") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<!doctype html><html><body>loupe browser smoke</body></html>");
+      return;
+    }
+    if (urlPath === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    let filePath;
+    if (urlPath === "/tokenizer.json" && tokPath) {
+      filePath = tokPath;
+    } else {
+      const rel = urlPath.replace(/^\/+/, "");
+      if (!rel.startsWith("dist/") && !rel.startsWith("fixtures/")) {
+        res.writeHead(403);
+        res.end("forbidden");
+        return;
+      }
+      filePath = path.join(ROOT, rel);
+    }
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    const stat = fs.statSync(filePath);
+    const ext = path.extname(filePath);
+    const contentType = mime[ext] || "application/octet-stream";
+
+    if (req.method === "HEAD") {
+      res.writeHead(200, {
+        "Content-Type": contentType,
+        "Content-Length": stat.size,
+        "Accept-Ranges": "bytes",
+      });
+      res.end();
+      return;
+    }
+
+    const range = req.headers.range;
+    if (range) {
+      const m = /bytes=(\d+)-(\d*)/.exec(range);
+      if (m) {
+        const start = Number(m[1]);
+        const end = m[2] ? Math.min(Number(m[2]), stat.size - 1) : stat.size - 1;
+        const len = end - start + 1;
+        rangeRequests++;
+        res.writeHead(206, {
+          "Content-Type": contentType,
+          "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+          "Accept-Ranges": "bytes",
+          "Content-Length": len,
+        });
+        fs.createReadStream(filePath, { start, end }).pipe(res);
+        return;
+      }
+    }
+
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": stat.size,
+      "Accept-Ranges": "bytes",
+    });
+    fs.createReadStream(filePath).pipe(res);
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        server,
+        url: `http://127.0.0.1:${addr.port}`,
+        getRangeRequests: () => rangeRequests,
+      });
+    });
+  });
+}
+
+function maxAbs(a, b) {
+  if (a.length !== b.length) throw new Error(`len mismatch ${a.length} vs ${b.length}`);
+  let m = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = Math.abs(a[i] - b[i]);
+    if (d > m) m = d;
+  }
+  return m;
+}
+
+function cosSim(a, b) {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}
+
+async function main() {
+  const ref = getNativeReference();
+  const { server, url, getRangeRequests } = await startStaticRangeServer(ref.tok_ref?.tokenizer_path);
+  const execPath = findChromiumExecutable();
+
+  let browser;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      executablePath: execPath,
+      args: [
+        "--headless=new",
+        "--enable-unsafe-webgpu",
+        "--use-angle=metal",
+        "--enable-features=Vulkan,UseSkiaRenderer",
+        "--no-sandbox",
+      ],
+    });
+    const page = await browser.newPage();
+    page.on("console", (msg) => {
+      if (msg.type() === "error") console.error("[browser error]", msg.text());
+    });
+    page.on("pageerror", (err) => console.error("[pageerror]", err));
+
+    await page.goto(url);
+    const res = await page.evaluate(
+      async ({ baseUrl, q3Tokens, q35Tokens, tokText, tokWord, tokSpacedWord }) => {
+        const mod = await import(`${baseUrl}/dist/index.js`);
+        const ctx = await mod.initLoupe(`${baseUrl}/dist/wasm/loupe_wasm_bg.wasm`);
+
+        // 1. qwen3_tiny in f32 over HTTP Range requests
+        const src3 = new mod.HttpRangeWeightSource(`${baseUrl}/fixtures/qwen3_tiny`);
+        const m3 = await mod.LoupeModel.load(src3, { context: ctx, weightDtype: "f32" });
+        const hp3 = new mod.HookProgram().read("blocks.0.mlp.act").read("blocks.1.attn.z");
+        const out3 = await m3.forward(q3Tokens, { hooks: hp3 });
+
+        // Step-by-step KV decode check
+        const sess3 = m3.newSession(32);
+        const stepLogits3 = [];
+        for (const t of q3Tokens) {
+          const r = await m3.forward([t], { session: sess3 });
+          stepLogits3.push(...r.logits);
+        }
+        sess3.free();
+
+        // Hooks: resid add + neuron zero ablation
+        const vec = new Float32Array(64);
+        for (let i = 0; i < 64; i++) vec[i] = -0.2 + (0.4 * i) / 63;
+        const hp3W = new mod.HookProgram()
+          .add("blocks.0.resid_pre", vec, { scale: 1.0 })
+          .setUnits("blocks.1.mlp.act", [0, 3, 7], 0.0);
+        const out3W = await m3.forward(q3Tokens, { hooks: hp3W });
+        const g3 = Array.from(await m3.generateGreedy(q3Tokens.slice(0, 4), 16));
+        m3.free();
+
+        // 2. qwen3_tiny in packed f16 weights (browser default!)
+        const m3f16 = await mod.LoupeModel.load(src3, { context: ctx, weightDtype: "f16" });
+        const out3f16 = await m3f16.forward(q3Tokens);
+        const g3f16 = Array.from(await m3f16.generateGreedy(q3Tokens.slice(0, 4), 16));
+        m3f16.free();
+
+        // 3. qwen3_5_tiny (Gated DeltaNet + gated attn) in f32
+        const src35 = new mod.HttpRangeWeightSource(`${baseUrl}/fixtures/qwen3_5_tiny`);
+        const m35 = await mod.LoupeModel.load(src35, { context: ctx, weightDtype: "f32" });
+        const hp35 = new mod.HookProgram()
+          .read("blocks.0.attn.query_key")
+          .read("blocks.0.attn.query_read")
+          .read("blocks.2.attn.z");
+        const out35 = await m35.forward(q35Tokens, { hooks: hp35 });
+
+        // Step-by-step recurrent + KV decode check
+        const sess35 = m35.newSession(32);
+        const stepLogits35 = [];
+        for (const t of q35Tokens) {
+          const r = await m35.forward([t], { session: sess35 });
+          stepLogits35.push(...r.logits);
+        }
+        sess35.free();
+        const g35 = Array.from(await m35.generateGreedy(q35Tokens.slice(0, 4), 16));
+        m35.free();
+
+        // 4. Optional Tokenizer check
+        let tokOut = null;
+        if (tokText) {
+          const tj = await (await fetch(`${baseUrl}/tokenizer.json`)).text();
+          const tk = mod.Tokenizer.fromJson(tj);
+          const ids = tk.encode(tokText);
+          tokOut = {
+            ids,
+            decoded: tk.decode(ids),
+            wordId: tk.resolveSingleToken(tokWord),
+            spacedWordId: tk.resolveSingleToken(tokSpacedWord),
+          };
+        }
+
+        return {
+          adapter: ctx.adapterName,
+          maxBinding: ctx.maxStorageBufferBindingSize,
+          q3Logits: Array.from(out3.logits),
+          q3StepLogits: stepLogits3,
+          q3MlpAct: Array.from(out3.reads["blocks.0.mlp.act"].data),
+          q3AttnZ: Array.from(out3.reads["blocks.1.attn.z"].data),
+          q3HookLogits: Array.from(out3W.logits),
+          q3Greedy: g3,
+          q3F16Logits: Array.from(out3f16.logits),
+          q3F16Greedy: g3f16,
+          q35Logits: Array.from(out35.logits),
+          q35StepLogits: stepLogits35,
+          q35QueryKey: Array.from(out35.reads["blocks.0.attn.query_key"].data),
+          q35QueryRead: Array.from(out35.reads["blocks.0.attn.query_read"].data),
+          q35AttnZ: Array.from(out35.reads["blocks.2.attn.z"].data),
+          q35Greedy: g35,
+          tokOut,
+        };
+      },
+      {
+        baseUrl: url,
+        q3Tokens: ref.q3_tokens,
+        q35Tokens: ref.q35_tokens,
+        tokText: ref.tok_ref?.text ?? null,
+        tokWord: ref.tok_ref?.word ?? null,
+        tokSpacedWord: ref.tok_ref?.spaced_word ?? null,
+      },
+    );
+
+    const checks = [
+      ["qwen3_tiny f32 logits vs native", maxAbs(res.q3Logits, ref.q3_logits), cosSim(res.q3Logits, ref.q3_logits), 1e-5],
+      ["qwen3_tiny f32 step decode vs prefill", maxAbs(res.q3StepLogits, res.q3Logits), cosSim(res.q3StepLogits, res.q3Logits), 1e-5],
+      ["qwen3_tiny f32 blocks.0.mlp.act", maxAbs(res.q3MlpAct, ref.q3_mlp_act), cosSim(res.q3MlpAct, ref.q3_mlp_act), 1e-5],
+      ["qwen3_tiny f32 blocks.1.attn.z", maxAbs(res.q3AttnZ, ref.q3_attn_z), cosSim(res.q3AttnZ, ref.q3_attn_z), 1e-5],
+      ["qwen3_tiny f32 hooks (add+setUnits)", maxAbs(res.q3HookLogits, ref.q3_hook_logits), cosSim(res.q3HookLogits, ref.q3_hook_logits), 1e-5],
+      ["qwen3_tiny f16 logits vs native f32", maxAbs(res.q3F16Logits, ref.q3_logits), cosSim(res.q3F16Logits, ref.q3_logits), 5e-3],
+      ["qwen3_5_tiny f32 logits vs native", maxAbs(res.q35Logits, ref.q35_logits), cosSim(res.q35Logits, ref.q35_logits), 1e-5],
+      ["qwen3_5_tiny f32 recurrent decode", maxAbs(res.q35StepLogits, res.q35Logits), cosSim(res.q35StepLogits, res.q35Logits), 1e-5],
+      ["qwen3_5_tiny f32 query_key", maxAbs(res.q35QueryKey, ref.q35_query_key), cosSim(res.q35QueryKey, ref.q35_query_key), 1e-5],
+      ["qwen3_5_tiny f32 query_read", maxAbs(res.q35QueryRead, ref.q35_query_read), cosSim(res.q35QueryRead, ref.q35_query_read), 1e-5],
+      ["qwen3_5_tiny f32 attn.z", maxAbs(res.q35AttnZ, ref.q35_attn_z), cosSim(res.q35AttnZ, ref.q35_attn_z), 1e-5],
+    ];
+
+    console.log(`[browser WebGPU] adapter=${res.adapter || "(browser)"} maxBinding=${res.maxBinding} http206RangeRequests=${getRangeRequests()}`);
+    for (const [name, diff, cs, tol] of checks) {
+      console.log(`  ${name.padEnd(40)} max_abs=${diff.toExponential(3)}  cos=${cs.toFixed(8)}`);
+      if (diff > tol) throw new Error(`FAILED ${name}: diff=${diff} > tol=${tol}`);
+    }
+    if (getRangeRequests() < 50) {
+      throw new Error(`Expected HTTP 206 Range streaming requests, got ${getRangeRequests()}`);
+    }
+    if (JSON.stringify(res.q3Greedy) !== JSON.stringify(ref.q3_greedy)) {
+      throw new Error(`q3 f32 greedy mismatch: browser=${res.q3Greedy} native=${ref.q3_greedy}`);
+    }
+    if (JSON.stringify(res.q3F16Greedy) !== JSON.stringify(ref.q3_greedy)) {
+      throw new Error(`q3 f16 greedy mismatch: browser=${res.q3F16Greedy} native=${ref.q3_greedy}`);
+    }
+    if (JSON.stringify(res.q35Greedy) !== JSON.stringify(ref.q35_greedy)) {
+      throw new Error(`q35 f32 greedy mismatch: browser=${res.q35Greedy} native=${ref.q35_greedy}`);
+    }
+    console.log(`  greedy 16 tokens: qwen3(f32)=match, qwen3(f16)=match, qwen3_5(f32)=match`);
+
+    if (ref.tok_ref && res.tokOut) {
+      if (JSON.stringify(res.tokOut.ids) !== JSON.stringify(ref.tok_ref.ids)) {
+        throw new Error(`Tokenizer encode mismatch: ts=${res.tokOut.ids} hf=${ref.tok_ref.ids}`);
+      }
+      if (res.tokOut.decoded !== ref.tok_ref.text) {
+        throw new Error(`Tokenizer decode mismatch: ${res.tokOut.decoded}`);
+      }
+      if (res.tokOut.wordId !== ref.tok_ref.word_id || res.tokOut.spacedWordId !== ref.tok_ref.spaced_word_id) {
+        throw new Error(`Tokenizer resolveSingleToken mismatch: ts=(${res.tokOut.wordId},${res.tokOut.spacedWordId}) hf=(${ref.tok_ref.word_id},${ref.tok_ref.spaced_word_id})`);
+      }
+      console.log(`  tokenizer (Qwen3-0.6B): encode/decode/resolveSingleToken exact match (${res.tokOut.ids.length} tokens)`);
+    }
+
+    console.log("BROWSER WEBGPU SMOKE TEST PASSED!");
+  } finally {
+    if (browser) await browser.close();
+    server.close();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -1,0 +1,288 @@
+/**
+ * `@stdlogits/loupe` — WebGPU interpretability engine for browser & native.
+ */
+import initWasm, { WasmGpuContext, WasmWeightBuilder, } from "./wasm/loupe_wasm.js";
+import { HttpRangeWeightSource, InMemoryWeightSource, streamWeightsToBuilder, } from "./weights.js";
+import { Tokenizer } from "./tokenizer.js";
+export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamWeightsToBuilder, };
+let wasmInitialized = false;
+let defaultContext = null;
+/** Initialize the wasm module and request a WebGPU adapter & device. */
+export async function initLoupe(wasmModuleOrUrl) {
+    if (!wasmInitialized) {
+        await initWasm(wasmModuleOrUrl ? { module_or_path: wasmModuleOrUrl } : undefined);
+        wasmInitialized = true;
+    }
+    const inner = await WasmGpuContext.init();
+    const ctx = new LoupeContext(inner);
+    if (!defaultContext)
+        defaultContext = ctx;
+    return ctx;
+}
+export class LoupeContext {
+    /** @internal */
+    _inner;
+    constructor(inner) {
+        this._inner = inner;
+    }
+    get adapterName() {
+        return this._inner.adapter_name();
+    }
+    get maxStorageBufferBindingSize() {
+        return this._inner.max_storage_buffer_binding_size();
+    }
+    get maxBufferSize() {
+        return this._inner.max_buffer_size();
+    }
+}
+function encodePos(pos = "all") {
+    if (pos === "all")
+        return { kind: "all" };
+    if (pos === "last")
+        return { kind: "last" };
+    if ("range" in pos)
+        return { kind: "range", start: pos.range[0], end: pos.range[1] };
+    if ("indices" in pos)
+        return { kind: "indices", indices: pos.indices };
+    if ("absolute" in pos)
+        return { kind: "absolute", indices: pos.absolute };
+    return { kind: "from_abs", start: pos.fromAbs };
+}
+function encodePhase(phase = "any") {
+    if (phase === "any")
+        return { kind: "any" };
+    if (phase === "prefill")
+        return { kind: "prefill" };
+    if (phase === "decode")
+        return { kind: "decode" };
+    return { kind: "step_range", start: phase.stepRange[0], end: phase.stepRange[1] };
+}
+function toF32(v) {
+    return v instanceof Float32Array ? v : Float32Array.from(v);
+}
+/**
+ * Runtime hook program defining site reads and in-place GPU write interventions.
+ * Installing or swapping a `HookProgram` between forward passes or decode steps never rebuilds the model.
+ */
+export class HookProgram {
+    entries = [];
+    buffers = [];
+    pushBuf(arr) {
+        const idx = this.buffers.length;
+        this.buffers.push(toF32(arr));
+        return idx;
+    }
+    read(site, opts = {}) {
+        this.entries.push({
+            op: "read",
+            site,
+            tag: opts.tag ?? null,
+            positions: encodePos(opts.positions),
+            phase: encodePhase(opts.phase),
+        });
+        return this;
+    }
+    readUnits(site, indices, opts = {}) {
+        this.entries.push({
+            op: "read_units",
+            site,
+            tag: opts.tag ?? null,
+            indices,
+            unit_width: opts.unitWidth ?? 1,
+            positions: encodePos(opts.positions),
+            phase: encodePhase(opts.phase),
+        });
+        return this;
+    }
+    cache(site, slot, opts = {}) {
+        this.entries.push({
+            op: "cache",
+            site,
+            slot,
+            positions: encodePos(opts.positions),
+            phase: encodePhase(opts.phase),
+        });
+        return this;
+    }
+    add(site, vector, opts = {}) {
+        this.entries.push({
+            op: "add",
+            site,
+            buf_idx: this.pushBuf(vector),
+            scale: opts.scale ?? 1.0,
+            positions: encodePos(opts.positions),
+            phase: encodePhase(opts.phase),
+        });
+        return this;
+    }
+    projectOut(site, readRows, writeRows, rank, dim, opts = {}) {
+        this.entries.push({
+            op: "project_out",
+            site,
+            read_buf_idx: this.pushBuf(readRows),
+            write_buf_idx: this.pushBuf(writeRows),
+            rank,
+            dim,
+            scale: opts.scale ?? 1.0,
+            positions: encodePos(opts.positions),
+            phase: encodePhase(opts.phase),
+        });
+        return this;
+    }
+    setUnits(site, indices, values, opts = {}) {
+        const valArr = typeof values === "number" ? [values] : values;
+        this.entries.push({
+            op: "set_units",
+            site,
+            indices,
+            val_buf_idx: this.pushBuf(valArr),
+            unit_width: opts.unitWidth ?? 1,
+            positions: encodePos(opts.positions),
+            phase: encodePhase(opts.phase),
+        });
+        return this;
+    }
+    meanAblateUnits(site, indices, opts = {}) {
+        this.entries.push({
+            op: "mean_ablate_units",
+            site,
+            indices,
+            unit_width: opts.unitWidth ?? 1,
+            positions: encodePos(opts.positions),
+            phase: encodePhase(opts.phase),
+        });
+        return this;
+    }
+    patch(site, source, opts = {}) {
+        if ("cacheSlot" in source) {
+            this.entries.push({
+                op: "patch",
+                site,
+                buf_idx: null,
+                shape: null,
+                cache_slot: source.cacheSlot,
+                alpha: opts.alpha ?? 1.0,
+                positions: encodePos(opts.positions),
+                phase: encodePhase(opts.phase),
+            });
+        }
+        else {
+            this.entries.push({
+                op: "patch",
+                site,
+                buf_idx: this.pushBuf(source.values),
+                shape: source.shape ?? null,
+                cache_slot: null,
+                alpha: opts.alpha ?? 1.0,
+                positions: encodePos(opts.positions),
+                phase: encodePhase(opts.phase),
+            });
+        }
+        return this;
+    }
+    customWgsl(site, source, opts = {}) {
+        this.entries.push({
+            op: "custom_wgsl",
+            site,
+            source,
+            entry_point: opts.entryPoint ?? "main",
+            params_buf_idx: opts.params ? this.pushBuf(opts.params) : null,
+            state_slot: opts.stateSlot ?? null,
+            workgroups: opts.workgroups ?? null,
+            positions: encodePos(opts.positions),
+            phase: encodePhase(opts.phase),
+        });
+        return this;
+    }
+    /** @internal */
+    _serialize() {
+        return {
+            json: JSON.stringify(this.entries),
+            buffers: this.buffers,
+        };
+    }
+}
+export class LoupeSession {
+    /** @internal */
+    _inner;
+    constructor(inner) {
+        this._inner = inner;
+    }
+    get pos() {
+        return this._inner.pos();
+    }
+    get step() {
+        return this._inner.step();
+    }
+    reset() {
+        this._inner.reset();
+    }
+    setState(slot, data) {
+        this._inner.set_state(slot, toF32(data));
+    }
+    async getState(slot) {
+        return this._inner.get_state(slot);
+    }
+    free() {
+        this._inner.free();
+    }
+}
+export class LoupeModel {
+    inner;
+    info;
+    constructor(inner) {
+        this.inner = inner;
+        this.info = inner.info();
+    }
+    /**
+     * Load a model by streaming tensors from any `WeightSource` (HTTP range, OPFS, or in-memory)
+     * directly into WebGPU buffers. Defaults to packed f16 weight storage (`"f16"`).
+     */
+    static async load(source, options = {}) {
+        const ctx = options.context ?? defaultContext ?? (await initLoupe());
+        const weightDtype = options.weightDtype ?? "f16";
+        const configJson = await source.readText("config.json");
+        const builder = new WasmWeightBuilder(ctx._inner, configJson, weightDtype);
+        try {
+            await streamWeightsToBuilder(source, (name, dtype, shape, raw) => {
+                builder.add_tensor_bytes(name, dtype, shape, raw);
+            }, options.onProgress);
+            const model = builder.build();
+            return new LoupeModel(model);
+        }
+        finally {
+            builder.free();
+        }
+    }
+    /** Convenience loader for a Hugging Face repository ID over CORS HTTP range requests. */
+    static async loadFromHuggingFace(repoId, options = {}) {
+        const src = HttpRangeWeightSource.fromHuggingFace(repoId, options.revision ?? "main", options.headers);
+        return LoupeModel.load(src, options);
+    }
+    siteNames() {
+        return this.inner.site_names();
+    }
+    sites() {
+        return this.inner.sites();
+    }
+    newSession(maxSeq) {
+        return new LoupeSession(this.inner.new_session(maxSeq));
+    }
+    async forward(tokens, options = {}) {
+        const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
+        const batchSize = options.batchSize ?? 1;
+        const ser = options.hooks ? options.hooks._serialize() : null;
+        if (options.session) {
+            return (await this.inner.forward_with_session(tokArr, batchSize, options.session._inner, ser?.json, ser?.buffers));
+        }
+        return (await this.inner.forward(tokArr, batchSize, ser?.json, ser?.buffers));
+    }
+    async generateGreedy(prompt, maxNewTokens, hooks) {
+        const tokArr = prompt instanceof Uint32Array ? prompt : Uint32Array.from(prompt);
+        const ser = hooks ? hooks._serialize() : null;
+        return this.inner.generate_greedy(tokArr, maxNewTokens, ser?.json, ser?.buffers);
+    }
+    free() {
+        this.inner.free();
+    }
+}

@@ -12,7 +12,7 @@ use crate::ops::norm::RmsNormMode;
 use crate::ops::rope::build_default_inv_freq;
 use crate::ops::Ops;
 use crate::site::{SiteDescriptor, SiteKind};
-use crate::tensor::{Matrix, Tensor};
+use crate::tensor::{Matrix, Tensor, WeightDtype};
 use crate::weights::WeightSource;
 
 fn default_rms_eps() -> f32 {
@@ -117,16 +117,35 @@ pub struct Qwen3Model {
 }
 
 fn load_matrix(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> Result<Matrix> {
-    let (shape, data) = source.load_f32(name)?;
-    if shape.len() != 2 {
-        return Err(LoupeError::WeightLoad(format!(
-            "expected 2D matrix for {name}, got {shape:?}"
-        )));
+    if let Some(m) = source.take_preloaded_matrix(name) {
+        return Ok(m);
     }
-    Matrix::from_f32(ctx, name, shape[0], shape[1], &data)
+    match source.preferred_weight_dtype() {
+        WeightDtype::F32 => {
+            let (shape, data) = source.load_f32(name)?;
+            if shape.len() != 2 {
+                return Err(LoupeError::WeightLoad(format!(
+                    "expected 2D matrix for {name}, got {shape:?}"
+                )));
+            }
+            Matrix::from_f32(ctx, name, shape[0], shape[1], &data)
+        }
+        WeightDtype::F16 => {
+            let (shape, packed) = source.load_f16_packed(name)?;
+            if shape.len() != 2 {
+                return Err(LoupeError::WeightLoad(format!(
+                    "expected 2D matrix for {name}, got {shape:?}"
+                )));
+            }
+            Matrix::from_f16_packed(ctx, name, shape[0], shape[1], &packed)
+        }
+    }
 }
 
 fn load_vec(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> Result<Tensor> {
+    if let Some(t) = source.take_preloaded_tensor(name) {
+        return Ok(t);
+    }
     let (shape, data) = source.load_f32(name)?;
     Tensor::from_f32_slice(ctx, name, shape, &data)
 }

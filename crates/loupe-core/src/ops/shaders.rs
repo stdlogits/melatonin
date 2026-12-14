@@ -33,6 +33,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Packed-f16 embedding lookup (`weight` holds `ceil(dim / 2)` packed `u32` pairs per row).
+/// Output activations are f32.
+pub const EMBED_F16_WGSL: &str = r#"
+struct Uniforms {
+    n_tokens: u32,
+    dim: u32,
+    row_start: u32,
+    chunk_rows: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> token_ids: array<u32>;
+@group(0) @binding(2) var<storage, read> weight: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * 65535u * 256u;
+    let total = u.n_tokens * u.dim;
+    if (idx >= total) {
+        return;
+    }
+    let tok_idx = idx / u.dim;
+    let d = idx - tok_idx * u.dim;
+    let id = token_ids[tok_idx];
+    if (id >= u.row_start && id < u.row_start + u.chunk_rows) {
+        let k_packed = (u.dim + 1u) / 2u;
+        let word = weight[(id - u.row_start) * k_packed + (d >> 1u)];
+        let pair = unpack2x16float(word);
+        out[idx] = select(pair.x, pair.y, (d & 1u) != 0u);
+    }
+}
+"#;
+
 /// Coalesced GEMV for decode / small batch (`M <= 4`): `Y[m, col_offset + n] = dot(X[m, :], W[n, :]) (+ bias)`.
 /// Workgroup computes 4 output rows (`lid.y in 0..4`), with 64 threads per row reducing along `K`.
 pub const MATMUL_GEMV_WGSL: &str = r#"
@@ -149,6 +183,151 @@ fn main(
         }
         if (w_load_row < u.n_chunk && k_col < u.k) {
             tile_w[ly][lx] = w[w_load_row * u.k + k_col];
+        } else {
+            tile_w[ly][lx] = 0.0;
+        }
+        workgroupBarrier();
+
+        for (var t = 0u; t < 16u; t++) {
+            acc += tile_x[ly][t] * tile_w[lx][t];
+        }
+        workgroupBarrier();
+    }
+
+    if (m_row < u.m && n_col < u.n_chunk) {
+        if (u.has_bias != 0u) {
+            acc += bias[u.col_offset + n_col];
+        }
+        y[m_row * u.n_total + u.col_offset + n_col] = acc;
+    }
+}
+"#;
+
+/// Coalesced GEMV for packed-f16 weights (`w` holds `[n_chunk, ceil(k / 2)]` `u32` words).
+/// Unpacks via core WGSL `unpack2x16float` (no `shader-f16` required); activations & accumulation are f32.
+pub const MATMUL_GEMV_F16_WGSL: &str = r#"
+struct Uniforms {
+    m: u32,
+    n_chunk: u32,
+    n_total: u32,
+    k: u32,
+    col_offset: u32,
+    has_bias: u32,
+    grid_x: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> partials: array<array<f32, 64>, 4>;
+
+@compute @workgroup_size(64, 4, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let n_groups = (u.n_chunk + 3u) / 4u;
+    let job = wg.y * u.grid_x + wg.x;
+    let m_idx = job / n_groups;
+    let row = (job - m_idx * n_groups) * 4u + lid.y;
+    let tid = lid.x;
+
+    var acc: f32 = 0.0;
+    if (row < u.n_chunk && m_idx < u.m) {
+        let k_packed = (u.k + 1u) / 2u;
+        let x_base = m_idx * u.k;
+        let w_base = row * k_packed;
+        var p = tid;
+        while (p < k_packed) {
+            let pair = unpack2x16float(w[w_base + p]);
+            let k0 = p * 2u;
+            acc += x[x_base + k0] * pair.x;
+            if (k0 + 1u < u.k) {
+                acc += x[x_base + k0 + 1u] * pair.y;
+            }
+            p += 64u;
+        }
+    }
+    partials[lid.y][tid] = acc;
+    workgroupBarrier();
+
+    if (tid < 32u) { partials[lid.y][tid] += partials[lid.y][tid + 32u]; }
+    workgroupBarrier();
+    if (tid < 16u) { partials[lid.y][tid] += partials[lid.y][tid + 16u]; }
+    workgroupBarrier();
+    if (tid < 8u) { partials[lid.y][tid] += partials[lid.y][tid + 8u]; }
+    workgroupBarrier();
+    if (tid < 4u) { partials[lid.y][tid] += partials[lid.y][tid + 4u]; }
+    workgroupBarrier();
+    if (tid < 2u) { partials[lid.y][tid] += partials[lid.y][tid + 2u]; }
+    workgroupBarrier();
+
+    if (tid == 0u && row < u.n_chunk && m_idx < u.m) {
+        var val = partials[lid.y][0] + partials[lid.y][1];
+        if (u.has_bias != 0u) {
+            val += bias[u.col_offset + row];
+        }
+        y[m_idx * u.n_total + u.col_offset + row] = val;
+    }
+}
+"#;
+
+/// 16x16 shared-memory tiled GEMM for packed-f16 weights with f32 activations and accumulation.
+pub const MATMUL_TILED_F16_WGSL: &str = r#"
+struct Uniforms {
+    m: u32,
+    n_chunk: u32,
+    n_total: u32,
+    k: u32,
+    col_offset: u32,
+    has_bias: u32,
+    grid_x: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> tile_x: array<array<f32, 16>, 16>;
+var<workgroup> tile_w: array<array<f32, 16>, 16>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let lx = lid.x;
+    let ly = lid.y;
+    let n_tiles = (u.n_chunk + 15u) / 16u;
+    let tile_id = wg.y * u.grid_x + wg.x;
+    let tm = tile_id / n_tiles;
+    let tn = tile_id - tm * n_tiles;
+    let m_row = tm * 16u + ly;
+    let n_col = tn * 16u + lx;
+    let w_load_row = tn * 16u + ly;
+
+    let k_packed = (u.k + 1u) / 2u;
+    var acc: f32 = 0.0;
+    let num_tiles = (u.k + 15u) / 16u;
+
+    for (var tile = 0u; tile < num_tiles; tile++) {
+        let k_col = tile * 16u + lx;
+        if (m_row < u.m && k_col < u.k) {
+            tile_x[ly][lx] = x[m_row * u.k + k_col];
+        } else {
+            tile_x[ly][lx] = 0.0;
+        }
+        if (w_load_row < u.n_chunk && k_col < u.k) {
+            let word = w[w_load_row * k_packed + (k_col >> 1u)];
+            let pair = unpack2x16float(word);
+            tile_w[ly][lx] = select(pair.x, pair.y, (k_col & 1u) != 0u);
         } else {
             tile_w[ly][lx] = 0.0;
         }

@@ -1,0 +1,28 @@
+{
+  "name": "@stdlogits/loupe",
+  "version": "0.1.0",
+  "description": "WebGPU interpretability engine for open-weight language models",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "./scripts/build_wasm.sh",
+    "check:dist": "./scripts/check_wasm_dist.sh",
+    "test:browser": "node tests/browser_smoke.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.52.0",
+    "typescript": "^5.8.0"
+  }
+}

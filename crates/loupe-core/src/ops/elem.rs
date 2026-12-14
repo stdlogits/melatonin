@@ -3,13 +3,15 @@ use bytemuck::{Pod, Zeroable};
 use crate::device::UniformArena;
 use crate::error::{LoupeError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
-use crate::ops::shaders::{ADD_WGSL, ARGMAX_LAST_WGSL, EMBED_WGSL, SILU_MUL_WGSL};
+use crate::ops::shaders::{
+    ADD_WGSL, ARGMAX_LAST_WGSL, EMBED_F16_WGSL, EMBED_WGSL, SILU_MUL_WGSL,
+};
 use crate::ops::shaders_b::{
     ADD_POS_EMBED_WGSL, CONCAT_3_WGSL, GELU_MUL_WGSL, SCALE_WGSL, SIGMOID_MUL_WGSL,
     SLICE_LAST_WGSL, SOFTCAP_WGSL, SPLIT_3_WGSL, SPLIT_QKV_WGSL, SPLIT_Q_GATE_WGSL, UNARY_ACT_WGSL,
 };
 use crate::ops::{dispatch_2d, dispatch_rows, Ops};
-use crate::tensor::{DType, Matrix, Tensor};
+use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -71,9 +73,13 @@ impl Ops {
             bgl_storage(2, true),
             bgl_storage(3, false),
         ];
+        let (label, wgsl) = match weight.dtype {
+            WeightDtype::F32 => ("embed", EMBED_WGSL),
+            WeightDtype::F16 => ("embed-f16", EMBED_F16_WGSL),
+        };
         let cached = self
             .kernels
-            .get_or_compile_with_layout("embed", EMBED_WGSL, "main", &entries);
+            .get_or_compile_with_layout(label, wgsl, "main", &entries);
 
         for chunk in &weight.chunks {
             let u = EmbedUniforms {

@@ -14,7 +14,7 @@ use crate::ops::hook_ops::HookRunner;
 use crate::ops::norm::RmsNormMode;
 use crate::ops::Ops;
 use crate::site::{SiteDescriptor, SiteKind};
-use crate::tensor::{DType, Matrix, Tensor};
+use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
 use crate::weights::WeightSource;
 
 pub enum NormLayer {
@@ -1631,13 +1631,29 @@ pub fn build_decoder_sites(
 // -----------------------------------------------------------------------------
 
 pub fn load_matrix(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> Result<Matrix> {
-    let (shape, data) = source.load_f32(name)?;
-    if shape.len() != 2 {
-        return Err(LoupeError::WeightLoad(format!(
-            "expected 2D matrix for {name}, got {shape:?}"
-        )));
+    if let Some(m) = source.take_preloaded_matrix(name) {
+        return Ok(m);
     }
-    Matrix::from_f32(ctx, name, shape[0], shape[1], &data)
+    match source.preferred_weight_dtype() {
+        WeightDtype::F32 => {
+            let (shape, data) = source.load_f32(name)?;
+            if shape.len() != 2 {
+                return Err(LoupeError::WeightLoad(format!(
+                    "expected 2D matrix for {name}, got {shape:?}"
+                )));
+            }
+            Matrix::from_f32(ctx, name, shape[0], shape[1], &data)
+        }
+        WeightDtype::F16 => {
+            let (shape, packed) = source.load_f16_packed(name)?;
+            if shape.len() != 2 {
+                return Err(LoupeError::WeightLoad(format!(
+                    "expected 2D matrix for {name}, got {shape:?}"
+                )));
+            }
+            Matrix::from_f16_packed(ctx, name, shape[0], shape[1], &packed)
+        }
+    }
 }
 
 /// Load a Conv1D weight stored transposed as `[in_features, out_features]` (GPT-2) into `[out_features, in_features]`.
@@ -1646,6 +1662,9 @@ pub fn load_matrix_transposed(
     source: &dyn WeightSource,
     name: &str,
 ) -> Result<Matrix> {
+    if let Some(m) = source.take_preloaded_matrix(name) {
+        return Ok(m);
+    }
     let (shape, data) = source.load_f32(name)?;
     if shape.len() != 2 {
         return Err(LoupeError::WeightLoad(format!(
@@ -1659,10 +1678,16 @@ pub fn load_matrix_transposed(
             t[c * in_f + r] = data[r * out_f + c];
         }
     }
-    Matrix::from_f32(ctx, name, out_f, in_f, &t)
+    match source.preferred_weight_dtype() {
+        WeightDtype::F32 => Matrix::from_f32(ctx, name, out_f, in_f, &t),
+        WeightDtype::F16 => Matrix::from_f32_as_f16(ctx, name, out_f, in_f, &t),
+    }
 }
 
 pub fn load_vec(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> Result<Tensor> {
+    if let Some(t) = source.take_preloaded_tensor(name) {
+        return Ok(t);
+    }
     let (shape, data) = source.load_f32(name)?;
     Tensor::from_f32_slice(ctx, name, shape, &data)
 }

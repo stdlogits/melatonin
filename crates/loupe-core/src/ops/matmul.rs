@@ -3,9 +3,11 @@ use bytemuck::{Pod, Zeroable};
 use crate::device::UniformArena;
 use crate::error::{LoupeError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
-use crate::ops::shaders::{MATMUL_GEMV_WGSL, MATMUL_TILED_WGSL};
+use crate::ops::shaders::{
+    MATMUL_GEMV_F16_WGSL, MATMUL_GEMV_WGSL, MATMUL_TILED_F16_WGSL, MATMUL_TILED_WGSL,
+};
 use crate::ops::{dispatch_rows, Ops};
-use crate::tensor::{DType, Matrix, Tensor};
+use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -52,10 +54,11 @@ impl Ops {
         let out = self.alloc_tensor("linear-out", out_shape, DType::F32);
 
         let use_gemv = m <= 4;
-        let (label, wgsl) = if use_gemv {
-            ("matmul-gemv", MATMUL_GEMV_WGSL)
-        } else {
-            ("matmul-tiled", MATMUL_TILED_WGSL)
+        let (label, wgsl) = match (use_gemv, w.dtype) {
+            (true, WeightDtype::F32) => ("matmul-gemv", MATMUL_GEMV_WGSL),
+            (true, WeightDtype::F16) => ("matmul-gemv-f16", MATMUL_GEMV_F16_WGSL),
+            (false, WeightDtype::F32) => ("matmul-tiled", MATMUL_TILED_WGSL),
+            (false, WeightDtype::F16) => ("matmul-tiled-f16", MATMUL_TILED_F16_WGSL),
         };
 
         let entries = [

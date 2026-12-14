@@ -228,3 +228,58 @@ fn test_oversized_dispatch_exceeding_65535_workgroups() {
         assert!(diff < 1e-4, "row {r}: got={} expected={expected} diff={diff}", got[r]);
     }
 }
+
+#[test]
+fn test_packed_f16_matmul_and_embed_parity() {
+    let ctx = GpuContext::new_blocking().expect("gpu init");
+    let ops = Ops::new(ctx.clone());
+
+    // Test both even K and odd K, GEMV (M=1,2) and tiled GEMM (M=7), plus packed-f16 embed.
+    for (m, n, k) in [(1usize, 33, 37), (2, 48, 32), (7, 53, 37), (6, 40, 64)] {
+        let x_data: Vec<f32> = (0..m * k).map(|i| ((i * 11) % 19) as f32 * 0.1 - 0.9).collect();
+        // Use exact representable binary fractions so f16 storage introduces 0 rounding error.
+        let w_data: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 7) % 15) as f32 - 7.0) * 0.125)
+            .collect();
+        let bias_data: Vec<f32> = (0..n).map(|i| (i % 9) as f32 * 0.0625 - 0.25).collect();
+
+        let x = Tensor::from_f32_slice(&ctx, "x", vec![1, m, k], &x_data).unwrap();
+        let bias = Tensor::from_f32_slice(&ctx, "b", vec![n], &bias_data).unwrap();
+        let w_f32 = Matrix::from_f32(&ctx, "w32", n, k, &w_data).unwrap();
+        let w_f16 = Matrix::from_f32_as_f16(&ctx, "w16", n, k, &w_data).unwrap();
+        assert!(w_f16.byte_size() < w_f32.byte_size());
+
+        let mut uniforms = ops.new_uniform_arena();
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let y32 = ops.linear(&mut enc, &mut uniforms, &x, &w_f32, Some(&bias)).unwrap();
+        let y16 = ops.linear(&mut enc, &mut uniforms, &x, &w_f16, Some(&bias)).unwrap();
+        uniforms.upload();
+        ctx.queue.submit([enc.finish()]);
+        let g32 = y32.to_vec_f32_blocking(&ctx).unwrap();
+        let g16 = y16.to_vec_f32_blocking(&ctx).unwrap();
+        let err = max_abs_diff(&g32, &g16);
+        assert!(err < 1e-4, "f16 matmul ({m},{n},{k}) err={err}");
+    }
+
+    // Embed lookup with odd dim=37
+    let (v, d) = (16usize, 37usize);
+    let e_data: Vec<f32> = (0..v * d).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
+    let e32 = Matrix::from_f32(&ctx, "e32", v, d, &e_data).unwrap();
+    let e16 = Matrix::from_f32_as_f16(&ctx, "e16", v, d, &e_data).unwrap();
+    let ids = Tensor::from_u32_slice(&ctx, "ids", vec![1, 4], &[0, 3, 15, 7]).unwrap();
+    let mut uniforms = ops.new_uniform_arena();
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let o32 = ops.embed(&mut enc, &mut uniforms, &ids, &e32, 1, 4).unwrap();
+    let o16 = ops.embed(&mut enc, &mut uniforms, &ids, &e16, 1, 4).unwrap();
+    uniforms.upload();
+    ctx.queue.submit([enc.finish()]);
+    let err = max_abs_diff(
+        &o32.to_vec_f32_blocking(&ctx).unwrap(),
+        &o16.to_vec_f32_blocking(&ctx).unwrap(),
+    );
+    assert!(err < 1e-5, "f16 embed err={err}");
+}
