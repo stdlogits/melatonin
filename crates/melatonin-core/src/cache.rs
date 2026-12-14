@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::device::GpuContext;
-use crate::error::Result;
+use crate::error::{MelatoninError, Result};
 use crate::tensor::{DType, Tensor};
 
 /// Per-layer KV cache for softmax attention layers.
@@ -142,8 +142,63 @@ impl StateBank {
         Ok(())
     }
 
+    /// Overwrite an existing state slot in place without reallocating its GPU buffer.
+    pub fn write_f32(&self, ctx: &GpuContext, name: &str, data: &[f32]) -> Result<()> {
+        let tensor = self.slots.get(name).ok_or_else(|| {
+            MelatoninError::InvalidHook(format!("state slot '{name}' not found"))
+        })?;
+        if tensor.numel() != data.len() {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "state slot '{name}' has {} elements, got {}",
+                tensor.numel(),
+                data.len()
+            )));
+        }
+        if !data.is_empty() {
+            ctx.queue
+                .write_buffer(tensor.buffer(), 0, bytemuck::cast_slice(data));
+        }
+        Ok(())
+    }
+
+    /// Zero an existing state slot in place without reallocating its GPU buffer.
+    pub fn zero_slot(&self, ctx: &GpuContext, name: &str) -> Result<()> {
+        let tensor = self.slots.get(name).ok_or_else(|| {
+            MelatoninError::InvalidHook(format!("state slot '{name}' not found"))
+        })?;
+        let byte_len = tensor.byte_size() as usize;
+        if byte_len > 0 {
+            let zeros = vec![0u8; byte_len];
+            ctx.queue.write_buffer(tensor.buffer(), 0, &zeros);
+        }
+        Ok(())
+    }
+
+    /// Zero all existing state slots in place without reallocating their GPU buffers.
+    pub fn zero_all(&self, ctx: &GpuContext) {
+        for tensor in self.slots.values() {
+            let byte_len = tensor.byte_size() as usize;
+            if byte_len > 0 {
+                let zeros = vec![0u8; byte_len];
+                ctx.queue.write_buffer(tensor.buffer(), 0, &zeros);
+            }
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<&Tensor> {
         self.slots.get(name)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.slots.contains_key(name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -184,6 +239,22 @@ impl Session {
                 rc.zero(ctx);
             }
         }
+        self.state_bank.clear();
+    }
+
+    /// Overwrite an existing `StateBank` slot in place without reallocating its GPU buffer.
+    pub fn write_state(&self, ctx: &GpuContext, name: &str, data: &[f32]) -> Result<()> {
+        self.state_bank.write_f32(ctx, name, data)
+    }
+
+    /// Zero an existing `StateBank` slot in place without reallocating its GPU buffer.
+    pub fn zero_state(&self, ctx: &GpuContext, name: &str) -> Result<()> {
+        self.state_bank.zero_slot(ctx, name)
+    }
+
+    /// Zero all existing `StateBank` slots in place without reallocating their GPU buffers.
+    pub fn zero_all_state(&self, ctx: &GpuContext) {
+        self.state_bank.zero_all(ctx);
     }
 
     pub fn kv_layer(&self, layer_idx: usize) -> Option<&KvCache> {

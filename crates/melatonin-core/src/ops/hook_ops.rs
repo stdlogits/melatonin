@@ -6,13 +6,14 @@ use crate::cache::StateBank;
 use crate::device::UniformArena;
 use crate::error::{MelatoninError, Result};
 use crate::hooks::{
-    HookAction, HookProgram, PatchSource, PositionSpec, PreparedHookProgram, ReadResult, ReadSpec,
-    RunContext, WriteOp,
+    CustomWorkgroups, HookAction, HookProgram, PatchSource, PositionSpec, PreparedHookProgram,
+    ReadResult, ReadSpec, RunContext, SiteAction, WriteOp,
 };
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic, LayoutKind};
 use crate::ops::shaders::{
     HOOK_ADD_WGSL, HOOK_GATHER_ROWS_WGSL, HOOK_GATHER_UNITS_WGSL, HOOK_PATCH_WGSL,
-    HOOK_PROJECT_APPLY_WGSL, HOOK_PROJECT_DOTS_WGSL, HOOK_SET_UNITS_WGSL, HOOK_UNIT_MEANS_WGSL,
+    HOOK_PROJECT_APPLY_WGSL, HOOK_PROJECT_DOTS_WGSL, HOOK_SCALE_SHIFT_UNITS_WGSL,
+    HOOK_SET_UNITS_WGSL, HOOK_UNIT_MEANS_WGSL,
 };
 use crate::ops::{dispatch_2d, dispatch_rows, Ops};
 use crate::tensor::{DType, Tensor};
@@ -93,6 +94,19 @@ struct SetUnitsUniforms {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct ScaleShiftUnitsUniforms {
+    batch: u32,
+    seq_len: u32,
+    dim: u32,
+    n_pos: u32,
+    n_units: u32,
+    unit_width: u32,
+    scale_mode: u32,
+    shift_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct UnitMeansUniforms {
     batch: u32,
     seq_len: u32,
@@ -128,6 +142,10 @@ pub struct HookContextUniform {
     pub step: u32,
     pub pos_start: u32,
     pub pos_end: u32,
+    pub n_pos: u32,
+    pub n_rows: u32,
+    pub grid_x: u32,
+    pub _pad: u32,
 }
 
 /// Pending asynchronous staging readback scheduled during a forward pass.
@@ -145,8 +163,8 @@ impl PreparedHookProgram {
     pub fn prepare(ops: &Ops, program: &HookProgram) -> Result<Self> {
         let mut buffers = HashMap::new();
         for (site, actions) in &program.sites {
-            for (action_idx, action) in actions.iter().enumerate() {
-                match action {
+            for (action_idx, sa) in actions.iter().enumerate() {
+                match &sa.action {
                     HookAction::Read {
                         spec: ReadSpec::Units { indices, .. },
                         ..
@@ -231,6 +249,46 @@ impl PreparedHookProgram {
                                 );
                             }
                         }
+                        WriteOp::ScaleShiftUnits {
+                            indices,
+                            scale,
+                            shift,
+                            ..
+                        } => {
+                            if !indices.is_empty() {
+                                buffers.insert(
+                                    (site.clone(), action_idx, 0),
+                                    Tensor::from_u32_slice(
+                                        &ops.ctx,
+                                        "prep-ss-units",
+                                        vec![indices.len()],
+                                        indices,
+                                    )?,
+                                );
+                            }
+                            if !scale.is_empty() {
+                                buffers.insert(
+                                    (site.clone(), action_idx, 1),
+                                    Tensor::from_f32_slice(
+                                        &ops.ctx,
+                                        "prep-ss-scale",
+                                        vec![scale.len()],
+                                        scale,
+                                    )?,
+                                );
+                            }
+                            if !shift.is_empty() {
+                                buffers.insert(
+                                    (site.clone(), action_idx, 2),
+                                    Tensor::from_f32_slice(
+                                        &ops.ctx,
+                                        "prep-ss-shift",
+                                        vec![shift.len()],
+                                        shift,
+                                    )?,
+                                );
+                            }
+                        }
                         WriteOp::MeanAblateUnits { indices, .. } => {
                             if !indices.is_empty() {
                                 buffers.insert(
@@ -294,8 +352,10 @@ impl PreparedHookProgram {
             }
         }
         let pos_zero = Tensor::from_u32_slice(&ops.ctx, "prep-pos-0", vec![1], &[0u32])?;
+        let active = vec![true; program.action_count()];
         Ok(Self {
             program: program.clone(),
+            active,
             buffers,
             pos_zero,
         })
@@ -395,16 +455,35 @@ impl<'a> HookRunner<'a> {
         Tensor::from_u32_slice(&self.ops.ctx, label, shape, data)
     }
 
+    fn action_is_enabled(&self, sa: &SiteAction) -> bool {
+        if let Some(prep) = self.prepared
+            && !prep.is_active(sa.id)
+        {
+            return false;
+        }
+        sa.action
+            .phase()
+            .matches(self.run_ctx.phase, self.run_ctx.step)
+    }
+
+    fn action_fires(&self, sa: &SiteAction) -> bool {
+        self.action_is_enabled(sa)
+            && sa
+                .action
+                .positions()
+                .has_any(self.run_ctx.seq_len, self.run_ctx.pos_offset)
+    }
+
     pub fn has_site(&self, site: &str) -> bool {
-        self.program.has_site(site)
+        self.program
+            .actions(site)
+            .is_some_and(|acts| acts.iter().any(|sa| self.action_fires(sa)))
     }
 
     pub fn has_write(&self, site: &str) -> bool {
         self.program.actions(site).is_some_and(|acts| {
-            acts.iter().any(|a| match a {
-                HookAction::Write { phase, .. } => phase.matches(self.run_ctx.phase, self.run_ctx.step),
-                _ => false,
-            })
+            acts.iter()
+                .any(|sa| matches!(sa.action, HookAction::Write { .. }) && self.action_fires(sa))
         })
     }
 
@@ -419,39 +498,27 @@ impl<'a> HookRunner<'a> {
         let Some(actions) = self.program.actions(site) else {
             return Ok(());
         };
-        for (action_idx, action) in actions.iter().enumerate() {
-            match action {
+        for (action_idx, sa) in actions.iter().enumerate() {
+            if !self.action_is_enabled(sa) {
+                continue;
+            }
+            match &sa.action {
                 HookAction::Read {
                     tag,
                     spec,
                     positions,
-                    phase,
+                    ..
                 } => {
-                    if !phase.matches(self.run_ctx.phase, self.run_ctx.step) {
-                        continue;
-                    }
                     self.exec_read(
                         site, action_idx, tag, tensor, spec, positions, encoder, uniforms,
                     )?;
                 }
                 HookAction::CacheToGpu {
-                    slot,
-                    positions,
-                    phase,
+                    slot, positions, ..
                 } => {
-                    if !phase.matches(self.run_ctx.phase, self.run_ctx.step) {
-                        continue;
-                    }
                     self.exec_cache_to_gpu(site, slot, tensor, positions, encoder, uniforms)?;
                 }
-                HookAction::Write {
-                    op,
-                    positions,
-                    phase,
-                } => {
-                    if !phase.matches(self.run_ctx.phase, self.run_ctx.step) {
-                        continue;
-                    }
+                HookAction::Write { op, positions, .. } => {
                     self.exec_write(site, action_idx, tensor, op, positions, encoder, uniforms)?;
                 }
             }
@@ -1088,6 +1155,141 @@ impl<'a> HookRunner<'a> {
                     uniforms,
                 )
             }
+            WriteOp::ScaleShiftUnits {
+                indices,
+                scale,
+                shift,
+                unit_width,
+            } => {
+                let (batch, seq_len, dim, _) = self.token_layout(site, tensor)?;
+                let uw = (*unit_width).max(1) as usize;
+                let pos = positions.resolve(seq_len, self.run_ctx.pos_offset);
+                if pos.is_empty() || indices.is_empty() {
+                    return Ok(());
+                }
+                for &u in indices {
+                    if (u as usize + 1) * uw > dim {
+                        return Err(MelatoninError::InvalidHook(format!(
+                            "site '{site}': unit index {u} with width {uw} exceeds dim {dim}"
+                        )));
+                    }
+                }
+                let scale_mode = if scale.len() == 1 {
+                    0u32
+                } else if scale.len() == indices.len() {
+                    1u32
+                } else if scale.len() == indices.len() * uw {
+                    2u32
+                } else {
+                    return Err(MelatoninError::InvalidHook(format!(
+                        "site '{site}' ScaleShiftUnits scale len {} must be 1, {}, or {}",
+                        scale.len(),
+                        indices.len(),
+                        indices.len() * uw
+                    )));
+                };
+                let shift_mode = if shift.len() == 1 {
+                    0u32
+                } else if shift.len() == indices.len() {
+                    1u32
+                } else if shift.len() == indices.len() * uw {
+                    2u32
+                } else {
+                    return Err(MelatoninError::InvalidHook(format!(
+                        "site '{site}' ScaleShiftUnits shift len {} must be 1, {}, or {}",
+                        shift.len(),
+                        indices.len(),
+                        indices.len() * uw
+                    )));
+                };
+                let pos_buf = self.get_or_upload_pos(&pos)?;
+                let unit_buf = self.get_or_upload_u32(
+                    site,
+                    action_idx,
+                    0,
+                    "hook-ss-units",
+                    vec![indices.len()],
+                    indices,
+                )?;
+                let scale_buf = self.get_or_upload_f32(
+                    site,
+                    action_idx,
+                    1,
+                    "hook-ss-scale",
+                    vec![scale.len()],
+                    scale,
+                )?;
+                let shift_buf = self.get_or_upload_f32(
+                    site,
+                    action_idx,
+                    2,
+                    "hook-ss-shift",
+                    vec![shift.len()],
+                    shift,
+                )?;
+
+                let entries = [
+                    bgl_uniform_dynamic(0),
+                    bgl_storage(1, false),
+                    bgl_storage(2, true),
+                    bgl_storage(3, true),
+                    bgl_storage(4, true),
+                    bgl_storage(5, true),
+                ];
+                let cached = self.ops.kernels.get_or_compile_with_layout(
+                    "hook-scale-shift-units",
+                    HOOK_SCALE_SHIFT_UNITS_WGSL,
+                    "main",
+                    &entries,
+                );
+                let u = ScaleShiftUnitsUniforms {
+                    batch: batch as u32,
+                    seq_len: seq_len as u32,
+                    dim: dim as u32,
+                    n_pos: pos.len() as u32,
+                    n_units: indices.len() as u32,
+                    unit_width: uw as u32,
+                    scale_mode,
+                    shift_mode,
+                };
+                let (u_chunk, u_off) = uniforms.push(&u);
+                let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("hook-scale-shift-units"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(u_chunk),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: tensor.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: pos_buf.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: unit_buf.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: scale_buf.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: shift_buf.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
+                let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * indices.len() * uw, 256);
+                let mut pass = self.ops.begin_pass(encoder, "hook-scale-shift-units");
+                pass.set_pipeline(&cached.pipeline);
+                pass.set_bind_group(0, &bg, &[u_off]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                Ok(())
+            }
             WriteOp::MeanAblateUnits {
                 indices,
                 unit_width,
@@ -1283,17 +1485,41 @@ impl<'a> HookRunner<'a> {
                 workgroups,
             } => {
                 let s = tensor.shape();
-                let (batch, seq_len, dim) = if s.len() >= 3 && s[0] == self.run_ctx.batch && s[1] == self.run_ctx.seq_len {
+                let (batch, seq_len, dim) = if s.len() >= 3
+                    && s[0] == self.run_ctx.batch
+                    && s[1] == self.run_ctx.seq_len
+                {
                     (s[0], s[1], s[2..].iter().product())
                 } else {
                     (1, 1, tensor.numel())
                 };
                 let pos = positions.resolve(seq_len, self.run_ctx.pos_offset);
-                let (pos_start, pos_end) = if pos.is_empty() {
-                    (0, 0)
-                } else {
-                    (pos[0], *pos.last().unwrap() + 1)
+                if pos.is_empty() {
+                    return Ok(());
+                }
+                let pos_start = pos[0];
+                let pos_end = *pos.last().unwrap() + 1;
+                let n_pos = pos.len();
+                let n_rows = batch * n_pos;
+
+                let (wg, grid_x) = match *workgroups {
+                    CustomWorkgroups::Auto => {
+                        let (wx, wy) = dispatch_2d(tensor.numel(), 256);
+                        ([wx, wy, 1], wx.max(1))
+                    }
+                    CustomWorkgroups::PerRow => {
+                        let (wx, wy, gx) = dispatch_rows(n_rows);
+                        ([wx, wy, 1], gx)
+                    }
+                    CustomWorkgroups::Explicit(dims) => (dims, dims[0].max(1)),
                 };
+                let max_wg = self.ops.ctx.limits.max_compute_workgroups_per_dimension;
+                if wg[0] > max_wg || wg[1] > max_wg || wg[2] > max_wg {
+                    return Err(MelatoninError::InvalidHook(format!(
+                        "custom hook workgroups {:?} exceed adapter limit {max_wg}",
+                        wg
+                    )));
+                }
 
                 let cached = self.ops.kernels.get_or_compile(
                     &format!("custom-hook:{site}"),
@@ -1310,8 +1536,13 @@ impl<'a> HookRunner<'a> {
                     step: self.run_ctx.step as u32,
                     pos_start,
                     pos_end,
+                    n_pos: n_pos as u32,
+                    n_rows: n_rows as u32,
+                    grid_x,
+                    _pad: 0,
                 };
                 let (u_chunk, u_off) = uniforms.push(&u);
+                let pos_tensor = self.get_or_upload_pos(&pos)?;
                 let params_tensor = if params.is_empty() {
                     None
                 } else {
@@ -1361,20 +1592,13 @@ impl<'a> HookRunner<'a> {
                             binding: 3,
                             resource: state_buf.as_entire_binding(),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: pos_tensor.buffer().as_entire_binding(),
+                        },
                     ],
                 });
 
-                let wg = workgroups.unwrap_or_else(|| {
-                    let (wx, wy) = dispatch_2d(tensor.numel(), 256);
-                    [wx, wy, 1]
-                });
-                let max_wg = self.ops.ctx.limits.max_compute_workgroups_per_dimension;
-                if wg[0] > max_wg || wg[1] > max_wg || wg[2] > max_wg {
-                    return Err(MelatoninError::InvalidHook(format!(
-                        "custom hook workgroups {:?} exceed adapter limit {max_wg}",
-                        wg
-                    )));
-                }
                 if wg[0] > 0 && wg[1] > 0 && wg[2] > 0 {
                     let mut pass = self.ops.begin_pass(encoder, "custom-hook");
                     pass.set_pipeline(&cached.pipeline);

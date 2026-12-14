@@ -13,6 +13,7 @@ pub enum LayoutKind {
     /// - `@binding(1)`: `var<uniform> ctx: HookContext` (dynamic offset)
     /// - `@binding(2)`: `var<storage, read> params: array<f32>`
     /// - `@binding(3)`: `var<storage, read_write> state: array<f32>`
+    /// - `@binding(4)`: `var<storage, read> positions: array<u32>` (resolved active positions in `0..seq_len`)
     CustomHook,
 }
 
@@ -81,6 +82,16 @@ impl KernelCache {
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Buffer {
                                 ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 4,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
                                 has_dynamic_offset: false,
                                 min_binding_size: None,
                             },

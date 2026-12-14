@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::error::{MelatoninError, Result};
 use crate::tensor::Tensor;
 
 /// Execution phase of a forward pass.
@@ -86,6 +87,23 @@ impl PositionSpec {
                 .collect(),
         }
     }
+
+    /// Return `true` iff at least one position in `0..seq_len` matches this spec.
+    pub fn has_any(&self, seq_len: usize, pos_offset: usize) -> bool {
+        if seq_len == 0 {
+            return false;
+        }
+        match self {
+            PositionSpec::All | PositionSpec::Last => true,
+            PositionSpec::Range { start, end } => (*start).min(seq_len) < (*end).min(seq_len),
+            PositionSpec::Indices(idxs) => idxs.iter().any(|&i| (i as usize) < seq_len),
+            PositionSpec::Absolute(abs) => abs.iter().any(|&a| {
+                let a = a as usize;
+                a >= pos_offset && a < pos_offset + seq_len
+            }),
+            PositionSpec::FromAbsolute(min_pos) => pos_offset + seq_len > *min_pos,
+        }
+    }
 }
 
 /// What a read hook extracts from a site.
@@ -104,6 +122,24 @@ pub enum PatchSource {
     GpuTensor(Tensor),
     /// Host-provided `f32` buffer matching `[selected_positions * batch, dim]` or `[dim]`.
     HostData { values: Vec<f32>, shape: Vec<usize> },
+}
+
+/// Workgroup dispatch strategy for `WriteOp::CustomWgsl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CustomWorkgroups {
+    /// Automatic 1D element dispatch (`dispatch_2d(batch * seq_len * dim, 256)`).
+    #[default]
+    Auto,
+    /// Exactly one workgroup per selected `(batch, position)` row (`batch * n_pos` rows),
+    /// flattened onto a 2D grid `(grid_x, ceil(n_rows / grid_x), 1)` with `grid_x <= 65535`.
+    ///
+    /// Inside the kernel:
+    /// - `let row_idx = wg.y * ctx.grid_x + wg.x;` (guard `if (row_idx >= ctx.n_rows) { return; }`)
+    /// - `let b = row_idx / ctx.n_pos; let p_idx = row_idx - b * ctx.n_pos; let t = positions[p_idx];`
+    /// - `let row_base = (b * ctx.seq_len + t) * ctx.dim;`
+    PerRow,
+    /// Explicit `[x, y, z]` workgroup dimensions (validated against adapter limits).
+    Explicit([u32; 3]),
 }
 
 /// Write intervention applied in-place to a site's GPU buffer.
@@ -127,6 +163,17 @@ pub enum WriteOp {
         values: Vec<f32>,
         unit_width: u32,
     },
+    /// Sparse affine transform on selected units (`unit_width` floats each):
+    /// `x' = scale * x + shift`.
+    /// Each of `scale` and `shift` independently accepts `len == 1` (scalar broadcast),
+    /// `len == indices.len()` (per-unit scalar broadcast across `unit_width`), or
+    /// `len == indices.len() * unit_width` (per-element).
+    ScaleShiftUnits {
+        indices: Vec<u32>,
+        scale: Vec<f32>,
+        shift: Vec<f32>,
+        unit_width: u32,
+    },
     /// Replace selected units at selected positions with their mean across all `(batch, pos)` rows
     /// of the current pass, computed on GPU.
     MeanAblateUnits { indices: Vec<u32>, unit_width: u32 },
@@ -138,7 +185,7 @@ pub enum WriteOp {
         entry_point: String,
         params: Vec<f32>,
         state_slot: Option<String>,
-        workgroups: Option<[u32; 3]>,
+        workgroups: CustomWorkgroups,
     },
 }
 
@@ -163,12 +210,41 @@ pub enum HookAction {
     },
 }
 
+impl HookAction {
+    pub fn positions(&self) -> &PositionSpec {
+        match self {
+            HookAction::Read { positions, .. }
+            | HookAction::CacheToGpu { positions, .. }
+            | HookAction::Write { positions, .. } => positions,
+        }
+    }
+
+    pub fn phase(&self) -> PhaseFilter {
+        match self {
+            HookAction::Read { phase, .. }
+            | HookAction::CacheToGpu { phase, .. }
+            | HookAction::Write { phase, .. } => *phase,
+        }
+    }
+}
+
+/// One registered action on a site, carrying its deterministic global `id` (`0..num_actions`)
+/// assigned in registration / wire order.
+#[derive(Clone)]
+pub struct SiteAction {
+    pub id: usize,
+    pub action: HookAction,
+}
+
 /// Runtime hook program attached to a forward pass.
 ///
 /// Swapping or modifying a `HookProgram` between passes never rebuilds the model.
+/// Every action registered on a `HookProgram` receives a sequential global `action_id` (`0..action_count()`)
+/// in registration order, which indexes `PreparedHookProgram::set_active(&[bool])`.
 #[derive(Clone, Default)]
 pub struct HookProgram {
-    pub sites: HashMap<String, Vec<HookAction>>,
+    pub sites: HashMap<String, Vec<SiteAction>>,
+    next_id: usize,
 }
 
 impl HookProgram {
@@ -177,19 +253,46 @@ impl HookProgram {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.sites.is_empty()
+        self.next_id == 0
+    }
+
+    /// Total number of registered actions across all sites.
+    pub fn action_count(&self) -> usize {
+        self.next_id
+    }
+
+    /// The global `action_id` of the most recently registered action, if any.
+    pub fn last_action_id(&self) -> Option<usize> {
+        self.next_id.checked_sub(1)
     }
 
     pub fn has_site(&self, site: &str) -> bool {
         self.sites.get(site).is_some_and(|v| !v.is_empty())
     }
 
-    pub fn actions(&self, site: &str) -> Option<&[HookAction]> {
+    pub fn actions(&self, site: &str) -> Option<&[SiteAction]> {
         self.sites.get(site).map(Vec::as_slice)
     }
 
+    /// Iterate `(site, &SiteAction)` across all sites sorted by global `action_id` (registration order).
+    pub fn iter_ordered(&self) -> Vec<(&str, &SiteAction)> {
+        let mut all: Vec<(&str, &SiteAction)> = Vec::with_capacity(self.next_id);
+        for (site, acts) in &self.sites {
+            for sa in acts {
+                all.push((site.as_str(), sa));
+            }
+        }
+        all.sort_by_key(|(_, sa)| sa.id);
+        all
+    }
+
     pub fn push(&mut self, site: impl Into<String>, action: HookAction) -> &mut Self {
-        self.sites.entry(site.into()).or_default().push(action);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sites
+            .entry(site.into())
+            .or_default()
+            .push(SiteAction { id, action });
         self
     }
 
@@ -315,6 +418,10 @@ pub struct ForwardOutput {
 #[derive(Clone)]
 pub struct PreparedHookProgram {
     pub program: HookProgram,
+    /// Per-action active mask indexed by `SiteAction::id` (`0..program.action_count()`).
+    /// All actions start active (`true`); mutate via `set_active` / `set_action_active` between forwards
+    /// without re-preparing or re-uploading GPU buffers.
+    pub(crate) active: Vec<bool>,
     /// Pre-uploaded static payload buffers keyed by `(site, action_idx, sub_id)`.
     pub(crate) buffers: HashMap<(String, usize, u8), Tensor>,
     /// Pre-uploaded `[0u32]` position buffer reused on every single-token decode step.
@@ -324,6 +431,48 @@ pub struct PreparedHookProgram {
 impl PreparedHookProgram {
     pub fn program(&self) -> &HookProgram {
         &self.program
+    }
+
+    pub fn num_actions(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn active(&self) -> &[bool] {
+        &self.active
+    }
+
+    pub fn is_active(&self, action_id: usize) -> bool {
+        self.active.get(action_id).copied().unwrap_or(false)
+    }
+
+    /// Replace the per-action active mask (`mask.len()` must equal `num_actions()`).
+    pub fn set_active(&mut self, mask: &[bool]) -> Result<()> {
+        if mask.len() != self.active.len() {
+            return Err(MelatoninError::InvalidHook(format!(
+                "active mask length {} != prepared action count {}",
+                mask.len(),
+                self.active.len()
+            )));
+        }
+        self.active.copy_from_slice(mask);
+        Ok(())
+    }
+
+    /// Enable or disable a single action by its global `action_id` (`0..num_actions()`).
+    pub fn set_action_active(&mut self, action_id: usize, active: bool) -> Result<()> {
+        let n = self.active.len();
+        let slot = self.active.get_mut(action_id).ok_or_else(|| {
+            MelatoninError::InvalidHook(format!(
+                "action_id {action_id} out of range (num_actions={n})"
+            ))
+        })?;
+        *slot = active;
+        Ok(())
+    }
+
+    /// Enable or disable every action in this prepared program.
+    pub fn set_all_active(&mut self, active: bool) {
+        self.active.fill(active);
     }
 
     pub fn get_buf(&self, site: &str, action_idx: usize, sub_id: u8) -> Option<&Tensor> {

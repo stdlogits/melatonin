@@ -1062,6 +1062,63 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Sparse affine transform on chosen units (`unit_width` floats each) at chosen positions:
+/// `x' = scale * x + shift`.
+/// `scale_mode` / `shift_mode`: 0 = scalar `[1]`, 1 = per-unit `[n_units]`, 2 = per-element `[n_units * unit_width]`.
+pub const HOOK_SCALE_SHIFT_UNITS_WGSL: &str = r#"
+struct Uniforms {
+    batch: u32,
+    seq_len: u32,
+    dim: u32,
+    n_pos: u32,
+    n_units: u32,
+    unit_width: u32,
+    scale_mode: u32,
+    shift_mode: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read_write> site: array<f32>;
+@group(0) @binding(2) var<storage, read> positions: array<u32>;
+@group(0) @binding(3) var<storage, read> units: array<u32>;
+@group(0) @binding(4) var<storage, read> scales: array<f32>;
+@group(0) @binding(5) var<storage, read> shifts: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * 65535u * 256u;
+    let total = u.batch * u.n_pos * u.n_units * u.unit_width;
+    if (idx >= total) {
+        return;
+    }
+    let w = idx % u.unit_width;
+    let rem1 = idx / u.unit_width;
+    let u_idx = rem1 % u.n_units;
+    let rem2 = rem1 / u.n_units;
+    let p_idx = rem2 % u.n_pos;
+    let b = rem2 / u.n_pos;
+    let t = positions[p_idx];
+    let unit = units[u_idx];
+
+    var sc: f32 = scales[0];
+    if (u.scale_mode == 1u) {
+        sc = scales[u_idx];
+    } else if (u.scale_mode == 2u) {
+        sc = scales[u_idx * u.unit_width + w];
+    }
+
+    var sh: f32 = shifts[0];
+    if (u.shift_mode == 1u) {
+        sh = shifts[u_idx];
+    } else if (u.shift_mode == 2u) {
+        sh = shifts[u_idx * u.unit_width + w];
+    }
+
+    let off = (b * u.seq_len + t) * u.dim + unit * u.unit_width + w;
+    site[off] = sc * site[off] + sh;
+}
+"#;
+
 /// Compute the mean of each selected unit element across all `(batch, pos)` rows in the current pass.
 pub const HOOK_UNIT_MEANS_WGSL: &str = r#"
 struct Uniforms {

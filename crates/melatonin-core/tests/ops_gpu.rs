@@ -2,8 +2,8 @@ use melatonin_core::ops::hook_ops::HookRunner;
 use melatonin_core::ops::norm::RmsNormMode;
 use melatonin_core::ops::rope::build_default_inv_freq;
 use melatonin_core::{
-    GpuContext, HookProgram, Matrix, Ops, Phase, PhaseFilter, PositionSpec, RunContext, StateBank,
-    Tensor, WriteOp,
+    CustomWorkgroups, GpuContext, HookProgram, Matrix, Ops, Phase, PhaseFilter, PositionSpec,
+    RunContext, StateBank, Tensor, WriteOp,
 };
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -148,7 +148,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             entry_point: "main".to_owned(),
             params: vec![0.25],
             state_slot: Some("gate".to_owned()),
-            workgroups: None,
+            workgroups: CustomWorkgroups::Auto,
         },
         PositionSpec::All,
         PhaseFilter::Any,
