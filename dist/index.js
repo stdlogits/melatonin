@@ -5,6 +5,8 @@ import initWasm, { WasmGpuContext, WasmWeightBuilder, } from "./wasm/melatonin_w
 import { HttpRangeWeightSource, InMemoryWeightSource, streamWeightsToBuilder, } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamWeightsToBuilder, };
+/** Current supported `HookProgram` wire format version (matches `melatonin_core::HOOK_PROGRAM_WIRE_VERSION`). */
+export const HOOK_PROGRAM_WIRE_VERSION = 1;
 let wasmInitialized = false;
 let defaultContext = null;
 /** Initialize the wasm module and request a WebGPU adapter & device. */
@@ -57,8 +59,24 @@ function encodePhase(phase = "any") {
         return { kind: "decode" };
     return { kind: "step_range", start: phase.stepRange[0], end: phase.stepRange[1] };
 }
+function encodeWorkgroups(wg) {
+    if (!wg || wg === "auto")
+        return { kind: "auto" };
+    if (wg === "per_row")
+        return { kind: "per_row" };
+    return { kind: "explicit", dims: wg };
+}
 function toF32(v) {
     return v instanceof Float32Array ? v : Float32Array.from(v);
+}
+function toF32List(buffers) {
+    if (!buffers)
+        return [];
+    const out = [];
+    for (let i = 0; i < buffers.length; i++) {
+        out.push(toF32(buffers[i]));
+    }
+    return out;
 }
 /**
  * Runtime hook program defining site reads and in-place GPU write interventions.
@@ -142,6 +160,21 @@ export class HookProgram {
         });
         return this;
     }
+    scaleShiftUnits(site, indices, scale, shift, opts = {}) {
+        const scaleArr = typeof scale === "number" ? [scale] : scale;
+        const shiftArr = typeof shift === "number" ? [shift] : shift;
+        this.entries.push({
+            op: "scale_shift_units",
+            site,
+            indices,
+            scale_buf_idx: this.pushBuf(scaleArr),
+            shift_buf_idx: this.pushBuf(shiftArr),
+            unit_width: opts.unitWidth ?? 1,
+            positions: encodePos(opts.positions),
+            phase: encodePhase(opts.phase),
+        });
+        return this;
+    }
     meanAblateUnits(site, indices, opts = {}) {
         this.entries.push({
             op: "mean_ablate_units",
@@ -188,18 +221,46 @@ export class HookProgram {
             entry_point: opts.entryPoint ?? "main",
             params_buf_idx: opts.params ? this.pushBuf(opts.params) : null,
             state_slot: opts.stateSlot ?? null,
-            workgroups: opts.workgroups ?? null,
+            workgroups: encodeWorkgroups(opts.workgroups),
             positions: encodePos(opts.positions),
             phase: encodePhase(opts.phase),
         });
         return this;
     }
+    get numActions() {
+        return this.entries.length;
+    }
+    /** Serialize into the versioned hook-program wire format (`format: 1`) plus `Float32Array` payload buffers. */
+    toWire() {
+        return {
+            json: JSON.stringify({
+                format: HOOK_PROGRAM_WIRE_VERSION,
+                actions: this.entries,
+            }),
+            buffers: this.buffers.slice(),
+        };
+    }
+    /** Construct a `HookProgram` from a versioned wire JSON string and parallel `Float32Array` payload buffers. */
+    static fromWire(json, buffers) {
+        const parsed = JSON.parse(json);
+        if (parsed.format !== HOOK_PROGRAM_WIRE_VERSION) {
+            throw new Error(`unsupported hook program wire format version ${String(parsed.format)} (supported: ${HOOK_PROGRAM_WIRE_VERSION})`);
+        }
+        if (!Array.isArray(parsed.actions)) {
+            throw new Error("invalid hook program wire JSON: 'actions' must be an array");
+        }
+        const prog = new HookProgram();
+        for (const action of parsed.actions) {
+            prog.entries.push(action);
+        }
+        for (const buf of toF32List(buffers)) {
+            prog.buffers.push(buf);
+        }
+        return prog;
+    }
     /** @internal */
     _serialize() {
-        return {
-            json: JSON.stringify(this.entries),
-            buffers: this.buffers,
-        };
+        return this.toWire();
     }
 }
 export class PreparedHookProgram {
@@ -210,6 +271,30 @@ export class PreparedHookProgram {
     }
     get numPreloadedBuffers() {
         return this._inner.num_preloaded_buffers();
+    }
+    get numActions() {
+        return this._inner.num_actions();
+    }
+    get active() {
+        const raw = this._inner.active();
+        const out = new Array(raw.length);
+        for (let i = 0; i < raw.length; i++) {
+            out[i] = raw[i] !== 0;
+        }
+        return out;
+    }
+    setActive(mask) {
+        const bytes = new Uint8Array(mask.length);
+        for (let i = 0; i < mask.length; i++) {
+            bytes[i] = mask[i] ? 1 : 0;
+        }
+        this._inner.set_active(bytes);
+    }
+    setActionActive(actionId, active) {
+        this._inner.set_action_active(actionId, active);
+    }
+    setAllActive(active) {
+        this._inner.set_all_active(active);
     }
     free() {
         this._inner.free();
@@ -263,8 +348,23 @@ export class MelatoninSession {
     reset() {
         this._inner.reset();
     }
+    createStateZeros(slot, length) {
+        this._inner.create_state_zeros(slot, length);
+    }
     setState(slot, data) {
         this._inner.set_state(slot, toF32(data));
+    }
+    writeState(slot, data) {
+        this._inner.write_state(slot, toF32(data));
+    }
+    zeroState(slot) {
+        this._inner.zero_state(slot);
+    }
+    zeroAllState() {
+        this._inner.zero_all_state();
+    }
+    hasState(slot) {
+        return this._inner.has_state(slot);
     }
     async getState(slot) {
         return this._inner.get_state(slot);
@@ -326,6 +426,9 @@ export class MelatoninModel {
     prepareHooks(hooks) {
         const ser = hooks._serialize();
         return new PreparedHookProgram(this.inner.prepare_hooks(ser.json, ser.buffers));
+    }
+    prepareHooksFromWire(json, buffers) {
+        return new PreparedHookProgram(this.inner.prepare_hooks(json, toF32List(buffers)));
     }
     async forward(tokens, options = {}) {
         const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);

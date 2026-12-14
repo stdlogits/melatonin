@@ -29,6 +29,16 @@ export type { LoadProgress, WeightSource };
 
 export type WeightDtype = "f16" | "f32";
 
+/** Current supported `HookProgram` wire format version (matches `melatonin_core::HOOK_PROGRAM_WIRE_VERSION`). */
+export const HOOK_PROGRAM_WIRE_VERSION = 1;
+
+export type CustomWorkgroups = "auto" | "per_row" | [number, number, number];
+
+export interface HookProgramWirePayload {
+  json: string;
+  buffers: Float32Array[];
+}
+
 export type PositionSpec =
   | "all"
   | "last"
@@ -219,8 +229,23 @@ function encodePhase(phase: PhaseFilter = "any"): Record<string, unknown> {
   return { kind: "step_range", start: phase.stepRange[0], end: phase.stepRange[1] };
 }
 
+function encodeWorkgroups(wg?: CustomWorkgroups): Record<string, unknown> {
+  if (!wg || wg === "auto") return { kind: "auto" };
+  if (wg === "per_row") return { kind: "per_row" };
+  return { kind: "explicit", dims: wg };
+}
+
 function toF32(v: Float32Array | number[]): Float32Array {
   return v instanceof Float32Array ? v : Float32Array.from(v);
+}
+
+function toF32List(buffers?: ArrayLike<Float32Array | number[]>): Float32Array[] {
+  if (!buffers) return [];
+  const out: Float32Array[] = [];
+  for (let i = 0; i < buffers.length; i++) {
+    out.push(toF32(buffers[i]));
+  }
+  return out;
 }
 
 /**
@@ -340,6 +365,28 @@ export class HookProgram {
     return this;
   }
 
+  scaleShiftUnits(
+    site: string,
+    indices: number[],
+    scale: number | Float32Array | number[],
+    shift: number | Float32Array | number[],
+    opts: { unitWidth?: number; positions?: PositionSpec; phase?: PhaseFilter } = {},
+  ): this {
+    const scaleArr = typeof scale === "number" ? [scale] : scale;
+    const shiftArr = typeof shift === "number" ? [shift] : shift;
+    this.entries.push({
+      op: "scale_shift_units",
+      site,
+      indices,
+      scale_buf_idx: this.pushBuf(scaleArr),
+      shift_buf_idx: this.pushBuf(shiftArr),
+      unit_width: opts.unitWidth ?? 1,
+      positions: encodePos(opts.positions),
+      phase: encodePhase(opts.phase),
+    });
+    return this;
+  }
+
   meanAblateUnits(
     site: string,
     indices: number[],
@@ -394,7 +441,7 @@ export class HookProgram {
       entryPoint?: string;
       params?: Float32Array | number[];
       stateSlot?: string;
-      workgroups?: [number, number, number];
+      workgroups?: CustomWorkgroups;
       positions?: PositionSpec;
       phase?: PhaseFilter;
     } = {},
@@ -406,19 +453,55 @@ export class HookProgram {
       entry_point: opts.entryPoint ?? "main",
       params_buf_idx: opts.params ? this.pushBuf(opts.params) : null,
       state_slot: opts.stateSlot ?? null,
-      workgroups: opts.workgroups ?? null,
+      workgroups: encodeWorkgroups(opts.workgroups),
       positions: encodePos(opts.positions),
       phase: encodePhase(opts.phase),
     });
     return this;
   }
 
-  /** @internal */
-  _serialize(): { json: string; buffers: Float32Array[] } {
+  get numActions(): number {
+    return this.entries.length;
+  }
+
+  /** Serialize into the versioned hook-program wire format (`format: 1`) plus `Float32Array` payload buffers. */
+  toWire(): HookProgramWirePayload {
     return {
-      json: JSON.stringify(this.entries),
-      buffers: this.buffers,
+      json: JSON.stringify({
+        format: HOOK_PROGRAM_WIRE_VERSION,
+        actions: this.entries,
+      }),
+      buffers: this.buffers.slice(),
     };
+  }
+
+  /** Construct a `HookProgram` from a versioned wire JSON string and parallel `Float32Array` payload buffers. */
+  static fromWire(
+    json: string,
+    buffers?: ArrayLike<Float32Array | number[]>,
+  ): HookProgram {
+    const parsed = JSON.parse(json) as { format?: unknown; actions?: unknown };
+    if (parsed.format !== HOOK_PROGRAM_WIRE_VERSION) {
+      throw new Error(
+        `unsupported hook program wire format version ${String(parsed.format)} (supported: ${HOOK_PROGRAM_WIRE_VERSION})`,
+      );
+    }
+    if (!Array.isArray(parsed.actions)) {
+      throw new Error("invalid hook program wire JSON: 'actions' must be an array");
+    }
+    const prog = new HookProgram();
+    for (const action of parsed.actions) {
+      prog.entries.push(action as Record<string, unknown>);
+    }
+    for (const buf of toF32List(buffers)) {
+      prog.buffers.push(buf);
+    }
+    return prog;
+  }
+
+  /** @internal */
+  _serialize(): HookProgramWirePayload {
+    return this.toWire();
   }
 }
 
@@ -432,6 +515,35 @@ export class PreparedHookProgram {
 
   get numPreloadedBuffers(): number {
     return this._inner.num_preloaded_buffers();
+  }
+
+  get numActions(): number {
+    return this._inner.num_actions();
+  }
+
+  get active(): boolean[] {
+    const raw = this._inner.active();
+    const out: boolean[] = new Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      out[i] = raw[i] !== 0;
+    }
+    return out;
+  }
+
+  setActive(mask: ArrayLike<boolean | number>): void {
+    const bytes = new Uint8Array(mask.length);
+    for (let i = 0; i < mask.length; i++) {
+      bytes[i] = mask[i] ? 1 : 0;
+    }
+    this._inner.set_active(bytes);
+  }
+
+  setActionActive(actionId: number, active: boolean): void {
+    this._inner.set_action_active(actionId, active);
+  }
+
+  setAllActive(active: boolean): void {
+    this._inner.set_all_active(active);
   }
 
   free(): void {
@@ -504,8 +616,28 @@ export class MelatoninSession {
     this._inner.reset();
   }
 
+  createStateZeros(slot: string, length: number): void {
+    this._inner.create_state_zeros(slot, length);
+  }
+
   setState(slot: string, data: Float32Array | number[]): void {
     this._inner.set_state(slot, toF32(data));
+  }
+
+  writeState(slot: string, data: Float32Array | number[]): void {
+    this._inner.write_state(slot, toF32(data));
+  }
+
+  zeroState(slot: string): void {
+    this._inner.zero_state(slot);
+  }
+
+  zeroAllState(): void {
+    this._inner.zero_all_state();
+  }
+
+  hasState(slot: string): boolean {
+    return this._inner.has_state(slot);
   }
 
   async getState(slot: string): Promise<Float32Array> {
@@ -592,6 +724,13 @@ export class MelatoninModel {
   prepareHooks(hooks: HookProgram): PreparedHookProgram {
     const ser = hooks._serialize();
     return new PreparedHookProgram(this.inner.prepare_hooks(ser.json, ser.buffers));
+  }
+
+  prepareHooksFromWire(
+    json: string,
+    buffers?: ArrayLike<Float32Array | number[]>,
+  ): PreparedHookProgram {
+    return new PreparedHookProgram(this.inner.prepare_hooks(json, toF32List(buffers)));
   }
 
   async forward(

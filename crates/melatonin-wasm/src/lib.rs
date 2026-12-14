@@ -3,12 +3,18 @@ use std::sync::Arc;
 
 use js_sys::{Array, Float32Array, Object, Reflect, Uint32Array, Uint8Array};
 use melatonin_core::{
-    decode_raw_f16_packed, decode_raw_f32, GpuContext, HookProgram, InMemorySafetensors,
-    LoadedModel, Matrix, PatchSource, PhaseFilter, PositionSpec, PreloadedWeightSource,
-    PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, WeightDtype, WriteOp,
+    decode_hook_program_wire, decode_raw_f16_packed, decode_raw_f32, GpuContext, HookProgram,
+    InMemorySafetensors, LoadedModel, Matrix, PreloadedWeightSource, PreparedHookProgram,
+    SaeWeights, SampleParams, Session, Tensor, WeightDtype, HOOK_PROGRAM_WIRE_VERSION,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
+
+/// Current supported `HookProgram` wire format version.
+#[wasm_bindgen]
+pub fn hook_program_wire_version() -> u32 {
+    HOOK_PROGRAM_WIRE_VERSION
+}
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
@@ -186,11 +192,33 @@ impl WasmSession {
         self.gpu_cache.clear();
     }
 
+    pub fn create_state_zeros(&mut self, slot: &str, length: usize) {
+        self.inner.state_bank.create_zeros(&self.ctx, slot, length);
+    }
+
     pub fn set_state(&mut self, slot: &str, data: &[f32]) -> Result<(), JsValue> {
         self.inner
             .state_bank
             .set_f32(&self.ctx, slot, data)
             .map_err(js_err)
+    }
+
+    pub fn write_state(&self, slot: &str, data: &[f32]) -> Result<(), JsValue> {
+        self.inner
+            .write_state(&self.ctx, slot, data)
+            .map_err(js_err)
+    }
+
+    pub fn zero_state(&self, slot: &str) -> Result<(), JsValue> {
+        self.inner.zero_state(&self.ctx, slot).map_err(js_err)
+    }
+
+    pub fn zero_all_state(&self) {
+        self.inner.zero_all_state(&self.ctx);
+    }
+
+    pub fn has_state(&self, slot: &str) -> bool {
+        self.inner.state_bank.contains(slot)
     }
 
     pub async fn get_state(&self, slot: &str) -> Result<Float32Array, JsValue> {
@@ -204,136 +232,14 @@ impl WasmSession {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum JsPosSpec {
-    All,
-    Last,
-    Range { start: usize, end: usize },
-    Indices { indices: Vec<u32> },
-    Absolute { indices: Vec<u32> },
-    FromAbs { start: usize },
-}
-
-impl From<JsPosSpec> for PositionSpec {
-    fn from(p: JsPosSpec) -> Self {
-        match p {
-            JsPosSpec::All => PositionSpec::All,
-            JsPosSpec::Last => PositionSpec::Last,
-            JsPosSpec::Range { start, end } => PositionSpec::Range { start, end },
-            JsPosSpec::Indices { indices } => PositionSpec::Indices(indices),
-            JsPosSpec::Absolute { indices } => PositionSpec::Absolute(indices),
-            JsPosSpec::FromAbs { start } => PositionSpec::FromAbsolute(start),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum JsPhaseSpec {
-    Any,
-    Prefill,
-    Decode,
-    StepRange { start: usize, end: usize },
-}
-
-impl From<JsPhaseSpec> for PhaseFilter {
-    fn from(p: JsPhaseSpec) -> Self {
-        match p {
-            JsPhaseSpec::Any => PhaseFilter::Any,
-            JsPhaseSpec::Prefill => PhaseFilter::PrefillOnly,
-            JsPhaseSpec::Decode => PhaseFilter::DecodeOnly,
-            JsPhaseSpec::StepRange { start, end } => PhaseFilter::StepRange { start, end },
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum JsHookEntry {
-    Read {
-        site: String,
-        tag: Option<String>,
-        positions: JsPosSpec,
-        phase: JsPhaseSpec,
-    },
-    ReadUnits {
-        site: String,
-        tag: Option<String>,
-        indices: Vec<u32>,
-        unit_width: u32,
-        positions: JsPosSpec,
-        phase: JsPhaseSpec,
-    },
-    Cache {
-        site: String,
-        slot: String,
-        positions: JsPosSpec,
-        phase: JsPhaseSpec,
-    },
-    Add {
-        site: String,
-        buf_idx: usize,
-        scale: f32,
-        positions: JsPosSpec,
-        phase: JsPhaseSpec,
-    },
-    ProjectOut {
-        site: String,
-        read_buf_idx: usize,
-        write_buf_idx: usize,
-        rank: usize,
-        dim: usize,
-        scale: f32,
-        positions: JsPosSpec,
-        phase: JsPhaseSpec,
-    },
-    SetUnits {
-        site: String,
-        indices: Vec<u32>,
-        val_buf_idx: usize,
-        unit_width: u32,
-        positions: JsPosSpec,
-        phase: JsPhaseSpec,
-    },
-    MeanAblateUnits {
-        site: String,
-        indices: Vec<u32>,
-        unit_width: u32,
-        positions: JsPosSpec,
-        phase: JsPhaseSpec,
-    },
-    Patch {
-        site: String,
-        buf_idx: Option<usize>,
-        shape: Option<Vec<usize>>,
-        cache_slot: Option<String>,
-        alpha: f32,
-        positions: JsPosSpec,
-        phase: JsPhaseSpec,
-    },
-    CustomWgsl {
-        site: String,
-        source: String,
-        entry_point: String,
-        params_buf_idx: Option<usize>,
-        state_slot: Option<String>,
-        workgroups: Option<[u32; 3]>,
-        positions: JsPosSpec,
-        phase: JsPhaseSpec,
-    },
-}
-
 fn decode_hook_program(
     hooks_json: Option<String>,
     hook_buffers: Option<Array>,
     gpu_cache: Option<&HashMap<String, Tensor>>,
 ) -> Result<HookProgram, JsValue> {
-    let mut prog = HookProgram::new();
     let Some(json_str) = hooks_json else {
-        return Ok(prog);
+        return Ok(HookProgram::new());
     };
-    let entries: Vec<JsHookEntry> = serde_json::from_str(&json_str).map_err(js_err)?;
     let mut bufs: Vec<Vec<f32>> = Vec::new();
     if let Some(arr) = hook_buffers {
         for i in 0..arr.length() {
@@ -342,184 +248,8 @@ fn decode_hook_program(
             bufs.push(f32arr.to_vec());
         }
     }
-    let get_buf = |idx: usize| -> Result<Vec<f32>, JsValue> {
-        bufs.get(idx)
-            .cloned()
-            .ok_or_else(|| js_err(format!("hook buffer index {idx} out of range")))
-    };
-
-    for entry in entries {
-        match entry {
-            JsHookEntry::Read {
-                site,
-                tag,
-                positions,
-                phase,
-            } => {
-                let tag_str = tag.unwrap_or_else(|| site.clone());
-                prog.read_full_tagged(site, tag_str, positions.into(), phase.into());
-            }
-            JsHookEntry::ReadUnits {
-                site,
-                tag,
-                indices,
-                unit_width,
-                positions,
-                phase,
-            } => {
-                let tag_str = tag.unwrap_or_else(|| site.clone());
-                prog.read_units(
-                    site,
-                    tag_str,
-                    indices,
-                    unit_width,
-                    positions.into(),
-                    phase.into(),
-                );
-            }
-            JsHookEntry::Cache {
-                site,
-                slot,
-                positions,
-                phase,
-            } => {
-                prog.cache_to_gpu(site, slot, positions.into(), phase.into());
-            }
-            JsHookEntry::Add {
-                site,
-                buf_idx,
-                scale,
-                positions,
-                phase,
-            } => {
-                prog.write(
-                    site,
-                    WriteOp::Add {
-                        vector: get_buf(buf_idx)?,
-                        scale,
-                    },
-                    positions.into(),
-                    phase.into(),
-                );
-            }
-            JsHookEntry::ProjectOut {
-                site,
-                read_buf_idx,
-                write_buf_idx,
-                rank,
-                dim,
-                scale,
-                positions,
-                phase,
-            } => {
-                prog.write(
-                    site,
-                    WriteOp::ProjectOut {
-                        read_rows: get_buf(read_buf_idx)?,
-                        write_rows: get_buf(write_buf_idx)?,
-                        rank,
-                        dim,
-                        scale,
-                    },
-                    positions.into(),
-                    phase.into(),
-                );
-            }
-            JsHookEntry::SetUnits {
-                site,
-                indices,
-                val_buf_idx,
-                unit_width,
-                positions,
-                phase,
-            } => {
-                prog.write(
-                    site,
-                    WriteOp::SetUnits {
-                        indices,
-                        values: get_buf(val_buf_idx)?,
-                        unit_width,
-                    },
-                    positions.into(),
-                    phase.into(),
-                );
-            }
-            JsHookEntry::MeanAblateUnits {
-                site,
-                indices,
-                unit_width,
-                positions,
-                phase,
-            } => {
-                prog.write(
-                    site,
-                    WriteOp::MeanAblateUnits {
-                        indices,
-                        unit_width,
-                    },
-                    positions.into(),
-                    phase.into(),
-                );
-            }
-            JsHookEntry::Patch {
-                site,
-                buf_idx,
-                shape,
-                cache_slot,
-                alpha,
-                positions,
-                phase,
-            } => {
-                let source = if let Some(slot) = cache_slot {
-                    let t = gpu_cache
-                        .and_then(|c| c.get(&slot))
-                        .ok_or_else(|| js_err(format!("GPU cache slot '{slot}' not found")))?
-                        .clone();
-                    PatchSource::GpuTensor(t)
-                } else if let Some(idx) = buf_idx {
-                    let values = get_buf(idx)?;
-                    let sh = shape.unwrap_or_else(|| vec![values.len()]);
-                    PatchSource::HostData { values, shape: sh }
-                } else {
-                    return Err(js_err("Patch hook requires either cache_slot or buf_idx"));
-                };
-                prog.write(
-                    site,
-                    WriteOp::Patch { source, alpha },
-                    positions.into(),
-                    phase.into(),
-                );
-            }
-            JsHookEntry::CustomWgsl {
-                site,
-                source,
-                entry_point,
-                params_buf_idx,
-                state_slot,
-                workgroups,
-                positions,
-                phase,
-            } => {
-                let params = match params_buf_idx {
-                    Some(idx) => get_buf(idx)?,
-                    None => Vec::new(),
-                };
-                prog.write(
-                    site,
-                    WriteOp::CustomWgsl {
-                        source,
-                        entry_point,
-                        params,
-                        state_slot,
-                        workgroups,
-                    },
-                    positions.into(),
-                    phase.into(),
-                );
-            }
-        }
-    }
-    Ok(prog)
+    let buf_refs: Vec<&[f32]> = bufs.iter().map(Vec::as_slice).collect();
+    decode_hook_program_wire(&json_str, &buf_refs, gpu_cache).map_err(js_err)
 }
 
 /// Pre-uploaded GPU hook program for zero-allocation reuse across decode steps.
@@ -532,6 +262,35 @@ pub struct WasmPreparedHookProgram {
 impl WasmPreparedHookProgram {
     pub fn num_preloaded_buffers(&self) -> usize {
         self.inner.num_preloaded_buffers()
+    }
+
+    pub fn num_actions(&self) -> usize {
+        self.inner.num_actions()
+    }
+
+    pub fn active(&self) -> Uint8Array {
+        let bytes: Vec<u8> = self
+            .inner
+            .active()
+            .iter()
+            .map(|&b| u8::from(b))
+            .collect();
+        Uint8Array::from(bytes.as_slice())
+    }
+
+    pub fn set_active(&mut self, mask: &[u8]) -> Result<(), JsValue> {
+        let bools: Vec<bool> = mask.iter().map(|&b| b != 0).collect();
+        self.inner.set_active(&bools).map_err(js_err)
+    }
+
+    pub fn set_action_active(&mut self, action_id: usize, active: bool) -> Result<(), JsValue> {
+        self.inner
+            .set_action_active(action_id, active)
+            .map_err(js_err)
+    }
+
+    pub fn set_all_active(&mut self, active: bool) {
+        self.inner.set_all_active(active);
     }
 }
 

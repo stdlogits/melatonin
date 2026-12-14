@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use melatonin_core::{
-    GpuContext, HookProgram, LoadedModel, PatchSource, PhaseFilter, PositionSpec,
-    PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, WeightDtype, WriteOp,
+    decode_hook_program_wire, encode_hook_program_wire, CustomWorkgroups, GpuContext, HookProgram,
+    LoadedModel, PatchSource, PhaseFilter, PositionSpec, PreparedHookProgram, SaeWeights,
+    SampleParams, Session, Tensor, WeightDtype, WriteOp, HOOK_PROGRAM_WIRE_VERSION,
 };
 use numpy::{IntoPyArray, PyArrayDyn, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -130,11 +131,76 @@ pub struct PyPreparedHookProgram {
     inner: PreparedHookProgram,
 }
 
+fn parse_custom_workgroups(obj: Option<&Bound<'_, PyAny>>) -> PyResult<CustomWorkgroups> {
+    let Some(obj) = obj else {
+        return Ok(CustomWorkgroups::Auto);
+    };
+    if obj.is_none() {
+        return Ok(CustomWorkgroups::Auto);
+    }
+    if let Ok(s) = obj.extract::<String>() {
+        return match s.as_str() {
+            "auto" => Ok(CustomWorkgroups::Auto),
+            "per_row" => Ok(CustomWorkgroups::PerRow),
+            other => Err(PyValueError::new_err(format!(
+                "unknown workgroups spec '{other}' (expected None, 'auto', 'per_row', or [x, y, z])"
+            ))),
+        };
+    }
+    if let Ok(dims) = obj.extract::<[u32; 3]>() {
+        return Ok(CustomWorkgroups::Explicit(dims));
+    }
+    Err(PyValueError::new_err(
+        "workgroups must be None, 'auto', 'per_row', or a 3-element [x, y, z] sequence",
+    ))
+}
+
+fn extract_wire_buffers(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<f32>>> {
+    let Some(obj) = obj else {
+        return Ok(Vec::new());
+    };
+    if obj.is_none() {
+        return Ok(Vec::new());
+    }
+    let iter = obj.try_iter()?;
+    let mut bufs = Vec::new();
+    for item in iter {
+        let item = item?;
+        let (_, data) = extract_f32_array(&item)?;
+        bufs.push(data);
+    }
+    Ok(bufs)
+}
+
 #[pymethods]
 impl PyPreparedHookProgram {
     #[getter]
     fn num_preloaded_buffers(&self) -> usize {
         self.inner.num_preloaded_buffers()
+    }
+
+    #[getter]
+    fn num_actions(&self) -> usize {
+        self.inner.num_actions()
+    }
+
+    #[getter]
+    fn active(&self) -> Vec<bool> {
+        self.inner.active().to_vec()
+    }
+
+    fn set_active(&mut self, mask: Vec<bool>) -> PyResult<()> {
+        self.inner.set_active(&mask).map_err(to_py_err)
+    }
+
+    fn set_action_active(&mut self, action_id: usize, active: bool) -> PyResult<()> {
+        self.inner
+            .set_action_active(action_id, active)
+            .map_err(to_py_err)
+    }
+
+    fn set_all_active(&mut self, active: bool) {
+        self.inner.set_all_active(active);
     }
 }
 
@@ -213,6 +279,25 @@ impl PySession {
             .map_err(to_py_err)
     }
 
+    fn write_state(&self, name: &str, values: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (_, data) = extract_f32_array(values)?;
+        self.inner
+            .write_state(&self.ctx, name, &data)
+            .map_err(to_py_err)
+    }
+
+    fn zero_state(&self, name: &str) -> PyResult<()> {
+        self.inner.zero_state(&self.ctx, name).map_err(to_py_err)
+    }
+
+    fn zero_all_state(&self) {
+        self.inner.zero_all_state(&self.ctx);
+    }
+
+    fn has_state(&self, name: &str) -> bool {
+        self.inner.state_bank.contains(name)
+    }
+
     fn read_state<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Py<PyArrayDyn<f32>>> {
         let t = self
             .inner
@@ -238,6 +323,50 @@ impl PyHookProgram {
         Self {
             inner: HookProgram::new(),
         }
+    }
+
+    #[getter]
+    fn num_actions(&self) -> usize {
+        self.inner.action_count()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.action_count()
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (json, buffers=None, gpu_cache=None))]
+    fn from_wire(
+        json: &str,
+        buffers: Option<&Bound<'_, PyAny>>,
+        gpu_cache: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let bufs = extract_wire_buffers(buffers)?;
+        let slices: Vec<&[f32]> = bufs.iter().map(Vec::as_slice).collect();
+        let cache_map = if let Some(dict) = gpu_cache {
+            let mut map = HashMap::new();
+            for (k, v) in dict.iter() {
+                let key: String = k.extract()?;
+                let tensor = v.extract::<PyRef<'_, PyGpuTensor>>()?;
+                map.insert(key, tensor.inner.clone());
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let inner =
+            decode_hook_program_wire(json, &slices, cache_map.as_ref()).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn to_wire<'py>(&self, py: Python<'py>) -> PyResult<(String, Vec<Py<PyArrayDyn<f32>>>)> {
+        let (json, bufs) = encode_hook_program_wire(&self.inner).map_err(to_py_err)?;
+        let mut py_bufs = Vec::with_capacity(bufs.len());
+        for b in bufs {
+            let len = b.len();
+            py_bufs.push(vec_to_numpy(py, &[len], b)?);
+        }
+        Ok((json, py_bufs))
     }
 
     #[pyo3(signature = (site, tag=None, positions=None, phase=None))]
@@ -372,6 +501,36 @@ impl PyHookProgram {
         Ok(())
     }
 
+    #[pyo3(signature = (site, indices, scale, shift, unit_width=1, positions=None, phase=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn scale_shift_units(
+        &mut self,
+        site: &str,
+        indices: Vec<u32>,
+        scale: &Bound<'_, PyAny>,
+        shift: &Bound<'_, PyAny>,
+        unit_width: u32,
+        positions: Option<&Bound<'_, PyAny>>,
+        phase: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let (_, scale_data) = extract_f32_array(scale)?;
+        let (_, shift_data) = extract_f32_array(shift)?;
+        let pos = parse_positions(positions)?;
+        let ph = parse_phase(phase)?;
+        self.inner.write(
+            site,
+            WriteOp::ScaleShiftUnits {
+                indices,
+                scale: scale_data,
+                shift: shift_data,
+                unit_width,
+            },
+            pos,
+            ph,
+        );
+        Ok(())
+    }
+
     #[pyo3(signature = (site, indices, unit_width=1, positions=None, phase=None))]
     fn mean_ablate_units(
         &mut self,
@@ -454,7 +613,7 @@ impl PyHookProgram {
         entry_point: &str,
         params: Option<&Bound<'_, PyAny>>,
         state_slot: Option<String>,
-        workgroups: Option<[u32; 3]>,
+        workgroups: Option<&Bound<'_, PyAny>>,
         positions: Option<&Bound<'_, PyAny>>,
         phase: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
@@ -462,6 +621,7 @@ impl PyHookProgram {
             Some(p) if !p.is_none() => extract_f32_array(p)?.1,
             _ => Vec::new(),
         };
+        let wg = parse_custom_workgroups(workgroups)?;
         let pos = parse_positions(positions)?;
         let ph = parse_phase(phase)?;
         self.inner.write(
@@ -471,7 +631,7 @@ impl PyHookProgram {
                 entry_point: entry_point.to_owned(),
                 params: param_vec,
                 state_slot,
-                workgroups,
+                workgroups: wg,
             },
             pos,
             ph,
@@ -679,6 +839,19 @@ impl PyModel {
 
     fn prepare_hooks(&self, hooks: &PyHookProgram) -> PyResult<PyPreparedHookProgram> {
         let inner = self.inner.prepare_hooks(&hooks.inner).map_err(to_py_err)?;
+        Ok(PyPreparedHookProgram { inner })
+    }
+
+    #[pyo3(signature = (json, buffers=None))]
+    fn prepare_hooks_from_wire(
+        &self,
+        json: &str,
+        buffers: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyPreparedHookProgram> {
+        let bufs = extract_wire_buffers(buffers)?;
+        let slices: Vec<&[f32]> = bufs.iter().map(Vec::as_slice).collect();
+        let prog = decode_hook_program_wire(json, &slices, None).map_err(to_py_err)?;
+        let inner = self.inner.prepare_hooks(&prog).map_err(to_py_err)?;
         Ok(PyPreparedHookProgram { inner })
     }
 
@@ -1190,6 +1363,7 @@ impl PyModel {
 
 #[pymodule]
 fn melatonin_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("HOOK_PROGRAM_WIRE_VERSION", HOOK_PROGRAM_WIRE_VERSION)?;
     m.add_class::<PyModel>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyHookProgram>()?;

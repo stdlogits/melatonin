@@ -7,6 +7,13 @@ import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamWeightsToBuilder, };
 export type { LoadProgress, WeightSource };
 export type WeightDtype = "f16" | "f32";
+/** Current supported `HookProgram` wire format version (matches `melatonin_core::HOOK_PROGRAM_WIRE_VERSION`). */
+export declare const HOOK_PROGRAM_WIRE_VERSION = 1;
+export type CustomWorkgroups = "auto" | "per_row" | [number, number, number];
+export interface HookProgramWirePayload {
+    json: string;
+    buffers: Float32Array[];
+}
 export type PositionSpec = "all" | "last" | {
     range: [number, number];
 } | {
@@ -176,6 +183,11 @@ export declare class HookProgram {
         positions?: PositionSpec;
         phase?: PhaseFilter;
     }): this;
+    scaleShiftUnits(site: string, indices: number[], scale: number | Float32Array | number[], shift: number | Float32Array | number[], opts?: {
+        unitWidth?: number;
+        positions?: PositionSpec;
+        phase?: PhaseFilter;
+    }): this;
     meanAblateUnits(site: string, indices: number[], opts?: {
         unitWidth?: number;
         positions?: PositionSpec;
@@ -195,21 +207,28 @@ export declare class HookProgram {
         entryPoint?: string;
         params?: Float32Array | number[];
         stateSlot?: string;
-        workgroups?: [number, number, number];
+        workgroups?: CustomWorkgroups;
         positions?: PositionSpec;
         phase?: PhaseFilter;
     }): this;
+    get numActions(): number;
+    /** Serialize into the versioned hook-program wire format (`format: 1`) plus `Float32Array` payload buffers. */
+    toWire(): HookProgramWirePayload;
+    /** Construct a `HookProgram` from a versioned wire JSON string and parallel `Float32Array` payload buffers. */
+    static fromWire(json: string, buffers?: ArrayLike<Float32Array | number[]>): HookProgram;
     /** @internal */
-    _serialize(): {
-        json: string;
-        buffers: Float32Array[];
-    };
+    _serialize(): HookProgramWirePayload;
 }
 export declare class PreparedHookProgram {
     /** @internal */
     readonly _inner: WasmPreparedHookProgram;
     constructor(inner: WasmPreparedHookProgram);
     get numPreloadedBuffers(): number;
+    get numActions(): number;
+    get active(): boolean[];
+    setActive(mask: ArrayLike<boolean | number>): void;
+    setActionActive(actionId: number, active: boolean): void;
+    setAllActive(active: boolean): void;
     free(): void;
 }
 export declare class MelatoninSae {
@@ -231,7 +250,12 @@ export declare class MelatoninSession {
     get pos(): number;
     get step(): number;
     reset(): void;
+    createStateZeros(slot: string, length: number): void;
     setState(slot: string, data: Float32Array | number[]): void;
+    writeState(slot: string, data: Float32Array | number[]): void;
+    zeroState(slot: string): void;
+    zeroAllState(): void;
+    hasState(slot: string): boolean;
     getState(slot: string): Promise<Float32Array>;
     free(): void;
 }
@@ -255,6 +279,7 @@ export declare class MelatoninModel {
     memoryStats(session?: MelatoninSession): MemoryStats;
     resetPoolPeak(): void;
     prepareHooks(hooks: HookProgram): PreparedHookProgram;
+    prepareHooksFromWire(json: string, buffers?: ArrayLike<Float32Array | number[]>): PreparedHookProgram;
     forward(tokens: number[] | Uint32Array, options?: ForwardOptions): Promise<ForwardOutput>;
     generateGreedy(prompt: number[] | Uint32Array, maxNewTokens: number, hooks?: HookProgram): Promise<Uint32Array>;
     lensRead(vectors: Float32Array | number[], opts?: {

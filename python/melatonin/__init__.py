@@ -1,6 +1,7 @@
 """Python interface to melatonin, a WebGPU interpretability engine."""
 
 from melatonin_native import (
+    HOOK_PROGRAM_WIRE_VERSION,
     ForwardOutput,
     GpuTensor,
     HookProgram,
@@ -11,6 +12,7 @@ from melatonin_native import (
 )
 
 __all__ = [
+    "HOOK_PROGRAM_WIRE_VERSION",
     "Model",
     "Session",
     "HookProgram",
