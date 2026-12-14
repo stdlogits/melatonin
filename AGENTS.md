@@ -54,8 +54,8 @@ As of 2026-12 nothing like this exists:
 a9's calls so far:
 - Extensibility and usefulness come first and speed second; another agent optimizes the kernels later.
 - The repository stays private until it carries drowse.ai, and goes public after that.
-- The license is not chosen yet. The packages are marked unpublished (`publish = false`, `"private": true`) until it
-  is.
+- The license is MIT. The packages stay unpublished (`publish = false`, `"private": true`) while the repo is private;
+  consumers pin git tags.
 
 Packaging follows the Ledger pattern. Consumers pin a git tag (`github:stdlogits/melatonin#vX.Y.Z` for npm), with no
 submodules, and the built package is committed under `dist/`. The crates are `melatonin-core`, `melatonin-py` and
