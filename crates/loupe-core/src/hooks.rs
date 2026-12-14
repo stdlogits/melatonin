@@ -44,6 +44,8 @@ pub enum PositionSpec {
     Indices(Vec<u32>),
     /// Explicit absolute sequence positions matched against `pos_offset + t`.
     Absolute(Vec<u32>),
+    /// All tokens whose absolute sequence position is `>= min_pos` (e.g. `FromAbsolute(1)` skips sink pos 0).
+    FromAbsolute(usize),
 }
 
 impl PositionSpec {
@@ -78,6 +80,10 @@ impl PositionSpec {
                 }
                 out
             }
+            PositionSpec::FromAbsolute(min_pos) => (0..seq_len)
+                .filter(|&t| pos_offset + t >= *min_pos)
+                .map(|t| t as u32)
+                .collect(),
         }
     }
 }

@@ -135,6 +135,7 @@ pub struct PendingRead {
     pub shape: Vec<usize>,
     pub staging: wgpu::Buffer,
     pub numel: usize,
+    pub dtype: DType,
 }
 
 /// Executes attached hooks at named sites during a forward pass, collecting pending staging
@@ -167,6 +168,15 @@ impl<'a> HookRunner<'a> {
 
     pub fn has_site(&self, site: &str) -> bool {
         self.program.has_site(site)
+    }
+
+    pub fn has_write(&self, site: &str) -> bool {
+        self.program.actions(site).is_some_and(|acts| {
+            acts.iter().any(|a| match a {
+                HookAction::Write { phase, .. } => phase.matches(self.run_ctx.phase, self.run_ctx.step),
+                _ => false,
+            })
+        })
     }
 
     /// Visit a token-indexed site tensor of shape `[batch, seq_len, ...]` (or general tensor for `ReadFull` + `All`).
@@ -259,6 +269,7 @@ impl<'a> HookRunner<'a> {
                         shape: tensor.shape().to_vec(),
                         staging,
                         numel: tensor.numel(),
+                        dtype: tensor.dtype(),
                     });
                     return Ok(());
                 }
@@ -278,6 +289,7 @@ impl<'a> HookRunner<'a> {
                         shape: out_shape,
                         staging,
                         numel: 0,
+                        dtype: DType::F32,
                     });
                     return Ok(());
                 }
@@ -294,6 +306,7 @@ impl<'a> HookRunner<'a> {
                     shape: out_shape,
                     staging,
                     numel,
+                    dtype: DType::F32,
                 });
                 Ok(())
             }
@@ -327,6 +340,7 @@ impl<'a> HookRunner<'a> {
                         shape: out_shape,
                         staging,
                         numel: 0,
+                        dtype: DType::F32,
                     });
                     return Ok(());
                 }
@@ -408,6 +422,7 @@ impl<'a> HookRunner<'a> {
                     shape: out_shape,
                     staging,
                     numel,
+                    dtype: DType::F32,
                 });
                 Ok(())
             }
@@ -1215,7 +1230,13 @@ impl<'a> HookRunner<'a> {
                 let mapped = slice
                     .get_mapped_range()
                     .map_err(|e| LoupeError::BufferMap(format!("{e:?}")))?;
-                let v: Vec<f32> = bytemuck::cast_slice(&mapped).to_vec();
+                let v: Vec<f32> = match p.dtype {
+                    DType::F32 => bytemuck::cast_slice::<u8, f32>(&mapped).to_vec(),
+                    DType::U32 => bytemuck::cast_slice::<u8, u32>(&mapped)
+                        .iter()
+                        .map(|&x| x as f32)
+                        .collect(),
+                };
                 drop(mapped);
                 p.staging.unmap();
                 v

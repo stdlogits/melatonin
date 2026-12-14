@@ -1,10 +1,13 @@
 pub mod attn;
+pub mod deltanet;
 pub mod elem;
 pub mod hook_ops;
 pub mod matmul;
+pub mod moe;
 pub mod norm;
 pub mod rope;
 pub mod shaders;
+pub mod shaders_b;
 
 use std::sync::Arc;
 

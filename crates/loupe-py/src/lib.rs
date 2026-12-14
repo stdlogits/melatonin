@@ -44,6 +44,10 @@ fn parse_positions(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PositionSpec> {
                 let idxs: Vec<u32> = tuple.get_item(1)?.extract()?;
                 return Ok(PositionSpec::Absolute(idxs));
             }
+            "from_abs" if tuple.len() == 2 => {
+                let min_pos: usize = tuple.get_item(1)?.extract()?;
+                return Ok(PositionSpec::FromAbsolute(min_pos));
+            }
             _ => {}
         }
     }
@@ -154,7 +158,7 @@ impl PySession {
     }
 
     fn reset(&mut self) {
-        self.inner.reset();
+        self.inner.reset(&self.ctx);
     }
 
     fn create_state_zeros(&mut self, name: &str, length: usize) {

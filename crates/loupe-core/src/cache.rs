@@ -36,12 +36,68 @@ impl KvCache {
     }
 }
 
-/// Per-layer recurrent cache for Gated DeltaNet layers (Phase B).
+/// Per-layer recurrent cache for Gated DeltaNet layers.
 pub struct DeltaNetCache {
     /// Fast-weight memory `[batch, n_v_heads, d_k, d_v]`, `f32`.
     pub state: Tensor,
     /// Trailing causal conv1d inputs `[batch, conv_dim, kernel_size - 1]`, `f32`.
     pub conv_tail: Tensor,
+    pub n_v_heads: usize,
+    pub d_k: usize,
+    pub d_v: usize,
+    pub conv_dim: usize,
+    pub kernel_size: usize,
+}
+
+impl DeltaNetCache {
+    pub fn new(
+        ctx: &GpuContext,
+        batch: usize,
+        n_v_heads: usize,
+        d_k: usize,
+        d_v: usize,
+        conv_dim: usize,
+        kernel_size: usize,
+    ) -> Self {
+        let state_len = batch * n_v_heads * d_k * d_v;
+        let tail_width = kernel_size.saturating_sub(1);
+        let tail_len = batch * conv_dim * tail_width;
+        let state = Tensor::from_f32_slice(
+            ctx,
+            "deltanet-state",
+            vec![batch, n_v_heads, d_k, d_v],
+            &vec![0.0f32; state_len],
+        )
+        .expect("valid deltanet state");
+        let conv_tail = Tensor::from_f32_slice(
+            ctx,
+            "deltanet-conv-tail",
+            vec![batch, conv_dim, tail_width],
+            &vec![0.0f32; tail_len],
+        )
+        .expect("valid deltanet conv_tail");
+        Self {
+            state,
+            conv_tail,
+            n_v_heads,
+            d_k,
+            d_v,
+            conv_dim,
+            kernel_size,
+        }
+    }
+
+    pub fn zero(&self, ctx: &GpuContext) {
+        let state_zeros = vec![0u8; self.state.byte_size() as usize];
+        if !state_zeros.is_empty() {
+            ctx.queue.write_buffer(self.state.buffer(), 0, &state_zeros);
+        }
+        let tail_zeros = vec![0u8; self.conv_tail.byte_size() as usize];
+        if !tail_zeros.is_empty() {
+            ctx.queue
+                .write_buffer(self.conv_tail.buffer(), 0, &tail_zeros);
+        }
+    }
 }
 
 /// Polymorphic per-layer cache supporting softmax KV, DeltaNet recurrence, and KV sharing.
@@ -120,15 +176,27 @@ impl Session {
         }
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, ctx: &GpuContext) {
         self.pos = 0;
         self.step = 0;
+        for layer in &self.layers {
+            if let LayerCache::Recurrent(rc) = layer {
+                rc.zero(ctx);
+            }
+        }
     }
 
     pub fn kv_layer(&self, layer_idx: usize) -> Option<&KvCache> {
         match self.layers.get(layer_idx)? {
             LayerCache::Kv(kv) => Some(kv),
             LayerCache::SharedKv { source_layer } => self.kv_layer(*source_layer),
+            _ => None,
+        }
+    }
+
+    pub fn recurrent_layer(&self, layer_idx: usize) -> Option<&DeltaNetCache> {
+        match self.layers.get(layer_idx)? {
+            LayerCache::Recurrent(rc) => Some(rc),
             _ => None,
         }
     }
