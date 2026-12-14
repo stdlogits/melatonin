@@ -1,4 +1,10 @@
+pub mod decoder;
+pub mod gemma;
+pub mod gpt;
+pub mod olmo;
 pub mod qwen3;
+pub mod qwen3_5;
+pub mod qwen3_moe;
 
 use std::sync::Arc;
 
@@ -26,10 +32,9 @@ pub struct ModelInfo {
 }
 
 /// Unified model enum dispatching to concrete architecture implementations.
-///
-/// Using an enum keeps `async` methods zero-overhead and object-safe across native and wasm32.
 pub enum LoadedModel {
-    Qwen3(qwen3::Qwen3Model),
+    Qwen3(Box<qwen3::Qwen3Model>),
+    Decoder(Box<decoder::DecoderModel>),
 }
 
 impl LoadedModel {
@@ -42,9 +47,43 @@ impl LoadedModel {
             .and_then(|v| v.as_str())
             .ok_or_else(|| LoupeError::Config("config.json missing 'model_type'".into()))?;
         match model_type {
-            "qwen3" => Ok(LoadedModel::Qwen3(qwen3::Qwen3Model::load(ctx, source)?)),
+            "qwen3" => Ok(LoadedModel::Qwen3(Box::new(qwen3::Qwen3Model::load(
+                ctx, source,
+            )?))),
+            "qwen3_moe" => Ok(LoadedModel::Decoder(Box::new(qwen3_moe::load_qwen3_moe(
+                ctx, source, &val,
+            )?))),
+            "qwen3_5" | "qwen3_5_text" => Ok(LoadedModel::Decoder(Box::new(
+                qwen3_5::load_qwen3_5(ctx, source, &val, false)?,
+            ))),
+            "qwen3_5_moe" | "qwen3_5_moe_text" => Ok(LoadedModel::Decoder(Box::new(
+                qwen3_5::load_qwen3_5(ctx, source, &val, true)?,
+            ))),
+            "olmicro" => Ok(LoadedModel::Decoder(Box::new(
+                olmo::load_olmo_hybrid_or_olmicro(ctx, source, &val, true)?,
+            ))),
+            "olmo_hybrid" => Ok(LoadedModel::Decoder(Box::new(
+                olmo::load_olmo_hybrid_or_olmicro(ctx, source, &val, false)?,
+            ))),
+            "olmo3" => Ok(LoadedModel::Decoder(Box::new(olmo::load_olmo3(
+                ctx, source, &val,
+            )?))),
+            "gemma3" | "gemma3_text" => Ok(LoadedModel::Decoder(Box::new(gemma::load_gemma3(
+                ctx, source, &val,
+            )?))),
+            "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => {
+                Ok(LoadedModel::Decoder(Box::new(gemma::load_gemma4(
+                    ctx, source, &val,
+                )?)))
+            }
+            "gpt_neox" => Ok(LoadedModel::Decoder(Box::new(gpt::load_gpt_neox(
+                ctx, source, &val,
+            )?))),
+            "gpt2" => Ok(LoadedModel::Decoder(Box::new(gpt::load_gpt2(
+                ctx, source, &val,
+            )?))),
             other => Err(LoupeError::Unsupported(format!(
-                "model_type '{other}' is not implemented yet (Phase A covers 'qwen3')"
+                "model_type '{other}' is not implemented"
             ))),
         }
     }
@@ -58,24 +97,28 @@ impl LoadedModel {
     pub fn ctx(&self) -> &Arc<GpuContext> {
         match self {
             LoadedModel::Qwen3(m) => &m.ops.ctx,
+            LoadedModel::Decoder(m) => &m.ops.ctx,
         }
     }
 
     pub fn info(&self) -> &ModelInfo {
         match self {
             LoadedModel::Qwen3(m) => m.info(),
+            LoadedModel::Decoder(m) => m.info(),
         }
     }
 
     pub fn sites(&self) -> &[SiteDescriptor] {
         match self {
             LoadedModel::Qwen3(m) => m.sites(),
+            LoadedModel::Decoder(m) => m.sites(),
         }
     }
 
     pub fn new_session(&self, batch_size: usize, max_seq: usize) -> Session {
         match self {
             LoadedModel::Qwen3(m) => m.new_session(batch_size, max_seq),
+            LoadedModel::Decoder(m) => m.new_session(batch_size, max_seq),
         }
     }
 
@@ -88,6 +131,7 @@ impl LoadedModel {
     ) -> Result<ForwardOutput> {
         match self {
             LoadedModel::Qwen3(m) => m.forward_async(input_ids, batch_size, session, hooks).await,
+            LoadedModel::Decoder(m) => m.forward_async(input_ids, batch_size, session, hooks).await,
         }
     }
 
@@ -102,8 +146,7 @@ impl LoadedModel {
         pollster::block_on(self.forward_async(input_ids, batch_size, session, hooks))
     }
 
-    /// Run prefill followed by `max_new_tokens` greedy decode steps with KV caching, returning the
-    /// newly generated token IDs (`batch_size == 1`).
+    /// Run prefill followed by `max_new_tokens` greedy decode steps with KV/recurrent caching.
     pub async fn generate_greedy_async(
         &self,
         prompt_ids: &[u32],
@@ -112,6 +155,10 @@ impl LoadedModel {
     ) -> Result<Vec<u32>> {
         match self {
             LoadedModel::Qwen3(m) => {
+                m.generate_greedy_async(prompt_ids, max_new_tokens, hooks)
+                    .await
+            }
+            LoadedModel::Decoder(m) => {
                 m.generate_greedy_async(prompt_ids, max_new_tokens, hooks)
                     .await
             }
@@ -131,6 +178,7 @@ impl LoadedModel {
     pub fn cached_pipeline_count(&self) -> usize {
         match self {
             LoadedModel::Qwen3(m) => m.ops.kernels.cached_count(),
+            LoadedModel::Decoder(m) => m.ops.kernels.cached_count(),
         }
     }
 }
