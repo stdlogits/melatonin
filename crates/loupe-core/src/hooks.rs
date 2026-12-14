@@ -1,0 +1,301 @@
+use std::collections::HashMap;
+
+use crate::tensor::Tensor;
+
+/// Execution phase of a forward pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Prefill = 0,
+    Decode = 1,
+}
+
+/// Filter determining which phases/steps a hook fires on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhaseFilter {
+    #[default]
+    Any,
+    PrefillOnly,
+    DecodeOnly,
+    StepRange { start: usize, end: usize },
+}
+
+impl PhaseFilter {
+    pub fn matches(self, phase: Phase, step: usize) -> bool {
+        match self {
+            PhaseFilter::Any => true,
+            PhaseFilter::PrefillOnly => phase == Phase::Prefill,
+            PhaseFilter::DecodeOnly => phase == Phase::Decode,
+            PhaseFilter::StepRange { start, end } => step >= start && step < end,
+        }
+    }
+}
+
+/// Position selection for reads and writes on token-indexed sites.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PositionSpec {
+    /// Every position in the current forward pass (`0..seq_len`).
+    #[default]
+    All,
+    /// Last position of the current forward pass (`seq_len - 1`).
+    Last,
+    /// Relative range `[start, end)` within the current forward pass.
+    Range { start: usize, end: usize },
+    /// Explicit relative indices within `0..seq_len`.
+    Indices(Vec<u32>),
+    /// Explicit absolute sequence positions matched against `pos_offset + t`.
+    Absolute(Vec<u32>),
+}
+
+impl PositionSpec {
+    /// Resolve to relative token indices in `0..seq_len` for the current pass.
+    pub fn resolve(&self, seq_len: usize, pos_offset: usize) -> Vec<u32> {
+        match self {
+            PositionSpec::All => (0..seq_len as u32).collect(),
+            PositionSpec::Last => {
+                if seq_len == 0 {
+                    Vec::new()
+                } else {
+                    vec![(seq_len - 1) as u32]
+                }
+            }
+            PositionSpec::Range { start, end } => {
+                let s = (*start).min(seq_len);
+                let e = (*end).min(seq_len);
+                (s as u32..e as u32).collect()
+            }
+            PositionSpec::Indices(idxs) => idxs
+                .iter()
+                .copied()
+                .filter(|&i| (i as usize) < seq_len)
+                .collect(),
+            PositionSpec::Absolute(abs) => {
+                let mut out = Vec::new();
+                for &a in abs {
+                    let a_usize = a as usize;
+                    if a_usize >= pos_offset && a_usize < pos_offset + seq_len {
+                        out.push((a_usize - pos_offset) as u32);
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// What a read hook extracts from a site.
+#[derive(Debug, Clone)]
+pub enum ReadSpec {
+    /// Capture the full site at the selected positions.
+    Full,
+    /// Gather specific units (width `unit_width`, e.g. `1` for neurons, `head_dim` for heads).
+    Units { indices: Vec<u32>, unit_width: u32 },
+}
+
+/// Source data for a `Patch` write intervention.
+#[derive(Clone)]
+pub enum PatchSource {
+    /// Zero-round-trip GPU tensor captured in an earlier pass via `CacheToGpu`.
+    GpuTensor(Tensor),
+    /// Host-provided `f32` buffer matching `[selected_positions * batch, dim]` or `[dim]`.
+    HostData { values: Vec<f32>, shape: Vec<usize> },
+}
+
+/// Write intervention applied in-place to a site's GPU buffer.
+#[derive(Clone)]
+pub enum WriteOp {
+    /// Add `scale * vector` to each selected token row (`vector` len = `dim`, or `n_pos * dim`).
+    Add { vector: Vec<f32>, scale: f32 },
+    /// Project out (or scale) a rank-`K` subspace given dual read rows `R [K, D]` and write rows `W [K, D]`:
+    /// `x <- x - scale * ((x @ R^T) @ W)`.
+    ProjectOut {
+        read_rows: Vec<f32>,
+        write_rows: Vec<f32>,
+        rank: usize,
+        dim: usize,
+        scale: f32,
+    },
+    /// Set selected units (`unit_width` floats each) to explicit values (`len == 1`, `len == indices.len()`,
+    /// or `len == indices.len() * unit_width`).
+    SetUnits {
+        indices: Vec<u32>,
+        values: Vec<f32>,
+        unit_width: u32,
+    },
+    /// Replace selected units at selected positions with their mean across all `(batch, pos)` rows
+    /// of the current pass, computed on GPU.
+    MeanAblateUnits { indices: Vec<u32>, unit_width: u32 },
+    /// Replace (or blend: `(1 - alpha) * x + alpha * src`) from a cached activation.
+    Patch { source: PatchSource, alpha: f32 },
+    /// Execute a user-provided WGSL compute shader bound to the fixed `@group(0)` hook ABI.
+    CustomWgsl {
+        source: String,
+        entry_point: String,
+        params: Vec<f32>,
+        state_slot: Option<String>,
+        workgroups: Option<[u32; 3]>,
+    },
+}
+
+/// One ordered action attached to a site.
+#[derive(Clone)]
+pub enum HookAction {
+    Read {
+        tag: String,
+        spec: ReadSpec,
+        positions: PositionSpec,
+        phase: PhaseFilter,
+    },
+    CacheToGpu {
+        slot: String,
+        positions: PositionSpec,
+        phase: PhaseFilter,
+    },
+    Write {
+        op: WriteOp,
+        positions: PositionSpec,
+        phase: PhaseFilter,
+    },
+}
+
+/// Runtime hook program attached to a forward pass.
+///
+/// Swapping or modifying a `HookProgram` between passes never rebuilds the model.
+#[derive(Clone, Default)]
+pub struct HookProgram {
+    pub sites: HashMap<String, Vec<HookAction>>,
+}
+
+impl HookProgram {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sites.is_empty()
+    }
+
+    pub fn has_site(&self, site: &str) -> bool {
+        self.sites.get(site).is_some_and(|v| !v.is_empty())
+    }
+
+    pub fn actions(&self, site: &str) -> Option<&[HookAction]> {
+        self.sites.get(site).map(Vec::as_slice)
+    }
+
+    pub fn push(&mut self, site: impl Into<String>, action: HookAction) -> &mut Self {
+        self.sites.entry(site.into()).or_default().push(action);
+        self
+    }
+
+    pub fn read_full(&mut self, site: impl Into<String>) -> &mut Self {
+        let s = site.into();
+        self.push(
+            s.clone(),
+            HookAction::Read {
+                tag: s,
+                spec: ReadSpec::Full,
+                positions: PositionSpec::All,
+                phase: PhaseFilter::Any,
+            },
+        )
+    }
+
+    pub fn read_full_tagged(
+        &mut self,
+        site: impl Into<String>,
+        tag: impl Into<String>,
+        positions: PositionSpec,
+        phase: PhaseFilter,
+    ) -> &mut Self {
+        self.push(
+            site,
+            HookAction::Read {
+                tag: tag.into(),
+                spec: ReadSpec::Full,
+                positions,
+                phase,
+            },
+        )
+    }
+
+    pub fn read_units(
+        &mut self,
+        site: impl Into<String>,
+        tag: impl Into<String>,
+        indices: Vec<u32>,
+        unit_width: u32,
+        positions: PositionSpec,
+        phase: PhaseFilter,
+    ) -> &mut Self {
+        self.push(
+            site,
+            HookAction::Read {
+                tag: tag.into(),
+                spec: ReadSpec::Units {
+                    indices,
+                    unit_width,
+                },
+                positions,
+                phase,
+            },
+        )
+    }
+
+    pub fn cache_to_gpu(
+        &mut self,
+        site: impl Into<String>,
+        slot: impl Into<String>,
+        positions: PositionSpec,
+        phase: PhaseFilter,
+    ) -> &mut Self {
+        self.push(
+            site,
+            HookAction::CacheToGpu {
+                slot: slot.into(),
+                positions,
+                phase,
+            },
+        )
+    }
+
+    pub fn write(
+        &mut self,
+        site: impl Into<String>,
+        op: WriteOp,
+        positions: PositionSpec,
+        phase: PhaseFilter,
+    ) -> &mut Self {
+        self.push(
+            site,
+            HookAction::Write {
+                op,
+                positions,
+                phase,
+            },
+        )
+    }
+}
+
+/// Host-side tensor returned by a read hook.
+#[derive(Debug, Clone)]
+pub struct ReadResult {
+    pub shape: Vec<usize>,
+    pub data: Vec<f32>,
+}
+
+/// Per-pass execution metadata passed to ops and hook contexts.
+#[derive(Debug, Clone, Copy)]
+pub struct RunContext {
+    pub batch: usize,
+    pub seq_len: usize,
+    pub pos_offset: usize,
+    pub phase: Phase,
+    pub step: usize,
+}
+
+/// Output of one forward pass.
+pub struct ForwardOutput {
+    pub logits: Tensor,
+    pub reads: HashMap<String, ReadResult>,
+    pub gpu_cache: HashMap<String, Tensor>,
+}

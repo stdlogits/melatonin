@@ -1,0 +1,22 @@
+pub mod cache;
+pub mod device;
+pub mod error;
+pub mod hooks;
+pub mod kernel;
+pub mod site;
+pub mod tensor;
+pub mod weights;
+
+pub use cache::{LayerCache, Session, StateBank};
+pub use device::GpuContext;
+pub use error::{LoupeError, Result};
+pub use hooks::{
+    ForwardOutput, HookAction, HookProgram, PatchSource, Phase, PhaseFilter, PositionSpec,
+    ReadResult, ReadSpec, RunContext, WriteOp,
+};
+pub use site::{SiteDescriptor, SiteId, SiteKind};
+pub use tensor::{DType, Matrix, Tensor, WeightDtype};
+pub use weights::{InMemorySafetensors, WeightSource};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use weights::SafetensorsDir;

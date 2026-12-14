@@ -1,0 +1,310 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use crate::device::GpuContext;
+use crate::error::{LoupeError, Result};
+
+/// Element type of GPU activation tensors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DType {
+    F32,
+    U32,
+}
+
+impl DType {
+    pub fn byte_size(self) -> usize {
+        match self {
+            DType::F32 | DType::U32 => 4,
+        }
+    }
+}
+
+/// Storage type of model weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WeightDtype {
+    F32,
+    F16,
+}
+
+/// Size-bucketed pool of reusable GPU storage buffers for scratch activations.
+pub struct BufferPool {
+    ctx: Arc<GpuContext>,
+    free: Mutex<HashMap<u64, Vec<wgpu::Buffer>>>,
+}
+
+const MAX_POOLED_PER_SIZE: usize = 32;
+
+impl BufferPool {
+    pub fn new(ctx: Arc<GpuContext>) -> Arc<Self> {
+        Arc::new(Self {
+            ctx,
+            free: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn acquire(self: &Arc<Self>, label: &str, size_bytes: u64) -> Arc<PooledBuffer> {
+        let size = size_bytes.max(4);
+        let buf = {
+            let mut map = self.free.lock().unwrap();
+            map.get_mut(&size).and_then(|v| v.pop())
+        }
+        .unwrap_or_else(|| self.ctx.create_storage_buffer(label, size));
+        Arc::new(PooledBuffer {
+            buffer: Some(buf),
+            size,
+            pool: Some(Arc::clone(self)),
+        })
+    }
+
+    fn release(&self, size: u64, buf: wgpu::Buffer) {
+        let mut map = self.free.lock().unwrap();
+        let bucket = map.entry(size).or_default();
+        if bucket.len() < MAX_POOLED_PER_SIZE {
+            bucket.push(buf);
+        }
+    }
+}
+
+/// GPU storage buffer optionally backed by a `BufferPool`.
+pub struct PooledBuffer {
+    buffer: Option<wgpu::Buffer>,
+    size: u64,
+    pool: Option<Arc<BufferPool>>,
+}
+
+impl PooledBuffer {
+    pub fn unpooled(buffer: wgpu::Buffer, size: u64) -> Arc<Self> {
+        Arc::new(Self {
+            buffer: Some(buffer),
+            size,
+            pool: None,
+        })
+    }
+
+    pub fn raw(&self) -> &wgpu::Buffer {
+        self.buffer.as_ref().expect("buffer dropped")
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.size
+    }
+}
+
+impl Drop for PooledBuffer {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(buf)) = (&self.pool, self.buffer.take()) {
+            pool.release(self.size, buf);
+        }
+    }
+}
+
+/// Lightweight handle to a GPU-resident tensor.
+#[derive(Clone)]
+pub struct Tensor {
+    buf: Arc<PooledBuffer>,
+    shape: Vec<usize>,
+    dtype: DType,
+}
+
+impl Tensor {
+    pub fn from_pooled(buf: Arc<PooledBuffer>, shape: Vec<usize>, dtype: DType) -> Self {
+        Self { buf, shape, dtype }
+    }
+
+    pub fn unpooled(ctx: &GpuContext, label: &str, shape: Vec<usize>, dtype: DType) -> Self {
+        let numel: usize = shape.iter().product();
+        let size_bytes = (numel * dtype.byte_size()).max(4) as u64;
+        let buffer = ctx.create_storage_buffer(label, size_bytes);
+        Self {
+            buf: PooledBuffer::unpooled(buffer, size_bytes),
+            shape,
+            dtype,
+        }
+    }
+
+    pub fn from_f32_slice(
+        ctx: &GpuContext,
+        label: &str,
+        shape: Vec<usize>,
+        data: &[f32],
+    ) -> Result<Self> {
+        let numel: usize = shape.iter().product();
+        if numel != data.len() {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "shape {shape:?} has {numel} elements, got {}",
+                data.len()
+            )));
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        let buffer = ctx.create_storage_buffer_init(label, bytes);
+        let size_bytes = bytes.len().max(4) as u64;
+        Ok(Self {
+            buf: PooledBuffer::unpooled(buffer, size_bytes),
+            shape,
+            dtype: DType::F32,
+        })
+    }
+
+    pub fn from_u32_slice(
+        ctx: &GpuContext,
+        label: &str,
+        shape: Vec<usize>,
+        data: &[u32],
+    ) -> Result<Self> {
+        let numel: usize = shape.iter().product();
+        if numel != data.len() {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "shape {shape:?} has {numel} elements, got {}",
+                data.len()
+            )));
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        let buffer = ctx.create_storage_buffer_init(label, bytes);
+        let size_bytes = bytes.len().max(4) as u64;
+        Ok(Self {
+            buf: PooledBuffer::unpooled(buffer, size_bytes),
+            shape,
+            dtype: DType::U32,
+        })
+    }
+
+    pub fn buffer(&self) -> &wgpu::Buffer {
+        self.buf.raw()
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    pub fn byte_size(&self) -> u64 {
+        (self.numel() * self.dtype.byte_size()) as u64
+    }
+
+    pub fn reshape(&self, new_shape: Vec<usize>) -> Result<Self> {
+        let new_numel: usize = new_shape.iter().product();
+        if new_numel != self.numel() {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "cannot reshape {:?} ({}) to {new_shape:?} ({new_numel})",
+                self.shape,
+                self.numel()
+            )));
+        }
+        Ok(Self {
+            buf: Arc::clone(&self.buf),
+            shape: new_shape,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Copy tensor contents back to host asynchronously (`f32`).
+    pub async fn to_vec_f32_async(&self, ctx: &GpuContext) -> Result<Vec<f32>> {
+        if self.dtype != DType::F32 {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "expected F32 tensor, got {:?}",
+                self.dtype
+            )));
+        }
+        let numel = self.numel();
+        if numel == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_len = self.byte_size();
+        let staging = ctx.create_staging_read_buffer("tensor-readback", byte_len);
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tensor-readback-enc"),
+            });
+        encoder.copy_buffer_to_buffer(self.buffer(), 0, &staging, 0, byte_len);
+        ctx.queue.submit([encoder.finish()]);
+        ctx.read_staging_f32_async(&staging, numel).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn to_vec_f32_blocking(&self, ctx: &GpuContext) -> Result<Vec<f32>> {
+        pollster::block_on(self.to_vec_f32_async(ctx))
+    }
+}
+
+/// One row-contiguous storage buffer chunk of a weight `Matrix`.
+#[derive(Clone)]
+pub struct MatrixChunk {
+    pub buffer: Arc<wgpu::Buffer>,
+    pub row_start: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// 2D weight matrix `[rows, cols]` automatically row-sharded to fit under
+/// `max_storage_buffer_binding_size` on both native and browser WebGPU.
+#[derive(Clone)]
+pub struct Matrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub dtype: WeightDtype,
+    pub chunks: Vec<MatrixChunk>,
+}
+
+impl Matrix {
+    pub fn from_f32(
+        ctx: &GpuContext,
+        label: &str,
+        rows: usize,
+        cols: usize,
+        data: &[f32],
+    ) -> Result<Self> {
+        if rows * cols != data.len() {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "matrix {label} shape [{rows}, {cols}] expects {}, got {}",
+                rows * cols,
+                data.len()
+            )));
+        }
+        let max_binding = ctx.limits.max_storage_buffer_binding_size as usize;
+        let row_bytes = cols * std::mem::size_of::<f32>();
+        let max_rows_per_chunk = (max_binding / row_bytes.max(1)).max(1);
+        // Align chunk row counts to a multiple of 16 when sharding (for tiled GEMM cleanliness)
+        let chunk_rows = if max_rows_per_chunk >= rows {
+            rows
+        } else {
+            (max_rows_per_chunk / 16).max(1) * 16
+        };
+
+        let mut chunks = Vec::new();
+        let mut row_start = 0;
+        while row_start < rows {
+            let count = (rows - row_start).min(chunk_rows);
+            let slice = &data[row_start * cols..(row_start + count) * cols];
+            let chunk_label = if chunks.is_empty() && count == rows {
+                label.to_owned()
+            } else {
+                format!("{label}#chunk{}", chunks.len())
+            };
+            let buffer = Arc::new(
+                ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)),
+            );
+            chunks.push(MatrixChunk {
+                buffer,
+                row_start,
+                rows: count,
+                cols,
+            });
+            row_start += count;
+        }
+
+        Ok(Self {
+            rows,
+            cols,
+            dtype: WeightDtype::F32,
+            chunks,
+        })
+    }
+}
