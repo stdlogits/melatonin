@@ -20,7 +20,7 @@ fi
 cargo build -p melatonin-wasm --target wasm32-unknown-unknown --release
 rm -rf "$ROOT/dist"
 mkdir -p "$ROOT/dist/wasm"
-"$WASM_BINDGEN" --target web --out-dir "$ROOT/dist/wasm" \
+"$WASM_BINDGEN" --target web --remove-producers-section --out-dir "$ROOT/dist/wasm" \
   "$ROOT/target/wasm32-unknown-unknown/release/melatonin_wasm.wasm"
 rm -f "$ROOT/dist/wasm/.gitignore" "$ROOT/dist/wasm/package.json"
 
