@@ -1,0 +1,1558 @@
+//! Phase C2 generic interpretability ops:
+//! - R-lens / logit-lens reads (sharded GPU logsumexp + top-k + probe token probabilities)
+//! - S-lens footprint reads (sharded embedding projection + masking + GPU top-k)
+//! - SAE encode (ReLU / JumpReLU, dense or GPU top-k) and decode
+//! - Unit activity reducers (`act_top` per `+` / `-` pole with caller-supplied scales)
+//! - Static weight matrix row/column reads (F32 & packed F16, exact dequantized values)
+//! - GPU sampling (temperature, top-k, top-p, entropy, logprob, top-k alternatives)
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::device::{GpuContext, UniformArena};
+use crate::error::{MelatoninError, Result};
+use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
+use crate::ops::shaders_c::{
+    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_WGSL,
+    SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
+};
+use crate::ops::{dispatch_2d, dispatch_rows, Ops};
+use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VocabBlockUniforms {
+    n_rows: u32,
+    cols: u32,
+    k: u32,
+    n_blocks: u32,
+    block_cols: u32,
+    col_offset: u32,
+    inv_temp: f32,
+    grid_x: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VocabGatherUniforms {
+    n_rows: u32,
+    cols: u32,
+    n_probes: u32,
+    col_offset: u32,
+    inv_temp: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FootprintAffineUniforms {
+    n_rows: u32,
+    cols: u32,
+    col_offset: u32,
+    n_masked: u32,
+    scale_e: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SaeActUniforms {
+    n_rows: u32,
+    n_features: u32,
+    mode: u32,
+    has_max_act: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BiasShiftUniforms {
+    n_rows: u32,
+    dim: u32,
+    sign: f32,
+    _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TopUnitsUniforms {
+    n_rows: u32,
+    n_units: u32,
+    k: u32,
+    has_neg_scale: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MatrixGatherRowsUniforms {
+    n_ids: u32,
+    cols: u32,
+    row_start: u32,
+    chunk_rows: u32,
+    is_f16: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MatrixGatherColsUniforms {
+    n_ids: u32,
+    cols: u32,
+    total_rows: u32,
+    row_start: u32,
+    chunk_rows: u32,
+    is_f16: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+/// Output of a GPU R-lens or logit-lens read across `N` rows.
+#[derive(Debug, Clone)]
+pub struct LensReadResult {
+    pub n_rows: usize,
+    pub top_k: usize,
+    /// Flattened `[n_rows, top_k]` token IDs ranked by probability descending (tie-break: id ascending).
+    pub top_ids: Vec<u32>,
+    /// Flattened `[n_rows, top_k]` exact softmax probabilities over the full vocabulary.
+    pub top_probs: Vec<f32>,
+    /// Flattened `[n_rows, probe_token_ids.len()]` exact probabilities for requested token IDs.
+    pub probe_probs: Vec<f32>,
+    /// Exact full-vocabulary `logsumexp` per row (`[n_rows]`).
+    pub logsumexp: Vec<f32>,
+}
+
+/// Output of a GPU S-lens footprint read across `N` rows.
+#[derive(Debug, Clone)]
+pub struct FootprintReadResult {
+    pub n_rows: usize,
+    pub top_k: usize,
+    pub top_ids: Vec<u32>,
+    pub top_scores: Vec<f32>,
+    pub probe_scores: Vec<f32>,
+}
+
+/// GPU-resident Sparse Autoencoder weights (supports both ReLU and JumpReLU, optional `b_dec` centering
+/// and `max_act` normalization).
+pub struct SaeWeights {
+    pub w_enc: Matrix,             // [n_features, d_model]
+    pub b_enc: Tensor,             // [n_features]
+    pub w_dec: Matrix,             // [d_model, n_features]
+    pub b_dec: Option<Tensor>,     // [d_model]
+    pub threshold: Option<Tensor>, // [n_features] (if Some -> JumpReLU, else ReLU)
+    pub max_act: Option<Tensor>,   // [n_features]
+    pub subtract_b_dec: bool,
+}
+
+impl SaeWeights {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_f32(
+        ctx: &GpuContext,
+        d_model: usize,
+        n_features: usize,
+        w_enc: &[f32],
+        b_enc: &[f32],
+        w_dec: &[f32],
+        b_dec: Option<&[f32]>,
+        threshold: Option<&[f32]>,
+        max_act: Option<&[f32]>,
+        subtract_b_dec: bool,
+    ) -> Result<Self> {
+        let w_enc_m = Matrix::from_f32(ctx, "sae-w-enc", n_features, d_model, w_enc)?;
+        let b_enc_t = Tensor::from_f32_slice(ctx, "sae-b-enc", vec![n_features], b_enc)?;
+        let w_dec_m = Matrix::from_f32(ctx, "sae-w-dec", d_model, n_features, w_dec)?;
+        let b_dec_t = match b_dec {
+            Some(v) => Some(Tensor::from_f32_slice(ctx, "sae-b-dec", vec![d_model], v)?),
+            None => None,
+        };
+        let threshold_t = match threshold {
+            Some(v) => Some(Tensor::from_f32_slice(ctx, "sae-thresh", vec![n_features], v)?),
+            None => None,
+        };
+        let max_act_t = match max_act {
+            Some(v) => Some(Tensor::from_f32_slice(ctx, "sae-max-act", vec![n_features], v)?),
+            None => None,
+        };
+        Ok(Self {
+            w_enc: w_enc_m,
+            b_enc: b_enc_t,
+            w_dec: w_dec_m,
+            b_dec: b_dec_t,
+            threshold: threshold_t,
+            max_act: max_act_t,
+            subtract_b_dec,
+        })
+    }
+
+    pub fn d_model(&self) -> usize {
+        self.w_enc.cols
+    }
+
+    pub fn n_features(&self) -> usize {
+        self.w_enc.rows
+    }
+}
+
+/// Sparse top-k output from `sae_encode_topk`.
+#[derive(Debug, Clone)]
+pub struct SaeTopKResult {
+    pub n_rows: usize,
+    pub top_k: usize,
+    pub ids: Vec<u32>,
+    pub acts: Vec<f32>,
+}
+
+/// Output of per-position unit activity reduction (`act_top` per `+` and `-` pole).
+#[derive(Debug, Clone)]
+pub struct TopUnitsResult {
+    pub n_rows: usize,
+    pub top_k: usize,
+    /// `[n_rows, top_k]` unit IDs for `+` pole.
+    pub pos_ids: Vec<u32>,
+    /// `[n_rows, top_k]` scale-normalized scores (`act / scale_pos`) for `+` pole.
+    pub pos_scores: Vec<f32>,
+    /// `[n_rows, top_k]` raw activations for `+` pole.
+    pub pos_raw: Vec<f32>,
+    /// `[n_rows, top_k]` unit IDs for `-` pole.
+    pub neg_ids: Vec<u32>,
+    /// `[n_rows, top_k]` scale-normalized scores (`-act / scale_neg`) for `-` pole.
+    pub neg_scores: Vec<f32>,
+    /// `[n_rows, top_k]` raw activations for `-` pole.
+    pub neg_raw: Vec<f32>,
+}
+
+/// Parameters for GPU sampling (`temperature`, `top_k`, `top_p`, deterministic seed).
+#[derive(Debug, Clone, Copy)]
+pub struct SampleParams {
+    /// `<= 0.0` selects deterministic greedy argmax.
+    pub temperature: f32,
+    /// Keep top-k candidates (`0` = full candidate pool up to GPU block cap).
+    pub top_k: usize,
+    /// Nucleus probability threshold in `(0, 1]` (`1.0` disables nucleus truncation).
+    pub top_p: f32,
+    /// Deterministic RNG seed (mixed via murmur3 finalizer).
+    pub seed: u64,
+    /// Number of top-k alternatives (from the raw T=1 distribution) to return alongside the draw.
+    pub return_top_k: usize,
+}
+
+impl Default for SampleParams {
+    fn default() -> Self {
+        Self {
+            temperature: 1.0,
+            top_k: 64,
+            top_p: 1.0,
+            seed: 0,
+            return_top_k: 8,
+        }
+    }
+}
+
+/// Output of one GPU sampling step.
+#[derive(Debug, Clone)]
+pub struct SampleResult {
+    pub token_id: u32,
+    /// Log-probability of `token_id` under the sampler distribution (after temperature).
+    pub logprob: f32,
+    /// Exact full-vocabulary Shannon entropy (nats) under the temperature-scaled distribution.
+    pub entropy: f32,
+    /// Top-k alternative token IDs (ordered by probability descending, id ascending).
+    pub top_ids: Vec<u32>,
+    /// Exact probabilities of `top_ids` under the temperature-scaled distribution.
+    pub top_probs: Vec<f32>,
+}
+
+/// Compact per-shard GPU reduction outputs pulled back to host for merging.
+struct ShardReduction {
+    stats: Vec<f32>,
+    top_vals: Vec<f32>,
+    top_ids: Vec<u32>,
+    probes: Vec<f32>,
+    k_blk: usize,
+}
+
+/// Summary stats + top-k candidates merged across all GPU blocks & vocab shards for `n_rows`.
+struct MergedVocabReduction {
+    lse: Vec<f32>,
+    entropy: Vec<f32>,
+    top_ids: Vec<u32>,
+    top_vals: Vec<f32>,
+    probe_vals: Vec<f32>,
+}
+
+fn murmur3_f32(seed: u64) -> f32 {
+    let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^= x >> 33;
+    // Uniform float in [0, 1)
+    ((x >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+impl Ops {
+    /// Add or subtract a 1D vector `bias [dim]` across all leading rows of `x [..., dim]`.
+    pub fn bias_shift(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        x: &Tensor,
+        bias: &Tensor,
+        sign: f32,
+    ) -> Result<Tensor> {
+        let shape = x.shape();
+        let dim = *shape.last().unwrap_or(&0);
+        if bias.numel() != dim {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "bias_shift dim mismatch: x last dim {dim}, bias len {}",
+                bias.numel()
+            )));
+        }
+        let n_rows = x.numel() / dim.max(1);
+        let out = self.alloc_tensor("bias-shift", shape.to_vec(), DType::F32);
+        let (wx, wy) = dispatch_2d(x.numel(), 256);
+        if wx == 0 {
+            return Ok(out);
+        }
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, false),
+        ];
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("bias-shift", BIAS_SHIFT_WGSL, "main", &entries);
+        let u = BiasShiftUniforms {
+            n_rows: n_rows as u32,
+            dim: dim as u32,
+            sign,
+            _pad0: 0,
+        };
+        let (uc, uo) = uniforms.push(&u);
+        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bias-shift"),
+            layout: &cached.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.binding(uc),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: x.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: bias.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: out.buffer().as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("bias-shift"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&cached.pipeline);
+        pass.set_bind_group(0, &bg, &[uo]);
+        pass.dispatch_workgroups(wx, wy, 1);
+        Ok(out)
+    }
+
+    /// Run GPU blockwise `(max, sum_exp, sum_x_exp)` + top-k + optional probe gathers on one
+    /// `[n_rows, cols]` score matrix starting at global column `col_offset`.
+    #[allow(clippy::too_many_arguments)]
+    async fn reduce_vocab_shard_async(
+        &self,
+        scores: &Tensor,
+        n_rows: usize,
+        cols: usize,
+        col_offset: usize,
+        k_block: usize,
+        inv_temp: f32,
+        probe_buf: Option<&Tensor>,
+        n_probes: usize,
+    ) -> Result<ShardReduction> {
+        let block_cols = 2048usize;
+        let n_blocks = cols.div_ceil(block_cols).max(1);
+        let k_clamped = k_block.clamp(1, 256).min(cols);
+
+        let block_stats = self.alloc_tensor("vb-stats", vec![n_rows * n_blocks * 4], DType::F32);
+        let top_vals = self.alloc_tensor("vb-tvals", vec![n_rows * n_blocks * k_clamped], DType::F32);
+        let top_ids = self.alloc_tensor("vb-tids", vec![n_rows * n_blocks * k_clamped], DType::U32);
+        let probe_out = if n_probes > 0 {
+            Some(Tensor::from_f32_slice(
+                &self.ctx,
+                "vb-probes",
+                vec![n_rows * n_probes],
+                &vec![f32::NEG_INFINITY; n_rows * n_probes],
+            )?)
+        } else {
+            None
+        };
+
+        let mut uniforms = self.new_uniform_arena();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vocab-shard-reduce"),
+            });
+
+        {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, false),
+                bgl_storage(3, false),
+                bgl_storage(4, false),
+            ];
+            let cached = self.kernels.get_or_compile_with_layout(
+                "vocab-block-stats-topk",
+                VOCAB_BLOCK_STATS_TOPK_WGSL,
+                "main",
+                &entries,
+            );
+            let (wx, wy, grid_x) = dispatch_rows(n_rows * n_blocks);
+            let u = VocabBlockUniforms {
+                n_rows: n_rows as u32,
+                cols: cols as u32,
+                k: k_clamped as u32,
+                n_blocks: n_blocks as u32,
+                block_cols: block_cols as u32,
+                col_offset: col_offset as u32,
+                inv_temp,
+                grid_x,
+            };
+            let (uc, uo) = uniforms.push(&u);
+            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vocab-block-stats-topk"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: scores.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: block_stats.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: top_vals.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: top_ids.buffer().as_entire_binding(),
+                    },
+                ],
+            });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vocab-block-stats-topk"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&cached.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+
+        if let (Some(pbuf), Some(pout)) = (probe_buf, &probe_out) {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+            ];
+            let cached = self.kernels.get_or_compile_with_layout(
+                "vocab-gather-cols",
+                VOCAB_GATHER_COLS_WGSL,
+                "main",
+                &entries,
+            );
+            let (wx, wy) = dispatch_2d(n_rows * n_probes, 256);
+            let u = VocabGatherUniforms {
+                n_rows: n_rows as u32,
+                cols: cols as u32,
+                n_probes: n_probes as u32,
+                col_offset: col_offset as u32,
+                inv_temp,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let (uc, uo) = uniforms.push(&u);
+            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vocab-gather-cols"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: scores.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: pbuf.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: pout.buffer().as_entire_binding(),
+                    },
+                ],
+            });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vocab-gather-cols"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&cached.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+
+        // Copy compact reduction outputs into staging buffers and read back once
+        let st_stats = self
+            .ctx
+            .create_staging_read_buffer("vb-stats-stg", block_stats.byte_size());
+        let st_vals = self
+            .ctx
+            .create_staging_read_buffer("vb-vals-stg", top_vals.byte_size());
+        let st_ids = self
+            .ctx
+            .create_staging_read_buffer("vb-ids-stg", top_ids.byte_size());
+        enc.copy_buffer_to_buffer(block_stats.buffer(), 0, &st_stats, 0, block_stats.byte_size());
+        enc.copy_buffer_to_buffer(top_vals.buffer(), 0, &st_vals, 0, top_vals.byte_size());
+        enc.copy_buffer_to_buffer(top_ids.buffer(), 0, &st_ids, 0, top_ids.byte_size());
+
+        let st_probes = if let Some(pout) = &probe_out {
+            let s = self
+                .ctx
+                .create_staging_read_buffer("vb-probes-stg", pout.byte_size());
+            enc.copy_buffer_to_buffer(pout.buffer(), 0, &s, 0, pout.byte_size());
+            Some(s)
+        } else {
+            None
+        };
+
+        uniforms.upload();
+        self.ctx.queue.submit([enc.finish()]);
+
+        let stats_vec = self
+            .ctx
+            .read_staging_f32_async(&st_stats, block_stats.numel())
+            .await?;
+        let vals_vec = self
+            .ctx
+            .read_staging_f32_async(&st_vals, top_vals.numel())
+            .await?;
+        let ids_vec = self
+            .ctx
+            .read_staging_u32_async(&st_ids, top_ids.numel())
+            .await?;
+        let probes_vec = if let Some(s) = &st_probes {
+            self.ctx.read_staging_f32_async(s, n_rows * n_probes).await?
+        } else {
+            Vec::new()
+        };
+
+        Ok(ShardReduction {
+            stats: stats_vec,
+            top_vals: vals_vec,
+            top_ids: ids_vec,
+            probes: probes_vec,
+            k_blk: k_clamped,
+        })
+    }
+
+    /// Merge blockwise stats and top-k candidates across shards for `n_rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_vocab_reductions(
+        n_rows: usize,
+        top_k: usize,
+        n_probes: usize,
+        shard_outputs: &[ShardReduction],
+    ) -> MergedVocabReduction {
+        let mut lse = vec![0.0f32; n_rows];
+        let mut entropy = vec![0.0f32; n_rows];
+        let mut top_ids = Vec::with_capacity(n_rows * top_k);
+        let mut top_vals = Vec::with_capacity(n_rows * top_k);
+        let mut probe_vals = vec![f32::NEG_INFINITY; n_rows * n_probes];
+
+        for row in 0..n_rows {
+            // 1. Exact global max across all blocks & shards
+            let mut g_max = f64::NEG_INFINITY;
+            for sh in shard_outputs {
+                let n_blocks = (sh.stats.len() / 4) / n_rows;
+                for b in 0..n_blocks {
+                    let m = sh.stats[(row * n_blocks + b) * 4] as f64;
+                    if m > g_max {
+                        g_max = m;
+                    }
+                }
+            }
+
+            // 2. Exact global sum_exp and sum_x_exp -> logsumexp & Shannon entropy
+            let mut sum_e = 0.0f64;
+            let mut sum_xe = 0.0f64;
+            let mut candidates: Vec<(f32, u32)> = Vec::new();
+            for sh in shard_outputs {
+                let n_blocks = (sh.stats.len() / 4) / n_rows;
+                for b in 0..n_blocks {
+                    let base = (row * n_blocks + b) * 4;
+                    let bm = sh.stats[base] as f64;
+                    let se = sh.stats[base + 1] as f64;
+                    let sxe = sh.stats[base + 2] as f64;
+                    if bm.is_finite() && se > 0.0 {
+                        let scale = (bm - g_max).exp();
+                        sum_e += se * scale;
+                        sum_xe += sxe * scale;
+                    }
+                    let tbase = (row * n_blocks + b) * sh.k_blk;
+                    for r in 0..sh.k_blk {
+                        let id = sh.top_ids[tbase + r];
+                        if id != u32::MAX {
+                            candidates.push((sh.top_vals[tbase + r], id));
+                        }
+                    }
+                }
+                for p in 0..n_probes {
+                    let pv = sh.probes[row * n_probes + p];
+                    if pv > probe_vals[row * n_probes + p] {
+                        probe_vals[row * n_probes + p] = pv;
+                    }
+                }
+            }
+
+            let row_lse = if sum_e > 0.0 {
+                g_max + sum_e.ln()
+            } else {
+                0.0
+            };
+            let row_ent = if sum_e > 0.0 {
+                (row_lse - sum_xe / sum_e).max(0.0)
+            } else {
+                0.0
+            };
+            lse[row] = row_lse as f32;
+            entropy[row] = row_ent as f32;
+
+            // Exact sort: value descending, token id ascending on ties
+            candidates.sort_by(|a, b| {
+                b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+            });
+            for i in 0..top_k {
+                if let Some(&(v, id)) = candidates.get(i) {
+                    top_vals.push(v);
+                    top_ids.push(id);
+                } else {
+                    top_vals.push(f32::NEG_INFINITY);
+                    top_ids.push(0);
+                }
+            }
+        }
+
+        MergedVocabReduction {
+            lse,
+            entropy,
+            top_ids,
+            top_vals,
+            probe_vals,
+        }
+    }
+
+    /// Sharded GPU lens read: applies `lm_head` shard-by-shard (+ optional softcap), reduces
+    /// `logsumexp` + top-k + `probe_token_ids` on GPU, and merges exact probabilities without
+    /// pulling `[n_rows, vocab_size]` to the host.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn vocab_lens_read_async(
+        &self,
+        normed_vectors: &Tensor,
+        lm_head: &Matrix,
+        final_softcap: Option<f32>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<LensReadResult> {
+        let shape = normed_vectors.shape();
+        if shape.len() != 2 {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "vocab_lens_read expects 2D [N, d_model], got {shape:?}"
+            )));
+        }
+        let n_rows = shape[0];
+        let k_req = top_k.clamp(1, lm_head.rows);
+        let k_per_blk = k_req.min(256);
+
+        let probe_buf = if !probe_token_ids.is_empty() {
+            Some(Tensor::from_u32_slice(
+                &self.ctx,
+                "lens-probes",
+                vec![probe_token_ids.len()],
+                probe_token_ids,
+            )?)
+        } else {
+            None
+        };
+
+        let mut shard_outputs = Vec::with_capacity(lm_head.chunks.len());
+        for chunk in &lm_head.chunks {
+            let shard_mat = Matrix {
+                rows: chunk.rows,
+                cols: chunk.cols,
+                dtype: lm_head.dtype,
+                chunks: vec![crate::tensor::MatrixChunk {
+                    buffer: std::sync::Arc::clone(&chunk.buffer),
+                    row_start: 0,
+                    rows: chunk.rows,
+                    cols: chunk.cols,
+                }],
+            };
+            let mut uniforms = self.new_uniform_arena();
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("lens-shard-matmul"),
+                });
+            let mut shard_logits =
+                self.linear(&mut enc, &mut uniforms, normed_vectors, &shard_mat, None)?;
+            if let Some(cap) = final_softcap {
+                shard_logits = self.softcap(&mut enc, &mut uniforms, &shard_logits, cap)?;
+            }
+            uniforms.upload();
+            self.ctx.queue.submit([enc.finish()]);
+
+            let reduced = self
+                .reduce_vocab_shard_async(
+                    &shard_logits,
+                    n_rows,
+                    chunk.rows,
+                    chunk.row_start,
+                    k_per_blk,
+                    1.0,
+                    probe_buf.as_ref(),
+                    probe_token_ids.len(),
+                )
+                .await?;
+            shard_outputs.push(reduced);
+        }
+
+        let merged =
+            Self::merge_vocab_reductions(n_rows, k_req, probe_token_ids.len(), &shard_outputs);
+        let mut top_probs = Vec::with_capacity(n_rows * k_req);
+        let mut probe_probs = Vec::with_capacity(n_rows * probe_token_ids.len());
+        for r in 0..n_rows {
+            let lse = merged.lse[r];
+            for i in 0..k_req {
+                top_probs.push((merged.top_vals[r * k_req + i] - lse).exp());
+            }
+            for p in 0..probe_token_ids.len() {
+                probe_probs.push((merged.probe_vals[r * probe_token_ids.len() + p] - lse).exp());
+            }
+        }
+
+        Ok(LensReadResult {
+            n_rows,
+            top_k: k_req,
+            top_ids: merged.top_ids,
+            top_probs,
+            probe_probs,
+            logsumexp: merged.lse,
+        })
+    }
+
+    /// Sharded GPU S-lens footprint read:
+    /// `z_L(v) = (embed_scale * (u · E[v]) - u · mean_E) / sqrt(max(var_u, 1e-30))`
+    /// with masked token IDs set to `-inf` and top-k reduced on GPU per vocab shard.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn s_lens_footprint_async(
+        &self,
+        u_vectors: &Tensor,
+        u_dot_mean: &[f32],
+        inv_denom: &[f32],
+        embed_tokens: &Matrix,
+        embed_scale: f32,
+        mask_ids: &[u32],
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<FootprintReadResult> {
+        let shape = u_vectors.shape();
+        if shape.len() != 2 {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "s_lens_footprint expects 2D [N, d_model], got {shape:?}"
+            )));
+        }
+        let n_rows = shape[0];
+        let k_req = top_k.clamp(1, embed_tokens.rows);
+        let k_per_blk = k_req.min(256);
+
+        let u_dot_mean_t = Tensor::from_f32_slice(&self.ctx, "sl-udm", vec![n_rows], u_dot_mean)?;
+        let inv_denom_t = Tensor::from_f32_slice(&self.ctx, "sl-invd", vec![n_rows], inv_denom)?;
+        let mask_t = if !mask_ids.is_empty() {
+            Some(Tensor::from_u32_slice(&self.ctx, "sl-mask", vec![mask_ids.len()], mask_ids)?)
+        } else {
+            None
+        };
+        let probe_buf = if !probe_token_ids.is_empty() {
+            Some(Tensor::from_u32_slice(
+                &self.ctx,
+                "sl-probes",
+                vec![probe_token_ids.len()],
+                probe_token_ids,
+            )?)
+        } else {
+            None
+        };
+
+        let mut shard_outputs = Vec::with_capacity(embed_tokens.chunks.len());
+        for chunk in &embed_tokens.chunks {
+            let shard_mat = Matrix {
+                rows: chunk.rows,
+                cols: chunk.cols,
+                dtype: embed_tokens.dtype,
+                chunks: vec![crate::tensor::MatrixChunk {
+                    buffer: std::sync::Arc::clone(&chunk.buffer),
+                    row_start: 0,
+                    rows: chunk.rows,
+                    cols: chunk.cols,
+                }],
+            };
+            let mut uniforms = self.new_uniform_arena();
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("slens-shard"),
+                });
+            let shard_scores =
+                self.linear(&mut enc, &mut uniforms, u_vectors, &shard_mat, None)?;
+
+            // Apply (scale_e * dot - u_dot_mean) * inv_denom and mask excluded IDs in-place
+            {
+                let entries = [
+                    bgl_uniform_dynamic(0),
+                    bgl_storage(1, false),
+                    bgl_storage(2, true),
+                    bgl_storage(3, true),
+                    bgl_storage(4, true),
+                ];
+                let cached = self.kernels.get_or_compile_with_layout(
+                    "footprint-affine",
+                    FOOTPRINT_AFFINE_WGSL,
+                    "main",
+                    &entries,
+                );
+                let u = FootprintAffineUniforms {
+                    n_rows: n_rows as u32,
+                    cols: chunk.rows as u32,
+                    col_offset: chunk.row_start as u32,
+                    n_masked: mask_ids.len() as u32,
+                    scale_e: embed_scale,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let (uc, uo) = uniforms.push(&u);
+                let mask_buf = mask_t
+                    .as_ref()
+                    .map(|t| t.buffer())
+                    .unwrap_or(&self.ctx.dummy_storage);
+                let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("footprint-affine"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: shard_scores.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: u_dot_mean_t.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: inv_denom_t.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: mask_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                let (wx, wy) = dispatch_2d(n_rows * chunk.rows, 256);
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("footprint-affine"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&cached.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(wx, wy, 1);
+            }
+
+            uniforms.upload();
+            self.ctx.queue.submit([enc.finish()]);
+
+            let reduced = self
+                .reduce_vocab_shard_async(
+                    &shard_scores,
+                    n_rows,
+                    chunk.rows,
+                    chunk.row_start,
+                    k_per_blk,
+                    1.0,
+                    probe_buf.as_ref(),
+                    probe_token_ids.len(),
+                )
+                .await?;
+            shard_outputs.push(reduced);
+        }
+
+        let merged =
+            Self::merge_vocab_reductions(n_rows, k_req, probe_token_ids.len(), &shard_outputs);
+        Ok(FootprintReadResult {
+            n_rows,
+            top_k: k_req,
+            top_ids: merged.top_ids,
+            top_scores: merged.top_vals,
+            probe_scores: merged.probe_vals,
+        })
+    }
+
+    /// Encode site activations `[..., d_model]` into dense SAE feature activations `[..., F]`.
+    pub fn sae_encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        x: &Tensor,
+        sae: &SaeWeights,
+    ) -> Result<Tensor> {
+        let shifted = if sae.subtract_b_dec
+            && let Some(b_dec) = &sae.b_dec
+        {
+            self.bias_shift(encoder, uniforms, x, b_dec, -1.0)?
+        } else {
+            x.clone()
+        };
+        let acts = self.linear(encoder, uniforms, &shifted, &sae.w_enc, Some(&sae.b_enc))?;
+        let n_features = sae.n_features();
+        let n_rows = acts.numel() / n_features.max(1);
+
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, false),
+            bgl_storage(2, true),
+            bgl_storage(3, true),
+        ];
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("sae-act", SAE_ACT_WGSL, "main", &entries);
+        let u = SaeActUniforms {
+            n_rows: n_rows as u32,
+            n_features: n_features as u32,
+            mode: u32::from(sae.threshold.is_some()),
+            has_max_act: u32::from(sae.max_act.is_some()),
+        };
+        let (uc, uo) = uniforms.push(&u);
+        let thresh_buf = sae
+            .threshold
+            .as_ref()
+            .map(|t| t.buffer())
+            .unwrap_or(&self.ctx.dummy_storage);
+        let max_buf = sae
+            .max_act
+            .as_ref()
+            .map(|t| t.buffer())
+            .unwrap_or(&self.ctx.dummy_storage);
+        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sae-act"),
+            layout: &cached.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.binding(uc),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: acts.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: thresh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: max_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let (wx, wy) = dispatch_2d(acts.numel(), 256);
+        if wx > 0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sae-act"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&cached.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+        Ok(acts)
+    }
+
+    /// Encode activations into top-k SAE features directly on GPU (returns only `[N, top_k]`).
+    pub async fn sae_encode_topk_async(
+        &self,
+        x: &Tensor,
+        sae: &SaeWeights,
+        top_k: usize,
+    ) -> Result<SaeTopKResult> {
+        let mut uniforms = self.new_uniform_arena();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sae-encode-topk"),
+            });
+        let acts = self.sae_encode(&mut enc, &mut uniforms, x, sae)?;
+        uniforms.upload();
+        self.ctx.queue.submit([enc.finish()]);
+
+        let n_features = sae.n_features();
+        let n_rows = acts.numel() / n_features.max(1);
+        let k_req = top_k.clamp(1, n_features);
+        let reduced = self
+            .reduce_vocab_shard_async(&acts, n_rows, n_features, 0, k_req.min(256), 1.0, None, 0)
+            .await?;
+        let merged = Self::merge_vocab_reductions(n_rows, k_req, 0, &[reduced]);
+        Ok(SaeTopKResult {
+            n_rows,
+            top_k: k_req,
+            ids: merged.top_ids,
+            acts: merged.top_vals,
+        })
+    }
+
+    /// Decode SAE feature activations `[..., F]` back to `[..., d_model]`.
+    pub fn sae_decode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        acts: &Tensor,
+        sae: &SaeWeights,
+    ) -> Result<Tensor> {
+        self.linear(encoder, uniforms, acts, &sae.w_dec, sae.b_dec.as_ref())
+    }
+
+    /// Per-position unit activity reducer (neuron-lens `act_top` per `+` and `-` pole).
+    pub async fn top_units_async(
+        &self,
+        acts: &Tensor,
+        scale_pos: &[f32],
+        scale_neg: Option<&[f32]>,
+        top_k: usize,
+    ) -> Result<TopUnitsResult> {
+        let shape = acts.shape();
+        if shape.is_empty() {
+            return Err(MelatoninError::ShapeMismatch("top_units expects rank >= 1".into()));
+        }
+        let n_units = *shape.last().unwrap();
+        let n_rows = acts.numel() / n_units.max(1);
+        if scale_pos.len() != n_units {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "scale_pos len {} != n_units {n_units}",
+                scale_pos.len()
+            )));
+        }
+        if let Some(sn) = scale_neg
+            && sn.len() != n_units
+        {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "scale_neg len {} != n_units {n_units}",
+                sn.len()
+            )));
+        }
+        let k = top_k.clamp(1, 64.min(n_units));
+
+        let sp_t = Tensor::from_f32_slice(&self.ctx, "tu-sp", vec![n_units], scale_pos)?;
+        let sn_t = match scale_neg {
+            Some(sn) => Some(Tensor::from_f32_slice(&self.ctx, "tu-sn", vec![n_units], sn)?),
+            None => None,
+        };
+        let out_ids = self.alloc_tensor("tu-ids", vec![n_rows * 2 * k], DType::U32);
+        let out_scores = self.alloc_tensor("tu-scores", vec![n_rows * 2 * k], DType::F32);
+        let out_raw = self.alloc_tensor("tu-raw", vec![n_rows * 2 * k], DType::F32);
+
+        let mut uniforms = self.new_uniform_arena();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("top-units"),
+            });
+
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, true),
+            bgl_storage(4, false),
+            bgl_storage(5, false),
+            bgl_storage(6, false),
+        ];
+        let cached = self.kernels.get_or_compile_with_layout(
+            "top-units-pole",
+            TOP_UNITS_POLE_WGSL,
+            "main",
+            &entries,
+        );
+        let (wx, wy, grid_x) = dispatch_rows(n_rows);
+        let u = TopUnitsUniforms {
+            n_rows: n_rows as u32,
+            n_units: n_units as u32,
+            k: k as u32,
+            has_neg_scale: u32::from(sn_t.is_some()),
+            grid_x,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let (uc, uo) = uniforms.push(&u);
+        let sn_buf = sn_t
+            .as_ref()
+            .map(|t| t.buffer())
+            .unwrap_or(&self.ctx.dummy_storage);
+        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("top-units-pole"),
+            layout: &cached.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.binding(uc),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: acts.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: sp_t.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: sn_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: out_ids.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: out_scores.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: out_raw.buffer().as_entire_binding(),
+                },
+            ],
+        });
+        if wx > 0 {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("top-units-pole"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&cached.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+
+        let st_ids = self
+            .ctx
+            .create_staging_read_buffer("tu-ids-stg", out_ids.byte_size());
+        let st_scores = self
+            .ctx
+            .create_staging_read_buffer("tu-scores-stg", out_scores.byte_size());
+        let st_raw = self
+            .ctx
+            .create_staging_read_buffer("tu-raw-stg", out_raw.byte_size());
+        enc.copy_buffer_to_buffer(out_ids.buffer(), 0, &st_ids, 0, out_ids.byte_size());
+        enc.copy_buffer_to_buffer(out_scores.buffer(), 0, &st_scores, 0, out_scores.byte_size());
+        enc.copy_buffer_to_buffer(out_raw.buffer(), 0, &st_raw, 0, out_raw.byte_size());
+
+        uniforms.upload();
+        self.ctx.queue.submit([enc.finish()]);
+
+        let all_ids = self
+            .ctx
+            .read_staging_u32_async(&st_ids, out_ids.numel())
+            .await?;
+        let all_scores = self
+            .ctx
+            .read_staging_f32_async(&st_scores, out_scores.numel())
+            .await?;
+        let all_raw = self
+            .ctx
+            .read_staging_f32_async(&st_raw, out_raw.numel())
+            .await?;
+
+        let mut pos_ids = Vec::with_capacity(n_rows * k);
+        let mut pos_scores = Vec::with_capacity(n_rows * k);
+        let mut pos_raw = Vec::with_capacity(n_rows * k);
+        let mut neg_ids = Vec::with_capacity(n_rows * k);
+        let mut neg_scores = Vec::with_capacity(n_rows * k);
+        let mut neg_raw = Vec::with_capacity(n_rows * k);
+        for r in 0..n_rows {
+            let pb = (r * 2) * k;
+            let nb = (r * 2 + 1) * k;
+            pos_ids.extend_from_slice(&all_ids[pb..pb + k]);
+            pos_scores.extend_from_slice(&all_scores[pb..pb + k]);
+            pos_raw.extend_from_slice(&all_raw[pb..pb + k]);
+            neg_ids.extend_from_slice(&all_ids[nb..nb + k]);
+            neg_scores.extend_from_slice(&all_scores[nb..nb + k]);
+            neg_raw.extend_from_slice(&all_raw[nb..nb + k]);
+        }
+
+        Ok(TopUnitsResult {
+            n_rows,
+            top_k: k,
+            pos_ids,
+            pos_scores,
+            pos_raw,
+            neg_ids,
+            neg_scores,
+            neg_raw,
+        })
+    }
+
+    /// Gather rows `row_ids` from a resident (f32 or packed-f16, possibly row-sharded) GPU `Matrix`
+    /// into `[row_ids.len(), cols]` f32 (exact dequantized values).
+    pub async fn gather_matrix_rows_async(
+        &self,
+        matrix: &Matrix,
+        row_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        if row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &r in row_ids {
+            if (r as usize) >= matrix.rows {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "row index {r} out of range for matrix with {} rows",
+                    matrix.rows
+                )));
+            }
+        }
+        let ids_t = Tensor::from_u32_slice(&self.ctx, "mgr-ids", vec![row_ids.len()], row_ids)?;
+        let out = self.alloc_tensor("mgr-out", vec![row_ids.len(), matrix.cols], DType::F32);
+
+        let mut uniforms = self.new_uniform_arena();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("matrix-gather-rows"),
+            });
+
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, false),
+        ];
+        let cached = self.kernels.get_or_compile_with_layout(
+            "matrix-gather-rows",
+            MATRIX_GATHER_ROWS_WGSL,
+            "main",
+            &entries,
+        );
+        let (wx, wy) = dispatch_2d(row_ids.len() * matrix.cols, 256);
+        let is_f16 = u32::from(matrix.dtype == WeightDtype::F16);
+
+        for chunk in &matrix.chunks {
+            let u = MatrixGatherRowsUniforms {
+                n_ids: row_ids.len() as u32,
+                cols: matrix.cols as u32,
+                row_start: chunk.row_start as u32,
+                chunk_rows: chunk.rows as u32,
+                is_f16,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let (uc, uo) = uniforms.push(&u);
+            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("matrix-gather-rows"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: ids_t.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: chunk.buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("matrix-gather-rows"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&cached.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+
+        let staging = self
+            .ctx
+            .create_staging_read_buffer("mgr-stg", out.byte_size());
+        enc.copy_buffer_to_buffer(out.buffer(), 0, &staging, 0, out.byte_size());
+        uniforms.upload();
+        self.ctx.queue.submit([enc.finish()]);
+        self.ctx.read_staging_f32_async(&staging, out.numel()).await
+    }
+
+    /// Gather columns `col_ids` from a resident GPU `Matrix` `[rows, cols]` into
+    /// `[col_ids.len(), rows]` f32 (each column becomes a row of length `rows`).
+    pub async fn gather_matrix_cols_async(
+        &self,
+        matrix: &Matrix,
+        col_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        if col_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &c in col_ids {
+            if (c as usize) >= matrix.cols {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "col index {c} out of range for matrix with {} cols",
+                    matrix.cols
+                )));
+            }
+        }
+        let ids_t = Tensor::from_u32_slice(&self.ctx, "mgc-ids", vec![col_ids.len()], col_ids)?;
+        let out = self.alloc_tensor("mgc-out", vec![col_ids.len(), matrix.rows], DType::F32);
+
+        let mut uniforms = self.new_uniform_arena();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("matrix-gather-cols"),
+            });
+
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, false),
+        ];
+        let cached = self.kernels.get_or_compile_with_layout(
+            "matrix-gather-cols",
+            MATRIX_GATHER_COLS_WGSL,
+            "main",
+            &entries,
+        );
+        let is_f16 = u32::from(matrix.dtype == WeightDtype::F16);
+
+        for chunk in &matrix.chunks {
+            let (wx, wy) = dispatch_2d(col_ids.len() * chunk.rows, 256);
+            let u = MatrixGatherColsUniforms {
+                n_ids: col_ids.len() as u32,
+                cols: matrix.cols as u32,
+                total_rows: matrix.rows as u32,
+                row_start: chunk.row_start as u32,
+                chunk_rows: chunk.rows as u32,
+                is_f16,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let (uc, uo) = uniforms.push(&u);
+            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("matrix-gather-cols"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: ids_t.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: chunk.buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("matrix-gather-cols"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&cached.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+
+        let staging = self
+            .ctx
+            .create_staging_read_buffer("mgc-stg", out.byte_size());
+        enc.copy_buffer_to_buffer(out.buffer(), 0, &staging, 0, out.byte_size());
+        uniforms.upload();
+        self.ctx.queue.submit([enc.finish()]);
+        self.ctx.read_staging_f32_async(&staging, out.numel()).await
+    }
+
+    /// GPU-accelerated sampling from the last position of `logits [1, T, V]` (or `[1, V]`):
+    /// computes exact full-vocab logsumexp, entropy, and top-k candidates on GPU, applies
+    /// temperature, top-k, and top-p nucleus filtering, and draws deterministically from `seed`.
+    pub async fn sample_next_async(
+        &self,
+        logits: &Tensor,
+        params: SampleParams,
+    ) -> Result<SampleResult> {
+        let shape = logits.shape();
+        let vocab = *shape.last().ok_or_else(|| {
+            MelatoninError::ShapeMismatch("sample_next expects logits of rank >= 1".into())
+        })?;
+        let n_rows = logits.numel() / vocab.max(1);
+        if n_rows == 0 || vocab == 0 {
+            return Err(MelatoninError::ShapeMismatch("empty logits tensor".into()));
+        }
+
+        // Slice last row on GPU if n_rows > 1 so we only reduce 1 row
+        let last_row = if n_rows == 1 {
+            logits.reshape(vec![1, vocab])?
+        } else {
+            let row_bytes = (vocab * 4) as u64;
+            let src_off = ((n_rows - 1) as u64) * row_bytes;
+            let t = self.alloc_tensor("sample-last-row", vec![1, vocab], DType::F32);
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sample-slice-last"),
+                });
+            enc.copy_buffer_to_buffer(logits.buffer(), src_off, t.buffer(), 0, row_bytes);
+            self.ctx.queue.submit([enc.finish()]);
+            t
+        };
+
+        let greedy = params.temperature <= 0.0;
+        let inv_temp = if greedy { 1.0 } else { 1.0 / params.temperature };
+        let pool_k = if greedy {
+            params.return_top_k.max(1).min(vocab)
+        } else {
+            let want = if params.top_k == 0 { 256 } else { params.top_k };
+            want.max(params.return_top_k).clamp(1, vocab)
+        };
+        let k_per_blk = pool_k.min(256);
+
+        let reduced = self
+            .reduce_vocab_shard_async(&last_row, 1, vocab, 0, k_per_blk, inv_temp, None, 0)
+            .await?;
+        let merged = Self::merge_vocab_reductions(1, pool_k, 0, &[reduced]);
+        let lse = merged.lse[0];
+        let entropy = merged.entropy[0];
+
+        let ret_k = params.return_top_k.min(merged.top_ids.len());
+        let top_ids = merged.top_ids[..ret_k].to_vec();
+        let top_probs: Vec<f32> = merged.top_vals[..ret_k]
+            .iter()
+            .map(|&v| (v - lse).exp())
+            .collect();
+
+        if greedy {
+            let token_id = merged.top_ids[0];
+            let logprob = merged.top_vals[0] - lse;
+            return Ok(SampleResult {
+                token_id,
+                logprob,
+                entropy,
+                top_ids,
+                top_probs,
+            });
+        }
+
+        // Top-k + Top-p nucleus filtering over the sorted candidate pool
+        let active_k = if params.top_k == 0 {
+            merged.top_ids.len()
+        } else {
+            params.top_k.min(merged.top_ids.len())
+        };
+        let mut probs: Vec<f64> = merged.top_vals[..active_k]
+            .iter()
+            .map(|&v| ((v - lse) as f64).exp())
+            .collect();
+        let sum_all: f64 = probs.iter().sum();
+        if sum_all > 0.0 {
+            for p in &mut probs {
+                *p /= sum_all;
+            }
+        }
+        // Apply top-p nucleus cutoff (always keep at least 1 token)
+        let mut keep = active_k;
+        if params.top_p < 1.0 && params.top_p > 0.0 {
+            let mut cum = 0.0f64;
+            for (i, &p) in probs.iter().enumerate() {
+                cum += p;
+                if cum >= params.top_p as f64 {
+                    keep = i + 1;
+                    break;
+                }
+            }
+        }
+        let kept_sum: f64 = probs[..keep].iter().sum();
+        let u = murmur3_f32(params.seed) as f64 * kept_sum;
+        let mut acc = 0.0f64;
+        let mut chosen = keep - 1;
+        for (i, &p) in probs[..keep].iter().enumerate() {
+            acc += p;
+            if u < acc {
+                chosen = i;
+                break;
+            }
+        }
+        let token_id = merged.top_ids[chosen];
+        let logprob = merged.top_vals[chosen] - lse;
+
+        Ok(SampleResult {
+            token_id,
+            logprob,
+            entropy,
+            top_ids,
+            top_probs,
+        })
+    }
+}

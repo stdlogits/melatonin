@@ -1,25 +1,25 @@
 /**
- * `@stdlogits/loupe` — WebGPU interpretability engine for browser & native.
+ * `@stdlogits/melatonin` — WebGPU interpretability engine for browser & native.
  */
-import initWasm, { WasmGpuContext, WasmWeightBuilder, } from "./wasm/loupe_wasm.js";
+import initWasm, { WasmGpuContext, WasmWeightBuilder, } from "./wasm/melatonin_wasm.js";
 import { HttpRangeWeightSource, InMemoryWeightSource, streamWeightsToBuilder, } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamWeightsToBuilder, };
 let wasmInitialized = false;
 let defaultContext = null;
 /** Initialize the wasm module and request a WebGPU adapter & device. */
-export async function initLoupe(wasmModuleOrUrl) {
+export async function initMelatonin(wasmModuleOrUrl) {
     if (!wasmInitialized) {
         await initWasm(wasmModuleOrUrl ? { module_or_path: wasmModuleOrUrl } : undefined);
         wasmInitialized = true;
     }
     const inner = await WasmGpuContext.init();
-    const ctx = new LoupeContext(inner);
+    const ctx = new MelatoninContext(inner);
     if (!defaultContext)
         defaultContext = ctx;
     return ctx;
 }
-export class LoupeContext {
+export class MelatoninContext {
     /** @internal */
     _inner;
     constructor(inner) {
@@ -215,7 +215,7 @@ export class PreparedHookProgram {
         this._inner.free();
     }
 }
-export class LoupeSae {
+export class MelatoninSae {
     /** @internal */
     _inner;
     model;
@@ -248,7 +248,7 @@ export class LoupeSae {
         this._inner.free();
     }
 }
-export class LoupeSession {
+export class MelatoninSession {
     /** @internal */
     _inner;
     constructor(inner) {
@@ -273,7 +273,7 @@ export class LoupeSession {
         this._inner.free();
     }
 }
-export class LoupeModel {
+export class MelatoninModel {
     inner;
     info;
     constructor(inner) {
@@ -285,7 +285,7 @@ export class LoupeModel {
      * directly into WebGPU buffers. Defaults to packed f16 weight storage (`"f16"`).
      */
     static async load(source, options = {}) {
-        const ctx = options.context ?? defaultContext ?? (await initLoupe());
+        const ctx = options.context ?? defaultContext ?? (await initMelatonin());
         const weightDtype = options.weightDtype ?? "f16";
         const configJson = await source.readText("config.json");
         const builder = new WasmWeightBuilder(ctx._inner, configJson, weightDtype);
@@ -294,7 +294,7 @@ export class LoupeModel {
                 builder.add_tensor_bytes(name, dtype, shape, raw);
             }, options.onProgress);
             const model = builder.build();
-            return new LoupeModel(model);
+            return new MelatoninModel(model);
         }
         finally {
             builder.free();
@@ -303,7 +303,7 @@ export class LoupeModel {
     /** Convenience loader for a Hugging Face repository ID over CORS HTTP range requests. */
     static async loadFromHuggingFace(repoId, options = {}) {
         const src = HttpRangeWeightSource.fromHuggingFace(repoId, options.revision ?? "main", options.headers);
-        return LoupeModel.load(src, options);
+        return MelatoninModel.load(src, options);
     }
     siteNames() {
         return this.inner.site_names();
@@ -312,7 +312,7 @@ export class LoupeModel {
         return this.inner.sites();
     }
     newSession(maxSeq) {
-        return new LoupeSession(this.inner.new_session(maxSeq));
+        return new MelatoninSession(this.inner.new_session(maxSeq));
     }
     prepareHooks(hooks) {
         const ser = hooks._serialize();
@@ -366,7 +366,7 @@ export class LoupeModel {
     }
     createSae(opts) {
         const inner = this.inner.create_sae(opts.dModel, opts.nFeatures, toF32(opts.wEnc), toF32(opts.bEnc), toF32(opts.wDec), opts.bDec ? toF32(opts.bDec) : undefined, opts.threshold ? toF32(opts.threshold) : undefined, opts.maxAct ? toF32(opts.maxAct) : undefined, opts.subtractBDec ?? false);
-        return new LoupeSae(this.inner, inner);
+        return new MelatoninSae(this.inner, inner);
     }
     async topUnits(acts, scalePos, opts = {}) {
         const actsArr = toF32(acts);
@@ -405,7 +405,7 @@ export class LoupeModel {
         const retTopK = opts.returnTopK ?? 8;
         if (opts.hooks instanceof PreparedHookProgram) {
             if (!opts.session) {
-                throw new Error("sampleNext with PreparedHookProgram requires a LoupeSession");
+                throw new Error("sampleNext with PreparedHookProgram requires a MelatoninSession");
             }
             return (await this.inner.sample_next_prepared_with_session(tokArr, opts.session._inner, opts.hooks._inner, temp, topK, topP, seed, retTopK));
         }

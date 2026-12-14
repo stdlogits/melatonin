@@ -17,7 +17,7 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import apply_rotary_pos_em
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-import loupe  # noqa: E402
+import melatonin  # noqa: E402
 from _parity_helpers import (  # noqa: E402
     check_greedy_parity,
     check_kv_or_recurrent_decode_parity,
@@ -25,7 +25,7 @@ from _parity_helpers import (  # noqa: E402
     cos_sim,
     ensure_fixture,
     run_hf_logits,
-    run_loupe_all_sites,
+    run_melatonin_all_sites,
     try_import_neuron_lens,
 )
 
@@ -251,10 +251,10 @@ def _check_moe_family(fixture_name: str, is_qwen3_5: bool, tokens: list[int]) ->
     hf_model = AutoModelForCausalLM.from_pretrained(
         path, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_model = loupe.Model.load(str(path))
+    lp_model = melatonin.Model.load(str(path))
 
     hf_sites, tapped = _capture_moe_sites(hf_model, torch.tensor([tokens], dtype=torch.long), is_qwen3_5=is_qwen3_5)
-    _, lp_sites = run_loupe_all_sites(lp_model, tokens)
+    _, lp_sites = run_melatonin_all_sites(lp_model, tokens)
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=1e-4, min_cos_tol=0.99999, label=fixture_name)
 
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label=fixture_name, max_abs_tol=1e-4)
@@ -297,7 +297,7 @@ def _check_moe_family(fixture_name: str, is_qwen3_5: bool, tokens: list[int]) ->
         hf_exp_ab = run_hf_logits(hf_model, tokens)
     finally:
         h_exp.remove()
-    hp_exp = loupe.HookProgram()
+    hp_exp = melatonin.HookProgram()
     hp_exp.set_units("blocks.0.mlp.expert_norm", [target_expert], 0.0)
     lp_exp_ab = np.asarray(lp_model.forward(tokens, hooks=hp_exp).logits)
     diff_exp = float(np.max(np.abs(hf_exp_ab - lp_exp_ab)))
@@ -344,7 +344,7 @@ def _check_moe_family(fixture_name: str, is_qwen3_5: bool, tokens: list[int]) ->
         hf_neu_ab = run_hf_logits(hf_model, tokens)
     finally:
         h_neu.remove()
-    hp_neu = loupe.HookProgram()
+    hp_neu = melatonin.HookProgram()
     hp_neu.set_units("blocks.0.mlp.act", ablate_neurons, 0.0)
     lp_neu_ab = np.asarray(lp_model.forward(tokens, hooks=hp_neu).logits)
     diff_neu = float(np.max(np.abs(hf_neu_ab - lp_neu_ab)))

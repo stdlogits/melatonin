@@ -1,7 +1,7 @@
 /**
- * `@stdlogits/loupe` — WebGPU interpretability engine for browser & native.
+ * `@stdlogits/melatonin` — WebGPU interpretability engine for browser & native.
  */
-import { WasmGpuContext, WasmModel, WasmPreparedHookProgram, WasmSae, WasmSession } from "./wasm/loupe_wasm.js";
+import { WasmGpuContext, WasmModel, WasmPreparedHookProgram, WasmSae, WasmSession } from "./wasm/melatonin_wasm.js";
 import { HttpRangeWeightSource, InMemoryWeightSource, LoadProgress, WeightSource, streamWeightsToBuilder } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamWeightsToBuilder, };
@@ -47,14 +47,14 @@ export interface ForwardOutput {
 export interface LoadModelOptions {
     /** GPU weight storage precision (`"f16"` default for browsers; `"f32"` for exact parity). */
     weightDtype?: WeightDtype;
-    /** Optional shared `LoupeContext` from `initLoupe()`. */
-    context?: LoupeContext;
+    /** Optional shared `MelatoninContext` from `initMelatonin()`. */
+    context?: MelatoninContext;
     /** Optional progress callback during streaming weight upload. */
     onProgress?: (progress: LoadProgress) => void;
 }
 export interface ForwardOptions {
     batchSize?: number;
-    session?: LoupeSession;
+    session?: MelatoninSession;
     hooks?: HookProgram | PreparedHookProgram;
 }
 export interface LensReadResult {
@@ -103,7 +103,7 @@ export interface HeadWeights {
     o: Float32Array;
 }
 export interface SampleOptions {
-    session?: LoupeSession;
+    session?: MelatoninSession;
     hooks?: HookProgram | PreparedHookProgram;
     temperature?: number;
     topK?: number;
@@ -120,8 +120,8 @@ export interface SampleResult {
     reads: Record<string, TensorRead>;
 }
 /** Initialize the wasm module and request a WebGPU adapter & device. */
-export declare function initLoupe(wasmModuleOrUrl?: URL | string | BufferSource): Promise<LoupeContext>;
-export declare class LoupeContext {
+export declare function initMelatonin(wasmModuleOrUrl?: URL | string | BufferSource): Promise<MelatoninContext>;
+export declare class MelatoninContext {
     /** @internal */
     readonly _inner: WasmGpuContext;
     constructor(inner: WasmGpuContext);
@@ -203,7 +203,7 @@ export declare class PreparedHookProgram {
     get numPreloadedBuffers(): number;
     free(): void;
 }
-export declare class LoupeSae {
+export declare class MelatoninSae {
     /** @internal */
     readonly _inner: WasmSae;
     private readonly model;
@@ -215,7 +215,7 @@ export declare class LoupeSae {
     decode(acts: Float32Array | number[], nRows?: number): Promise<Float32Array>;
     free(): void;
 }
-export declare class LoupeSession {
+export declare class MelatoninSession {
     /** @internal */
     readonly _inner: WasmSession;
     constructor(inner: WasmSession);
@@ -226,7 +226,7 @@ export declare class LoupeSession {
     getState(slot: string): Promise<Float32Array>;
     free(): void;
 }
-export declare class LoupeModel {
+export declare class MelatoninModel {
     private readonly inner;
     readonly info: ModelInfo;
     private constructor();
@@ -234,15 +234,15 @@ export declare class LoupeModel {
      * Load a model by streaming tensors from any `WeightSource` (HTTP range, OPFS, or in-memory)
      * directly into WebGPU buffers. Defaults to packed f16 weight storage (`"f16"`).
      */
-    static load(source: WeightSource, options?: LoadModelOptions): Promise<LoupeModel>;
+    static load(source: WeightSource, options?: LoadModelOptions): Promise<MelatoninModel>;
     /** Convenience loader for a Hugging Face repository ID over CORS HTTP range requests. */
     static loadFromHuggingFace(repoId: string, options?: LoadModelOptions & {
         revision?: string;
         headers?: Record<string, string>;
-    }): Promise<LoupeModel>;
+    }): Promise<MelatoninModel>;
     siteNames(): string[];
     sites(): SiteDescriptor[];
-    newSession(maxSeq: number): LoupeSession;
+    newSession(maxSeq: number): MelatoninSession;
     prepareHooks(hooks: HookProgram): PreparedHookProgram;
     forward(tokens: number[] | Uint32Array, options?: ForwardOptions): Promise<ForwardOutput>;
     generateGreedy(prompt: number[] | Uint32Array, maxNewTokens: number, hooks?: HookProgram): Promise<Uint32Array>;
@@ -272,7 +272,7 @@ export declare class LoupeModel {
         threshold?: Float32Array | number[];
         maxAct?: Float32Array | number[];
         subtractBDec?: boolean;
-    }): LoupeSae;
+    }): MelatoninSae;
     topUnits(acts: Float32Array | number[], scalePos: Float32Array | number[], opts?: {
         nRows?: number;
         scaleNeg?: Float32Array | number[];

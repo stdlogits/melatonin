@@ -1,6 +1,6 @@
-# loupe Design
+# melatonin Design
 
-`loupe` is a WebGPU interpretability engine written in Rust on top of `wgpu`. One codebase compiles natively (Metal on macOS, Vulkan on Linux) and to `wasm32-unknown-unknown` (browser WebGPU). Every meaningful activation point in a language model is exposed as a named *site* that can be read or written at runtime without recompiling the model.
+`melatonin` is a WebGPU interpretability engine written in Rust on top of `wgpu`. One codebase compiles natively (Metal on macOS, Vulkan on Linux) and to `wasm32-unknown-unknown` (browser WebGPU). Every meaningful activation point in a language model is exposed as a named *site* that can be read or written at runtime without recompiling the model.
 
 This document records the architecture, the site vocabulary across all target model families, the runtime hook and GPU-state contracts, and the phase plan.
 
@@ -11,7 +11,7 @@ This document records the architecture, the site vocabulary across all target mo
 We build directly on `wgpu` with our own WGSL compute kernels rather than wrapping Burn/CubeCL or ONNX Runtime Web:
 
 1. **Exact control over site boundaries and numerics.** Interpretability hooks must land at exact semantic points (e.g., `down_proj` input after SiLU×up, `o_proj` input after elementwise gating, post-`q_norm` pre-RoPE queries, DeltaNet query-neuron key and query sides) and accumulate in `f32` to avoid `f16` overflow on massive late-layer activations. Direct kernel dispatch guarantees no graph compiler fuses away or reorders a site.
-2. **Small dependency and wasm footprint.** `loupe-core` depends only on `wgpu`, `bytemuck`, `serde`, `serde_json`, `safetensors`, `half`, `thiserror` (and `pollster` on native). There is no autodiff graph, no framework runtime, and no MLIR/TVM toolchain.
+2. **Small dependency and wasm footprint.** `melatonin-core` depends only on `wgpu`, `bytemuck`, `serde`, `serde_json`, `safetensors`, `half`, `thiserror` (and `pollster` on native). There is no autodiff graph, no framework runtime, and no MLIR/TVM toolchain.
 3. **Clean surface for the optimization pass.** Every op lives behind a small `Ops` dispatch boundary and standalone WGSL shaders. A later performance pass can replace tiled GEMM, naive attention, or `f32` weights with subgroup-accelerated GEMM, FlashAttention, or quantized weight kernels one shader at a time without touching model graphs, sites, or hooks.
 4. **No framework lock-in.** The MLC/TVM forks in `drowse.ai` ended up coupling steering semantics to compiler internals. Keeping the engine small and explicit prevents that failure mode.
 
@@ -23,23 +23,23 @@ We build directly on `wgpu` with our own WGSL compute kernels rather than wrappi
 
 ```
 crates/
-  loupe-core/     # Pure Rust + wgpu engine (native + wasm32-unknown-unknown)
-  loupe-py/       # PyO3 native extension for Python parity tests and research
-  loupe-wasm/     # (Phase C) wasm-bindgen + TS bindings for browser WebGPU
+  melatonin-core/     # Pure Rust + wgpu engine (native + wasm32-unknown-unknown)
+  melatonin-py/       # PyO3 native extension for Python parity tests and research
+  melatonin-wasm/     # (Phase C) wasm-bindgen + TS bindings for browser WebGPU
 python/
-  loupe/          # Thin ergonomic Python wrapper over loupe_native
+  melatonin/          # Thin ergonomic Python wrapper over melatonin_native
 scripts/
   make_fixtures.py
 tests/
   test_qwen3_parity.py
 ```
 
-`loupe-core` has zero Python or filesystem-only assumptions in its core execution path. Weight loading goes through a `WeightSource` trait (memory-mapped files on native; byte slices / streamed chunks on wasm32), and GPU readback is natively `async` (`wgpu::BufferSlice::map_async`), wrapped in `pollster::block_on` only at synchronous native entry points.
+`melatonin-core` has zero Python or filesystem-only assumptions in its core execution path. Weight loading goes through a `WeightSource` trait (memory-mapped files on native; byte slices / streamed chunks on wasm32), and GPU readback is natively `async` (`wgpu::BufferSlice::map_async`), wrapped in `pollster::block_on` only at synchronous native entry points.
 
 ### 2.2 Device, Limits, and Buffers (`device.rs`, `tensor.rs`)
 
 - **`GpuContext`** owns `wgpu::Instance`, `wgpu::Adapter`, `wgpu::Device`, and `wgpu::Queue`, plus cached `wgpu::Limits`.
-- **Adapter limits:** On creation, `loupe` requests the adapter's supported `max_storage_buffer_binding_size` and `max_buffer_size` (falling back gracefully on constrained WebGPU implementations).
+- **Adapter limits:** On creation, `melatonin` requests the adapter's supported `max_storage_buffer_binding_size` and `max_buffer_size` (falling back gracefully on constrained WebGPU implementations).
 - **Large-matrix row sharding:** Vocabulary matrices (`embed_tokens`, `lm_head`) easily exceed WebGPU's 128 MiB default `max_storage_buffer_binding_size` in `f32` (e.g., Qwen3's `[151936, 1024]` is 593.5 MiB in `f32`). Every weight matrix is stored as a `Matrix` composed of one or more contiguous row chunks, each guaranteed `<= max_storage_buffer_binding_size`. On Metal/Vulkan where the limit is >= 1 GiB, `chunks.len() == 1` with zero overhead; in browsers with smaller limits, `embed_tokens` and `lm_head` automatically shard across the vocabulary dimension.
 - **Per-pass `UniformArena`:** A forward pass encodes all ops and hooks into a single `wgpu::CommandEncoder` and calls `queue.submit` once. Uniform structs are appended into chunked `UNIFORM | COPY_DST` buffers (256-byte aligned, matching `min_uniform_buffer_offset_alignment`) using dynamic offsets, uploaded once before submit. This avoids per-dispatch buffer allocation and prevents `queue.write_buffer` races.
 - **Scratch `BufferPool`:** Activation `Tensor`s wrap a pooled `Arc<wgpu::Buffer>` keyed by byte size. When a layer's temporary tensor is dropped (and not retained in a cache or capture), its buffer returns to the pool for the next layer. Because `wgpu` synchronizes storage buffer accesses across compute passes in submission order, a 28-layer pass uses O(1 layer) scratch memory.
@@ -148,7 +148,7 @@ All write ops execute in-place on the site's GPU storage buffer via WGSL compute
    @group(0) @binding(2) var<storage, read> params: array<f32>;
    @group(0) @binding(3) var<storage, read_write> state: array<f32>;
    ```
-   When `params` or `state_slot` is omitted, `loupe` binds a 4-byte dummy storage buffer so every custom shader sees the exact same bind group layout.
+   When `params` or `state_slot` is omitted, `melatonin` binds a 4-byte dummy storage buffer so every custom shader sees the exact same bind group layout.
 
 ### 2.6 Caches, Decode State, and Persistent GPU Hook State (`cache.rs`)
 
@@ -183,7 +183,7 @@ pub enum LayerCache {
 | Large vocab buffers | Single buffer if adapter limit permits | Automatic row-sharding under `max_storage_buffer_binding_size` |
 | Shaders | Identical WGSL | Identical WGSL |
 
-`loupe-core` compiles cleanly for `--target wasm32-unknown-unknown` from Phase A onward.
+`melatonin-core` compiles cleanly for `--target wasm32-unknown-unknown` from Phase A onward.
 
 ### 2.8 Testing and Parity Strategy
 
@@ -192,7 +192,7 @@ pub enum LayerCache {
 - **Real checkpoints:** Tests also run against cached real checkpoints (`Qwen/Qwen3-0.6B` in Phase A; `Qwen/Qwen3.5-0.8B`, `allenai/Olmicro-275M-base`, etc. in Phase B) with `HF_HUB_OFFLINE=1`.
 - **Three parity invariants:**
   1. Every named site matches HF within documented per-site `max_abs` and `cos_sim` tolerances.
-  2. Hook parity: identical interventions via PyTorch forward hooks and `loupe` write hooks produce matching downstream activations and logits.
+  2. Hook parity: identical interventions via PyTorch forward hooks and `melatonin` write hooks produce matching downstream activations and logits.
   3. Greedy decode parity: prefill + 32 KV-cached decode steps produce identical token IDs.
 
 ---
@@ -267,7 +267,7 @@ A query neuron `n = h * d_k + c` owns row `c` of the recurrent state matrix `S_t
 - **Key-side ablation (`blocks.{L}.attn.k` or `blocks.{L}.attn.query_key`):** Zeroing (or editing) channel `n` on `attn.k` directly edits `k̂_{t,c}`; writing to `attn.query_key` propagates back to `k̂_{t,c} = query_key'_{t,c} / max(β̄_t, 1e-30)` before the delta-rule update. Zeroing prevents slot `c` from writing `k̂_{t,c} u_t` into `S_t` and removes it from the prediction `k̂_t^T S_{t-1}` (while preserving existing decayed state from earlier tokens).
 - **Query-side ablation (`blocks.{L}.attn.q`):** Zeroing (or editing) channel `n` on `attn.q` edits `q̂_{t,c}` before the readout `o_t = Σ_c q̂_{t,c} S_t[c, :]`. Zeroing stops slot `c` from contributing to `o_t` (and zeroes `attn.query_read` on channel `n`) while leaving the recurrent memory `S_t` intact for future tokens.
 - **`blocks.{L}.attn.query_read` is a derived readout magnitude** (computed inside the recurrent pass only when hooked to keep the shader within WebGPU's 8-storage-buffer limit). Reads match `neuron_lens.query_neurons.sides`; interventions target `attn.q` (read side) or `attn.k` / `attn.query_key` (write side).
-- **L2-norm epsilon:** `loupe` follows HF's `l2norm(x, eps=1e-6) = x * rsqrt(sum(x^2) + 1e-6)` so all forward activations and logits match HF to `~1e-6`. (`neuron_lens/query_neurons.py` uses `F.normalize(eps=1e-6)` = `x / max(||x||, 1e-6)`, which agrees on trained weights for `pos >= 1` and differs only when `||x||^2 ~ 1e-6` such as 1-tap `conv1d` at position 0.)
+- **L2-norm epsilon:** `melatonin` follows HF's `l2norm(x, eps=1e-6) = x * rsqrt(sum(x^2) + 1e-6)` so all forward activations and logits match HF to `~1e-6`. (`neuron_lens/query_neurons.py` uses `F.normalize(eps=1e-6)` = `x / max(||x||, 1e-6)`, which agrees on trained weights for `pos >= 1` and differs only when `||x||^2 ~ 1e-6` such as 1-tap `conv1d` at position 0.)
 - **Recurrent execution:** The delta-rule kernel runs sequentially over `t = 0..T` per `(batch, v_head)` workgroup carrying the same `S` and `conv_tail` buffers across steps, so full prefill, step-by-step decode, and mixed prefill-then-decode execute identical arithmetic.
 
 ### 3.4 MLP Sites (`blocks.{L}.mlp.*`)
@@ -327,11 +327,11 @@ Used by: `qwen3_moe`, `qwen3_5_moe`, `gemma4` (when `enable_moe_block = true`).
 ## 4. Phase Roadmap
 
 ### Phase A (Complete)
-- `DESIGN.md` and Cargo workspace (`loupe-core`, `loupe-py`).
+- `DESIGN.md` and Cargo workspace (`melatonin-core`, `melatonin-py`).
 - Core `wgpu` runtime (`GpuContext`, `UniformArena`, `BufferPool`, `KernelCache`, `Ops`, `HookProgram`, `Session`/`Cache`/`StateBank`, `SafetensorsLoader` with `bf16 -> f32` and large-matrix row sharding).
 - `qwen3` end-to-end (prefill, KV-cached decode, greedy generation, all sites readable and writable including dual-frame `ProjectOut`, `SetUnits`, `MeanAblateUnits`, `Patch`, and `CustomWgsl`).
 - Live pytest parity harness against HF transformers on tiny random `qwen3` and `Qwen/Qwen3-0.6B` (per-site tolerances, hook parity, 32-step greedy decode).
-- Verified `loupe-core` builds cleanly for `wasm32-unknown-unknown`.
+- Verified `melatonin-core` builds cleanly for `wasm32-unknown-unknown`.
 
 ### Phase B — Architecture Coverage (Complete)
 - Unified `DecoderModel` (`model/decoder.rs`) and Phase B WGSL kernels (`ops/shaders_b.rs`, `ops/deltanet.rs`, `ops/moe.rs`, `ops/norm.rs`, `ops/elem.rs`, `ops/rope.rs`): two-pass `LayerNorm`, `RMSNormGated`, `L2Norm`, exact erf GELU & Metal-safe clamped tanh GELU, `Conv1D` weight transpose, unaligned F32 safetensors decoding, YaRN and proportional RoPE, sliding-window attention, `GatedDeltaNet` (`causal_conv1d` + recurrent delta rule + `query_key`/`query_read`), sparse MoE (`topk_router`, active expert MLP, `expert_norm` rescaling, dense/sparse `mlp.act` sync), and `PositionSpec::FromAbsolute`.
@@ -342,12 +342,12 @@ Used by: `qwen3_moe`, `qwen3_5_moe`, `gemma4` (when `enable_moe_block = true`).
 1. **C0 fixes & numerical verification:**
    - **65,535 workgroup dispatch limit:** Every GPU compute dispatch in `ops/` uses 2D grid splitting (`dispatch_2d` / `dispatch_rows` with `grid_x <= 65535`, reconstructing linear job indices in WGSL), plus explicit adapter-limit validation on `CustomWgsl`. Verified via `test_oversized_dispatch_exceeding_65535_workgroups` (`N = 262,148` rows) and real `google/gemma-3-270m` (`vocab_size = 262,144`) full parity + 32-step greedy decode.
    - **Gemma 4 real configs:** Rebuilt `gemma4_12b_tiny` and `gemma4_e2b_tiny` directly from cached `google/gemma-4-12B` and `google/gemma-4-E2B` `config.json`s; every `text_config` option in both real configs is supported by `gemma.rs`.
-   - **Pythia-70m conditioning vs HF fp64:** Verified against HF `float64` that the `~1e-4` relative spread at L3–L5 `attn.q`/`pattern` is softmax ill-conditioning on large-magnitude queries (`~233–969`), and `loupe` is 1.5–3.1× *closer* to HF fp64 than HF fp32 on every worst site.
-2. **C1 browser delivery (`crates/loupe-wasm`, `@stdlogits/loupe`, committed `dist/`):**
+   - **Pythia-70m conditioning vs HF fp64:** Verified against HF `float64` that the `~1e-4` relative spread at L3–L5 `attn.q`/`pattern` is softmax ill-conditioning on large-magnitude queries (`~233–969`), and `melatonin` is 1.5–3.1× *closer* to HF fp64 than HF fp32 on every worst site.
+2. **C1 browser delivery (`crates/melatonin-wasm`, `@stdlogits/melatonin`, committed `dist/`):**
    - **Packed f16 weight storage (`WeightDtype::F16`):** 2D matrices pack two IEEE f16 values per `u32` and dequantize on the fly using core WGSL 1.0 `unpack2x16float` (no `shader-f16` extension required), halving GPU VRAM (0.8B model ~1.6 GB) while keeping all activations and accumulation `f32`.
    - **Pluggable `WeightSource` & streaming upload:** JS consumers implement `WeightSource` (`readText`, `readRange`, `size`) — e.g., `drowse.ai`'s OPFS cache — or use the built-in `HttpRangeWeightSource` (HTTP 206 Range requests, CORS-compatible with HF resolve URLs) or `InMemoryWeightSource`. `WasmWeightBuilder` + `PreloadedWeightSource` stream tensors one by one straight to WebGPU buffers so wasm32 linear memory never holds a full shard.
-   - **Tokenizer choice:** Kept out of `.wasm` to avoid pulling regex/Unicode tables (~1.5–2.5 MB) into the wasm binary (`loupe_wasm_bg.wasm` stays ~1.5 MB uncompressed). Shipped a lightweight zero-dependency TypeScript `Tokenizer` (`dist/tokenizer.js`) parsing HF `tokenizer.json` (ByteLevel and Metaspace BPE, added/special tokens, `encode`, `decode`, `resolveSingleToken`), verified exact against HF `AutoTokenizer` on `Qwen/Qwen3-0.6B`.
-   - **Packaging & smoke test:** Committed `dist/` follows the Ledger pattern (`npm i github:stdlogits/loupe#vX.Y.Z`) with `./scripts/check_wasm_dist.sh` verifying freshness, plus `tests/browser_smoke.mjs` verifying headless Chromium WebGPU against native `loupe` on `qwen3_tiny` (f32 + packed f16), `qwen3_5_tiny`, C2 ops, and `Tokenizer`.
+   - **Tokenizer choice:** Kept out of `.wasm` to avoid pulling regex/Unicode tables (~1.5–2.5 MB) into the wasm binary (`melatonin_wasm_bg.wasm` stays ~1.5 MB uncompressed). Shipped a lightweight zero-dependency TypeScript `Tokenizer` (`dist/tokenizer.js`) parsing HF `tokenizer.json` (ByteLevel and Metaspace BPE, added/special tokens, `encode`, `decode`, `resolveSingleToken`), verified exact against HF `AutoTokenizer` on `Qwen/Qwen3-0.6B`.
+   - **Packaging & smoke test:** Committed `dist/` follows the Ledger pattern (`npm i github:stdlogits/melatonin#vX.Y.Z`) with `./scripts/check_wasm_dist.sh` verifying freshness, plus `tests/browser_smoke.mjs` verifying headless Chromium WebGPU against native `melatonin` on `qwen3_tiny` (f32 + packed f16), `qwen3_5_tiny`, C2 ops, and `Tokenizer`.
 3. **C2 generic interpretability ops (`ops/shaders_c.rs`, `ops/interp.rs`, `PreparedHookProgram`):**
    - **Lens reads (`lens_read`, `s_lens_footprint`):** Sharded GPU vocab projection (`h @ J^T -> norm_final -> lm_head -> optional softcap`), two-stage blockwise `(max, sum_exp, sum_x_exp)` + exact top-k (`k <= 256`) + probe token gathers on GPU without pulling `[N, V]` to host; plus S-lens footprint projection over scaled `embed_tokens` with centering, covariance normalization, and token masking.
    - **SAE encode & decode (`SaeWeights`):** GPU ReLU and JumpReLU SAEs with optional `b_dec` centering and `max_act` normalization, supporting dense encode, GPU top-k encode, and decode.
@@ -357,5 +357,5 @@ Used by: `qwen3_moe`, `qwen3_5_moe`, `gemma4` (when `enable_moe_block = true`).
    - **Prepared hook programs (`PreparedHookProgram`):** Pre-uploads all static hook payloads and pre-compiles custom WGSL shaders once; decode steps execute with zero payload allocations/uploads.
 
 ### Phase D — Next (drowse.ai Integration & Performance Pass)
-1. **`drowse` Rust core integration:** Build drowse's domain-specific runtime (curved manifolds, persistent geometry feet, triggers, gates) on top of `loupe`'s `PreparedHookProgram`, `CustomWgsl`, and `StateBank` API, pinning one canonical curved-vs-affine composition order across Python and browser.
+1. **`drowse` Rust core integration:** Build drowse's domain-specific runtime (curved manifolds, persistent geometry feet, triggers, gates) on top of `melatonin`'s `PreparedHookProgram`, `CustomWgsl`, and `StateBank` API, pinning one canonical curved-vs-affine composition order across Python and browser.
 2. **Quantization & kernel optimization pass:** Q4_K / Q8_0 weights for 4B–12B browser models, subgroup-accelerated GEMM/GEMV, FlashAttention for long prefills, and fused residual+norm kernels — all confined behind `ops/` and `weights.rs`.

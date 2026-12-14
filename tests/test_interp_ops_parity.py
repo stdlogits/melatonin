@@ -11,7 +11,7 @@ import pytest
 import torch
 from transformers import AutoModelForCausalLM
 
-import loupe
+import melatonin
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 
@@ -27,12 +27,12 @@ def test_lens_read_logit_and_r_lens_parity():
         ckpt = FIXTURES / name
         hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
         hf.eval()
-        lm = loupe.Model.load(str(ckpt))
+        lm = melatonin.Model.load(str(ckpt))
         d = lm.info["hidden_size"]
         v = lm.info["vocab_size"]
 
         tokens = [1, 7, 13, 29, 42]
-        hp = loupe.HookProgram()
+        hp = melatonin.HookProgram()
         hp.read("blocks.0.resid_post")
         hp.read(f"blocks.{lm.info['num_layers'] - 1}.resid_post", tag="last_resid")
         out = lm.forward(tokens, hooks=hp)
@@ -97,7 +97,7 @@ def test_s_lens_footprint_parity():
         ckpt = FIXTURES / name
         hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
         hf.eval()
-        lm = loupe.Model.load(str(ckpt))
+        lm = melatonin.Model.load(str(ckpt))
         d = lm.info["hidden_size"]
         v = lm.info["vocab_size"]
 
@@ -149,12 +149,12 @@ def test_s_lens_footprint_parity():
 def test_sae_encode_decode_relu_and_jumprelu_parity():
     """Verify ReLU and JumpReLU SAE encode, GPU top-k encode, and decode against PyTorch."""
     ckpt = FIXTURES / "qwen3_tiny"
-    lm = loupe.Model.load(str(ckpt))
+    lm = melatonin.Model.load(str(ckpt))
     d = lm.info["hidden_size"]
     f = 256
     rng = np.random.default_rng(303)
 
-    hp = loupe.HookProgram()
+    hp = melatonin.HookProgram()
     hp.read("blocks.0.resid_post")
     x = lm.forward([1, 5, 9, 17, 25], hooks=hp).reads["blocks.0.resid_post"][0]  # [5, d]
 
@@ -208,8 +208,8 @@ def test_sae_encode_decode_relu_and_jumprelu_parity():
 def test_top_units_pole_reducer_parity():
     """Verify per-position +/- pole top-unit reducer against exact NumPy reference."""
     ckpt = FIXTURES / "qwen3_tiny"
-    lm = loupe.Model.load(str(ckpt))
-    hp = loupe.HookProgram()
+    lm = melatonin.Model.load(str(ckpt))
+    hp = melatonin.HookProgram()
     hp.read("blocks.0.mlp.act")
     acts = lm.forward([1, 4, 9, 16, 25, 36], hooks=hp).reads["blocks.0.mlp.act"][0]  # [6, I]
     n_units = acts.shape[-1]
@@ -247,7 +247,7 @@ def test_attn_rows_parity():
     ckpt = FIXTURES / "qwen3_tiny"
     hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32, attn_implementation="eager")
     hf.eval()
-    lm = loupe.Model.load(str(ckpt))
+    lm = melatonin.Model.load(str(ckpt))
 
     tokens = [2, 8, 15, 22, 31, 44]
     with torch.no_grad():
@@ -281,7 +281,7 @@ def test_static_weight_reads_parity():
     hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
     sd = hf.state_dict()
     for wdtype in ["f32", "f16"]:
-        lm = loupe.Model.load(str(ckpt), weight_dtype=wdtype)
+        lm = melatonin.Model.load(str(ckpt), weight_dtype=wdtype)
         tok_ids = [0, 5, 19, 127]
         n_ids = [0, 7, 31]
         h_ids = [0, 2, 3]
@@ -328,7 +328,7 @@ def test_static_weight_reads_parity():
     ckpt35 = FIXTURES / "qwen3_5_tiny"
     hf35 = AutoModelForCausalLM.from_pretrained(ckpt35, dtype=torch.float32)
     sd35 = hf35.state_dict()
-    lm35 = loupe.Model.load(str(ckpt35))
+    lm35 = melatonin.Model.load(str(ckpt35))
     hd35 = lm35.info["head_dim"]
     full_attn_l = hf35.config.layer_types.index("full_attention")
     hw35 = lm35.head_weights(full_attn_l, [0, 2])
@@ -347,7 +347,7 @@ def test_static_weight_reads_parity():
             continue
         hf_m = AutoModelForCausalLM.from_pretrained(ck, dtype=torch.float32)
         sd_m = hf_m.state_dict()
-        lm_m = loupe.Model.load(str(ck))
+        lm_m = melatonin.Model.load(str(ck))
         nw_m = lm_m.neuron_weights(0, [1, 5])
         assert nw_m["gate"] is None
         fc_w = sd_m[fc_key].numpy().T if is_gpt2 else sd_m[fc_key].numpy()
@@ -376,7 +376,7 @@ def test_static_weight_reads_parity():
     ckpt_moe = FIXTURES / "qwen3_moe_tiny"
     hf_moe = AutoModelForCausalLM.from_pretrained(ckpt_moe, dtype=torch.float32)
     sd_moe = hf_moe.state_dict()
-    lm_moe = loupe.Model.load(str(ckpt_moe))
+    lm_moe = melatonin.Model.load(str(ckpt_moe))
     gu_w = sd_moe["model.layers.0.mlp.experts.gate_up_proj"].numpy()  # [E, 2*I, D]
     dn_w = sd_moe["model.layers.0.mlp.experts.down_proj"].numpy()  # [E, D, I]
     I = gu_w.shape[1] // 2
@@ -393,7 +393,7 @@ def test_static_weight_reads_parity():
 def test_gpu_sampling_parity():
     """Verify GPU sampling (greedy, temperature, top-k, top-p, entropy, logprob, alternatives)."""
     ckpt = FIXTURES / "qwen3_tiny"
-    lm = loupe.Model.load(str(ckpt))
+    lm = melatonin.Model.load(str(ckpt))
     tokens = [1, 11, 22, 33]
 
     out = lm.forward(tokens)
@@ -453,7 +453,7 @@ def test_gpu_sampling_parity():
 def test_prepared_hook_program_decode_parity():
     """Verify PreparedHookProgram runs with 0 payload uploads per decode step and bit-exact parity."""
     ckpt = FIXTURES / "qwen3_tiny"
-    lm = loupe.Model.load(str(ckpt))
+    lm = melatonin.Model.load(str(ckpt))
     d = lm.info["hidden_size"]
     rng = np.random.default_rng(505)
 
@@ -478,7 +478,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     x[idx] = x[idx] + params[0] * state[d_idx];
 }
 """
-    hp = loupe.HookProgram()
+    hp = melatonin.HookProgram()
     hp.add("blocks.0.resid_mid", vec, scale=0.5, positions="last")
     hp.project_out("blocks.0.resid_post", r_rows, w_rows, scale=0.8, positions="all")
     hp.set_units("blocks.1.mlp.act", [2, 9, 15], [0.0, 1.25, -0.5], positions="all")

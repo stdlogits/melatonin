@@ -2,7 +2,7 @@
  * Lightweight, zero-dependency TypeScript tokenizer for HF `tokenizer.json` (BPE with
  * ByteLevel or Metaspace encoding + added/special tokens).
  *
- * Kept in TypeScript (~6 KB) rather than compiled into `loupe_wasm.wasm` to avoid adding
+ * Kept in TypeScript (~6 KB) rather than compiled into `melatonin_wasm.wasm` to avoid adding
  * ~1.5-2.5 MB of regex/Unicode tables to the WebGPU binary. Consumers may also bypass this
  * and pass raw token ID arrays from `@huggingface/transformers` or any custom tokenizer.
  */

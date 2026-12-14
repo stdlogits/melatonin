@@ -12,7 +12,7 @@ import torch
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-import loupe  # noqa: E402
+import melatonin  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures"
@@ -82,12 +82,12 @@ def compare_site_dicts(
     failures: list[str] = []
 
     missing_in_hf = set(lp_sites) - set(hf_sites)
-    assert not missing_in_hf, f"{label}: unverified loupe sites: {sorted(missing_in_hf)}"
+    assert not missing_in_hf, f"{label}: unverified melatonin sites: {sorted(missing_in_hf)}"
 
     for name in sorted(lp_sites):
         lp = lp_sites[name]
         hf = hf_sites[name]
-        assert lp.shape == hf.shape, f"{label} {name}: shape mismatch loupe={lp.shape} vs hf={hf.shape}"
+        assert lp.shape == hf.shape, f"{label} {name}: shape mismatch melatonin={lp.shape} vs hf={hf.shape}"
         if any(tok in name for tok in exact_int_sites):
             exact = bool(np.array_equal(lp.astype(np.int64), hf.astype(np.int64)))
             diff = float(np.max(np.abs(lp.astype(np.int64) - hf.astype(np.int64))))
@@ -123,8 +123,8 @@ def compare_site_dicts(
     return report
 
 
-def run_loupe_all_sites(model: loupe.Model, token_ids: list[int]) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    hooks = loupe.HookProgram()
+def run_melatonin_all_sites(model: melatonin.Model, token_ids: list[int]) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    hooks = melatonin.HookProgram()
     for name in model.site_names():
         hooks.read(name)
     out = model.forward(token_ids, hooks=hooks)
@@ -133,7 +133,7 @@ def run_loupe_all_sites(model: loupe.Model, token_ids: list[int]) -> tuple[np.nd
 
 
 def check_kv_or_recurrent_decode_parity(
-    model: loupe.Model,
+    model: melatonin.Model,
     token_ids: list[int],
     label: str,
     max_abs_tol: float = 1e-4,
@@ -172,7 +172,7 @@ def check_kv_or_recurrent_decode_parity(
 
 def check_greedy_parity(
     hf_model: torch.nn.Module,
-    lp_model: loupe.Model,
+    lp_model: melatonin.Model,
     prompt_ids: list[int],
     steps: int,
     label: str,

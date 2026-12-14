@@ -1,4 +1,4 @@
-"""Live parity harness comparing loupe (WebGPU/Metal) against HF transformers (fp32 CPU)."""
+"""Live parity harness comparing melatonin (WebGPU/Metal) against HF transformers (fp32 CPU)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-import loupe  # noqa: E402
+import melatonin  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures"
@@ -51,7 +51,7 @@ def capture_hf_qwen3_sites(
     hf_model: torch.nn.Module,
     input_ids: torch.Tensor,
 ) -> dict[str, np.ndarray]:
-    """Run HF Qwen3ForCausalLM in eager fp32 and capture every loupe site."""
+    """Run HF Qwen3ForCausalLM in eager fp32 and capture every melatonin site."""
     captured: dict[str, np.ndarray] = {}
     handles: list[Any] = []
     cfg = hf_model.config
@@ -189,12 +189,12 @@ def check_all_sites_parity(
         attn_implementation="eager",
         local_files_only=True,
     ).eval()
-    lp_model = loupe.Model.load(str(model_dir))
+    lp_model = melatonin.Model.load(str(model_dir))
 
     ids_t = torch.tensor([token_ids], dtype=torch.long)
     hf_sites = capture_hf_qwen3_sites(hf_model, ids_t)
 
-    hooks = loupe.HookProgram()
+    hooks = melatonin.HookProgram()
     site_names = lp_model.site_names()
     for name in site_names:
         hooks.read(name)
@@ -205,10 +205,10 @@ def check_all_sites_parity(
     by_suffix: dict[str, tuple[float, float, float]] = {}
     for name in site_names:
         assert name in hf_sites, f"HF capture missing site {name}"
-        assert name in lp_out.reads, f"loupe reads missing site {name}"
+        assert name in lp_out.reads, f"melatonin reads missing site {name}"
         a = lp_out.reads[name]
         b = hf_sites[name]
-        assert a.shape == b.shape, f"site {name}: loupe {a.shape} != HF {b.shape}"
+        assert a.shape == b.shape, f"site {name}: melatonin {a.shape} != HF {b.shape}"
         max_abs = float(np.max(np.abs(a - b)))
         max_mag = float(np.max(np.abs(b)))
         c = cos_sim(a, b)
@@ -243,7 +243,7 @@ def check_hook_interventions(
         attn_implementation="eager",
         local_files_only=True,
     ).eval()
-    lp_model = loupe.Model.load(str(model_dir))
+    lp_model = melatonin.Model.load(str(model_dir))
     cfg = hf_model.config
     ids_t = torch.tensor([token_ids], dtype=torch.long)
     rng = np.random.default_rng(7)
@@ -275,7 +275,7 @@ def check_hook_interventions(
     h1.remove()
     h2.remove()
 
-    prog = loupe.HookProgram()
+    prog = melatonin.HookProgram()
     prog.add(f"blocks.{layer_idx}.resid_mid", vec, scale=scale, positions=pos)
     prog.read(f"blocks.{layer_idx}.resid_post")
     lp_res = lp_model.forward(token_ids, hooks=prog)
@@ -302,7 +302,7 @@ def check_hook_interventions(
         hf_logits = hf_model(ids_t).logits.numpy()
     h.remove()
 
-    prog = loupe.HookProgram()
+    prog = melatonin.HookProgram()
     prog.mean_ablate_units(f"blocks.{layer_idx}.mlp.act", neurons, unit_width=1)
     lp_logits = lp_model.forward(token_ids, hooks=prog).logits
     err_mean = float(np.max(np.abs(lp_logits - hf_logits)))
@@ -326,7 +326,7 @@ def check_hook_interventions(
         hf_logits = hf_model(ids_t).logits.numpy()
     h.remove()
 
-    prog = loupe.HookProgram()
+    prog = melatonin.HookProgram()
     prog.set_units(f"blocks.{layer_idx}.attn.z", heads, 0.0, unit_width=hd)
     lp_logits = lp_model.forward(token_ids, hooks=prog).logits
     err_head = float(np.max(np.abs(lp_logits - hf_logits)))
@@ -358,7 +358,7 @@ def check_hook_interventions(
         hf_logits = hf_model(ids_t).logits.numpy()
     h.remove()
 
-    prog = loupe.HookProgram()
+    prog = melatonin.HookProgram()
     prog.project_out(f"blocks.{layer_idx}.resid_post", R, W, scale=1.0)
     lp_logits = lp_model.forward(token_ids, hooks=prog).logits
     err_proj = float(np.max(np.abs(lp_logits - hf_logits)))
@@ -368,7 +368,7 @@ def check_hook_interventions(
 
     # 5. GPU-cached activation patching (prompt A -> prompt B)
     alt_ids = [(t + 5) % cfg.vocab_size for t in token_ids]
-    prog_cap = loupe.HookProgram()
+    prog_cap = melatonin.HookProgram()
     prog_cap.cache_to_gpu(f"blocks.{layer_idx}.resid_mid", "src_mid")
     cap_out = lp_model.forward(token_ids, hooks=prog_cap, return_logits=False)
     src_gpu = cap_out.gpu_cache["src_mid"]
@@ -382,7 +382,7 @@ def check_hook_interventions(
         hf_logits = hf_model(torch.tensor([alt_ids], dtype=torch.long)).logits.numpy()
     h.remove()
 
-    prog_patch = loupe.HookProgram()
+    prog_patch = melatonin.HookProgram()
     prog_patch.patch_gpu(f"blocks.{layer_idx}.resid_mid", src_gpu, alpha=1.0, positions=[0, 2])
     lp_logits = lp_model.forward(alt_ids, hooks=prog_patch).logits
     err_patch = float(np.max(np.abs(lp_logits - hf_logits)))
@@ -398,7 +398,7 @@ def check_greedy_32(model_dir: pathlib.Path, prompt_ids: list[int], label: str) 
         attn_implementation="eager",
         local_files_only=True,
     ).eval()
-    lp_model = loupe.Model.load(str(model_dir))
+    lp_model = melatonin.Model.load(str(model_dir))
 
     with torch.no_grad():
         hf_gen = hf_model.generate(
@@ -410,7 +410,7 @@ def check_greedy_32(model_dir: pathlib.Path, prompt_ids: list[int], label: str) 
 
     lp_gen = lp_model.generate_greedy(prompt_ids, max_new_tokens=32)
     print(f"[{label}] greedy 32 tokens match: {lp_gen == hf_gen}")
-    assert lp_gen == hf_gen, f"[{label}] greedy mismatch:\n  loupe: {lp_gen}\n  hf:    {hf_gen}"
+    assert lp_gen == hf_gen, f"[{label}] greedy mismatch:\n  melatonin: {lp_gen}\n  hf:    {hf_gen}"
 
 
 def test_qwen3_tiny_all_sites_and_hooks_and_greedy() -> None:
@@ -428,11 +428,11 @@ def test_qwen3_tiny_all_sites_and_hooks_and_greedy() -> None:
 
 def test_qwen3_tiny_custom_wgsl_stateful_and_unit_reads() -> None:
     tiny, _ = ensure_fixtures()
-    lp_model = loupe.Model.load(str(tiny))
+    lp_model = melatonin.Model.load(str(tiny))
     prompt = [1, 17, 42, 99, 5]
 
     # Verify gathered unit reads match full site slice
-    prog = loupe.HookProgram()
+    prog = melatonin.HookProgram()
     prog.read("blocks.1.mlp.act", tag="full_mlp")
     prog.read_units("blocks.1.mlp.act", [2, 9, 17], unit_width=1, tag="units_mlp", positions=[1, 4])
     prog.read("blocks.1.attn.z", tag="full_z")
@@ -471,7 +471,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     session = lp_model.new_session(max_seq=32)
     session.set_state("counter", np.array([2.0], dtype=np.float32))
 
-    prog_s = loupe.HookProgram()
+    prog_s = melatonin.HookProgram()
     prog_s.read("blocks.0.resid_mid", tag="before")
     prog_s.custom_wgsl(
         "blocks.0.resid_mid",
@@ -504,7 +504,7 @@ def test_qwen3_tiny_batch_kv_decode_and_phase_filters() -> None:
     hf_model = AutoModelForCausalLM.from_pretrained(
         tiny, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_model = loupe.Model.load(str(tiny))
+    lp_model = melatonin.Model.load(str(tiny))
 
     # 1. Batch size = 2 parity
     batch_ids = [[1, 17, 42, 99, 5], [9, 88, 3, 12, 77]]
@@ -527,7 +527,7 @@ def test_qwen3_tiny_batch_kv_decode_and_phase_filters() -> None:
     # 3. PhaseFilter ('decode') and PositionSpec::Absolute(('abs', [6])) fire only on pos 6 during decode
     d = lp_model.info["hidden_size"]
     delta = np.ones(d, dtype=np.float32) * 2.0
-    prog = loupe.HookProgram()
+    prog = melatonin.HookProgram()
     prog.read("blocks.0.resid_mid", tag="before")
     prog.add(
         "blocks.0.resid_mid",

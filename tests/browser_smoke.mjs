@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Browser WebGPU smoke test for @stdlogits/loupe in headless Chromium.
+ * Browser WebGPU smoke test for @stdlogits/melatonin in headless Chromium.
  *
  * Compares browser WebGPU (loaded over HTTP Range requests via HttpRangeWeightSource)
- * directly against native loupe (Metal) on qwen3_tiny (f32 + packed f16) and qwen3_5_tiny
+ * directly against native melatonin (Metal) on qwen3_tiny (f32 + packed f16) and qwen3_5_tiny
  * (Gated DeltaNet + gated attention), including hooks, KV/recurrent decode, greedy generation,
  * and Tokenizer parity against HF AutoTokenizer.
  */
@@ -51,26 +51,26 @@ function findChromiumExecutable() {
 function getNativeReference() {
   const py = "/Users/a9lim/.venv/bin/python";
   const script = `
-import json, pathlib, numpy as np, loupe
+import json, pathlib, numpy as np, melatonin
 root = pathlib.Path(${JSON.stringify(ROOT)})
 q3_tokens = [3, 19, 44, 128, 7, 91]
 q35_tokens = [3, 19, 44, 128, 7, 91]
 
-m3 = loupe.Model.load(str(root / "fixtures" / "qwen3_tiny"))
-hp3 = loupe.HookProgram()
+m3 = melatonin.Model.load(str(root / "fixtures" / "qwen3_tiny"))
+hp3 = melatonin.HookProgram()
 hp3.read("blocks.0.mlp.act")
 hp3.read("blocks.1.attn.z")
 out3 = m3.forward(q3_tokens, hooks=hp3)
 g3 = list(m3.generate_greedy(q3_tokens[:4], max_new_tokens=16))
 
-hp3_w = loupe.HookProgram()
+hp3_w = melatonin.HookProgram()
 vec = np.linspace(-0.2, 0.2, 64, dtype=np.float32)
 hp3_w.add("blocks.0.resid_pre", vec, scale=1.0)
 hp3_w.set_units("blocks.1.mlp.act", [0, 3, 7], 0.0)
 out3_w = m3.forward(q3_tokens, hooks=hp3_w)
 
 # C2 native references on qwen3_tiny
-hp3_r = loupe.HookProgram()
+hp3_r = melatonin.HookProgram()
 hp3_r.read("blocks.1.resid_post")
 hp3_r.read("blocks.0.mlp.act")
 out3_r = m3.forward(q3_tokens, hooks=hp3_r)
@@ -83,8 +83,8 @@ emb_ref = m3.embed_rows([3, 19, 44])
 nw_ref = m3.neuron_weights(0, [2, 5])
 samp_ref = m3.sample_next(q3_tokens, temperature=0.8, top_k=16, top_p=0.9, seed=42, return_top_k=6)
 
-m35 = loupe.Model.load(str(root / "fixtures" / "qwen3_5_tiny"))
-hp35 = loupe.HookProgram()
+m35 = melatonin.Model.load(str(root / "fixtures" / "qwen3_5_tiny"))
+hp35 = melatonin.HookProgram()
 hp35.read("blocks.0.attn.query_key")
 hp35.read("blocks.0.attn.query_read")
 hp35.read("blocks.2.attn.z")
@@ -164,7 +164,7 @@ function startStaticRangeServer(tokPath) {
     const urlPath = (req.url || "/").split("?")[0];
     if (urlPath === "/") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end("<!doctype html><html><body>loupe browser smoke</body></html>");
+      res.end("<!doctype html><html><body>melatonin browser smoke</body></html>");
       return;
     }
     if (urlPath === "/favicon.ico") {
@@ -290,11 +290,11 @@ async function main() {
     const res = await page.evaluate(
       async ({ baseUrl, q3Tokens, q35Tokens, tokText, tokWord, tokSpacedWord }) => {
         const mod = await import(`${baseUrl}/dist/index.js`);
-        const ctx = await mod.initLoupe(`${baseUrl}/dist/wasm/loupe_wasm_bg.wasm`);
+        const ctx = await mod.initMelatonin(`${baseUrl}/dist/wasm/melatonin_wasm_bg.wasm`);
 
         // 1. qwen3_tiny in f32 over HTTP Range requests
         const src3 = new mod.HttpRangeWeightSource(`${baseUrl}/fixtures/qwen3_tiny`);
-        const m3 = await mod.LoupeModel.load(src3, { context: ctx, weightDtype: "f32" });
+        const m3 = await mod.MelatoninModel.load(src3, { context: ctx, weightDtype: "f32" });
         const hp3 = new mod.HookProgram().read("blocks.0.mlp.act").read("blocks.1.attn.z");
         const out3 = await m3.forward(q3Tokens, { hooks: hp3 });
 
@@ -344,14 +344,14 @@ async function main() {
         m3.free();
 
         // 2. qwen3_tiny in packed f16 weights (browser default!)
-        const m3f16 = await mod.LoupeModel.load(src3, { context: ctx, weightDtype: "f16" });
+        const m3f16 = await mod.MelatoninModel.load(src3, { context: ctx, weightDtype: "f16" });
         const out3f16 = await m3f16.forward(q3Tokens);
         const g3f16 = Array.from(await m3f16.generateGreedy(q3Tokens.slice(0, 4), 16));
         m3f16.free();
 
         // 3. qwen3_5_tiny (Gated DeltaNet + gated attn) in f32
         const src35 = new mod.HttpRangeWeightSource(`${baseUrl}/fixtures/qwen3_5_tiny`);
-        const m35 = await mod.LoupeModel.load(src35, { context: ctx, weightDtype: "f32" });
+        const m35 = await mod.MelatoninModel.load(src35, { context: ctx, weightDtype: "f32" });
         const hp35 = new mod.HookProgram()
           .read("blocks.0.attn.query_key")
           .read("blocks.0.attn.query_read")

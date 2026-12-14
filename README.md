@@ -1,4 +1,4 @@
-# loupe
+# melatonin
 
 A WebGPU interpretability engine: open-weight language models on the GPU, in the browser and natively. Every site
 inside every block can be read and written at runtime.

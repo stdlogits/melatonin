@@ -17,12 +17,12 @@ if [[ ! -x "$WASM_BINDGEN" ]]; then
   fi
 fi
 
-cargo build -p loupe-wasm --target wasm32-unknown-unknown --release
+cargo build -p melatonin-wasm --target wasm32-unknown-unknown --release
 rm -rf "$ROOT/dist"
 mkdir -p "$ROOT/dist/wasm"
 "$WASM_BINDGEN" --target web --out-dir "$ROOT/dist/wasm" \
-  "$ROOT/target/wasm32-unknown-unknown/release/loupe_wasm.wasm"
+  "$ROOT/target/wasm32-unknown-unknown/release/melatonin_wasm.wasm"
 rm -f "$ROOT/dist/wasm/.gitignore" "$ROOT/dist/wasm/package.json"
 
 "$ROOT/node_modules/.bin/tsc" -p "$ROOT/tsconfig.json"
-echo "Built @stdlogits/loupe into $ROOT/dist"
+echo "Built @stdlogits/melatonin into $ROOT/dist"

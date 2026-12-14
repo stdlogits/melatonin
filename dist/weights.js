@@ -1,5 +1,5 @@
 /**
- * Pluggable browser weight sources for loupe.
+ * Pluggable browser weight sources for melatonin.
  *
  * Consumers with their own verified OPFS / IndexedDB artifact cache (such as drowse.ai)
  * only need to implement the minimal 2-method `WeightSource` interface (`readText` + `readRange`).

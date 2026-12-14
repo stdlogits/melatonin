@@ -13,7 +13,7 @@ from transformers.models.gpt_neox.modeling_gpt_neox import apply_rotary_pos_emb 
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-import loupe  # noqa: E402
+import melatonin  # noqa: E402
 from _parity_helpers import (  # noqa: E402
     check_greedy_parity,
     check_kv_or_recurrent_decode_parity,
@@ -21,7 +21,7 @@ from _parity_helpers import (  # noqa: E402
     cos_sim,
     resolve_real_checkpoint,
     run_hf_logits,
-    run_loupe_all_sites,
+    run_melatonin_all_sites,
 )
 
 
@@ -167,17 +167,17 @@ def test_pythia_70m_real_parity_hooks_and_greedy() -> None:
     hf_model = AutoModelForCausalLM.from_pretrained(
         ckpt, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_model = loupe.Model.load(str(ckpt))
+    lp_model = melatonin.Model.load(str(ckpt))
 
     tokens = [510, 5347, 273, 5617, 310, 6176]
     hf_sites = _capture_pythia_sites(hf_model, torch.tensor([tokens], dtype=torch.long))
-    _, lp_sites = run_loupe_all_sites(lp_model, tokens)
+    _, lp_sites = run_melatonin_all_sites(lp_model, tokens)
     compare_site_dicts(
         hf_sites, lp_sites, max_abs_tol=1e-2, rel_tol=5e-4, min_cos_tol=0.99999, label="pythia-70m"
     )
 
     # Conditioning check against HF fp64: Pythia-70m L4-L5 queries reach ~970 with sharp softmax,
-    # causing ~1e-4 relative f32 sensitivity; verify loupe is no worse than HF fp32 against fp64.
+    # causing ~1e-4 relative f32 sensitivity; verify melatonin is no worse than HF fp32 against fp64.
     hf64 = AutoModelForCausalLM.from_pretrained(
         ckpt, dtype=torch.float64, attn_implementation="eager", local_files_only=True
     ).eval()
@@ -185,7 +185,7 @@ def test_pythia_70m_real_parity_hooks_and_greedy() -> None:
         logits64 = hf64(input_ids=torch.tensor([tokens], dtype=torch.long), use_cache=False).logits.detach().cpu().numpy()
     err_hf32 = float(np.max(np.abs(hf_sites["logits"].astype(np.float64) - logits64)))
     err_lp = float(np.max(np.abs(lp_sites["logits"].astype(np.float64) - logits64)))
-    print(f"[pythia-70m vs fp64] logits err: hf_fp32={err_hf32:.3e}, loupe={err_lp:.3e}")
+    print(f"[pythia-70m vs fp64] logits err: hf_fp32={err_hf32:.3e}, melatonin={err_lp:.3e}")
     assert err_lp <= err_hf32 * 1.1
 
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label="pythia-70m", max_abs_tol=1e-2)
@@ -200,7 +200,7 @@ def test_pythia_70m_real_parity_hooks_and_greedy() -> None:
         hf_add = run_hf_logits(hf_model, tokens)
     finally:
         h1.remove()
-    hp1 = loupe.HookProgram()
+    hp1 = melatonin.HookProgram()
     hp1.add("blocks.2.resid_pre", vec, scale=1.0)
     lp_add = np.asarray(lp_model.forward(tokens, hooks=hp1).logits)
     assert float(np.max(np.abs(hf_add - lp_add))) < 1e-2
@@ -213,7 +213,7 @@ def test_pythia_70m_real_parity_hooks_and_greedy() -> None:
         hf_h = run_hf_logits(hf_model, tokens)
     finally:
         h2.remove()
-    hp2 = loupe.HookProgram()
+    hp2 = melatonin.HookProgram()
     hp2.set_units("blocks.1.attn.z", [3], 0.0, unit_width=64)
     lp_h = np.asarray(lp_model.forward(tokens, hooks=hp2).logits)
     diff_h = float(np.max(np.abs(hf_h - lp_h)))
@@ -229,11 +229,11 @@ def test_gpt2_real_parity_hooks_and_greedy() -> None:
     hf_model = AutoModelForCausalLM.from_pretrained(
         ckpt, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_model = loupe.Model.load(str(ckpt))
+    lp_model = melatonin.Model.load(str(ckpt))
 
     tokens = [464, 3139, 286, 4881, 318, 6342]
     hf_sites = _capture_gpt2_sites(hf_model, torch.tensor([tokens], dtype=torch.long))
-    _, lp_sites = run_loupe_all_sites(lp_model, tokens)
+    _, lp_sites = run_melatonin_all_sites(lp_model, tokens)
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=2e-3, min_cos_tol=0.99999, label="gpt2")
 
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label="gpt2", max_abs_tol=1e-3)
@@ -248,7 +248,7 @@ def test_gpt2_real_parity_hooks_and_greedy() -> None:
         hf_ab = run_hf_logits(hf_model, tokens)
     finally:
         h.remove()
-    hp = loupe.HookProgram()
+    hp = melatonin.HookProgram()
     hp.set_units("blocks.3.mlp.act", units, 0.0)
     lp_ab = np.asarray(lp_model.forward(tokens, hooks=hp).logits)
     diff = float(np.max(np.abs(hf_ab - lp_ab)))

@@ -17,7 +17,7 @@ from transformers.models.gemma4_unified.modeling_gemma4_unified import (
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-import loupe  # noqa: E402
+import melatonin  # noqa: E402
 from _parity_helpers import (  # noqa: E402
     check_greedy_parity,
     check_kv_or_recurrent_decode_parity,
@@ -25,7 +25,7 @@ from _parity_helpers import (  # noqa: E402
     ensure_fixture,
     find_hf_snapshot,
     run_hf_logits,
-    run_loupe_all_sites,
+    run_melatonin_all_sites,
 )
 
 
@@ -164,10 +164,10 @@ def _check_gemma_fixture(fixture_name: str, family: str, tokens: list[int]) -> N
     hf_model = AutoModelForCausalLM.from_pretrained(
         path, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_model = loupe.Model.load(str(path))
+    lp_model = melatonin.Model.load(str(path))
 
     hf_sites = _capture_gemma_sites(hf_model, torch.tensor([tokens], dtype=torch.long), family=family)
-    _, lp_sites = run_loupe_all_sites(lp_model, tokens)
+    _, lp_sites = run_melatonin_all_sites(lp_model, tokens)
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=1e-4, min_cos_tol=0.99999, label=fixture_name)
 
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label=fixture_name, max_abs_tol=1e-4)
@@ -182,7 +182,7 @@ def _check_gemma_fixture(fixture_name: str, family: str, tokens: list[int]) -> N
         hf_add = run_hf_logits(hf_model, tokens)
     finally:
         h.remove()
-    hp = loupe.HookProgram()
+    hp = melatonin.HookProgram()
     hp.add("blocks.1.resid_pre", vec, scale=1.0)
     lp_add = np.asarray(lp_model.forward(tokens, hooks=hp).logits)
     assert float(np.max(np.abs(hf_add - lp_add))) < 1e-4
@@ -199,10 +199,10 @@ def test_gemma3_270m_real_parity() -> None:
     hf_model = AutoModelForCausalLM.from_pretrained(
         snap, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_model = loupe.Model.load(str(snap))
+    lp_model = melatonin.Model.load(str(snap))
     tokens = [2, 818, 5279, 529, 6081, 563]
     hf_sites = _capture_gemma_sites(hf_model, torch.tensor([tokens], dtype=torch.long), family="gemma3")
-    _, lp_sites = run_loupe_all_sites(lp_model, tokens)
+    _, lp_sites = run_melatonin_all_sites(lp_model, tokens)
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=3e-3, rel_tol=1e-5, min_cos_tol=0.9999, label="gemma-3-270m")
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label="gemma-3-270m", max_abs_tol=2e-3)
     check_greedy_parity(hf_model, lp_model, tokens, steps=32, label="gemma-3-270m")

@@ -18,7 +18,7 @@ from transformers.models.olmo_hybrid.modeling_olmo_hybrid import (
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-import loupe  # noqa: E402
+import melatonin  # noqa: E402
 from _parity_helpers import (  # noqa: E402
     check_greedy_parity,
     check_kv_or_recurrent_decode_parity,
@@ -27,7 +27,7 @@ from _parity_helpers import (  # noqa: E402
     ensure_fixture,
     find_hf_snapshot,
     run_hf_logits,
-    run_loupe_all_sites,
+    run_melatonin_all_sites,
     try_import_neuron_lens,
 )
 
@@ -37,7 +37,7 @@ def _capture_olmo_family_sites(
     input_ids: torch.Tensor,
     family: str,
 ) -> dict[str, np.ndarray]:
-    """Capture every loupe site for `olmicro`, `olmo_hybrid`, or `olmo3`."""
+    """Capture every melatonin site for `olmicro`, `olmo_hybrid`, or `olmo3`."""
     captured: dict[str, np.ndarray] = {}
     handles: list[Any] = []
     stack = hf_model.model
@@ -247,9 +247,9 @@ def test_olmicro_tiny_and_real_275m_parity() -> None:
     hf_tiny = AutoModelForCausalLM.from_pretrained(
         tiny, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_tiny = loupe.Model.load(str(tiny))
+    lp_tiny = melatonin.Model.load(str(tiny))
     hf_sites = _capture_olmo_family_sites(hf_tiny, torch.tensor([tokens], dtype=torch.long), "olmicro")
-    _, lp_sites = run_loupe_all_sites(lp_tiny, tokens)
+    _, lp_sites = run_melatonin_all_sites(lp_tiny, tokens)
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=1e-4, min_cos_tol=0.99999, label="olmicro_tiny")
     check_kv_or_recurrent_decode_parity(lp_tiny, tokens, label="olmicro_tiny", max_abs_tol=1e-4)
     check_greedy_parity(hf_tiny, lp_tiny, tokens[:4], steps=16, label="olmicro_tiny")
@@ -264,7 +264,7 @@ def test_olmicro_tiny_and_real_275m_parity() -> None:
             hf_ab = run_hf_logits(hf_tiny, tokens)
         finally:
             h.remove()
-        hp = loupe.HookProgram()
+        hp = melatonin.HookProgram()
         hp.set_units(f"blocks.{l_idx}.attn.z", units, 0.0)
         lp_ab = np.asarray(lp_tiny.forward(tokens, hooks=hp).logits)
         diff = float(np.max(np.abs(hf_ab - lp_ab)))
@@ -278,15 +278,15 @@ def test_olmicro_tiny_and_real_275m_parity() -> None:
     hf_real = AutoModelForCausalLM.from_pretrained(
         snap, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_real = loupe.Model.load(str(snap))
+    lp_real = melatonin.Model.load(str(snap))
     real_tokens = [791, 6864, 315, 9822, 374, 12366]
     hf_rs = _capture_olmo_family_sites(hf_real, torch.tensor([real_tokens], dtype=torch.long), "olmicro")
-    _, lp_rs = run_loupe_all_sites(lp_real, real_tokens)
+    _, lp_rs = run_melatonin_all_sites(lp_real, real_tokens)
     compare_site_dicts(hf_rs, lp_rs, max_abs_tol=3e-3, min_cos_tol=0.9999, label="Olmicro-275M-base")
     check_kv_or_recurrent_decode_parity(lp_real, real_tokens, label="Olmicro-275M-base", max_abs_tol=2e-3)
 
     # Direct neuron_lens.query_neurons.sides + attn_neurons.gate_of parity on real Olmicro-275M-base
-    # (note: HF/loupe use rsqrt(sum_sq + 1e-6) while neuron_lens uses F.normalize(eps=1e-6),
+    # (note: HF/melatonin use rsqrt(sum_sq + 1e-6) while neuron_lens uses F.normalize(eps=1e-6),
     # which differs slightly at pos 0 where 1-tap conv1d yields tiny ||k_raw||; pos >= 1 matches < 2e-4)
     from types import SimpleNamespace
 
@@ -321,9 +321,9 @@ def test_olmo_hybrid_tiny_parity() -> None:
     hf_model = AutoModelForCausalLM.from_pretrained(
         tiny, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_model = loupe.Model.load(str(tiny))
+    lp_model = melatonin.Model.load(str(tiny))
     hf_sites = _capture_olmo_family_sites(hf_model, torch.tensor([tokens], dtype=torch.long), "olmo_hybrid")
-    _, lp_sites = run_loupe_all_sites(lp_model, tokens)
+    _, lp_sites = run_melatonin_all_sites(lp_model, tokens)
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=1e-4, min_cos_tol=0.99999, label="olmo_hybrid_tiny")
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label="olmo_hybrid_tiny", max_abs_tol=1e-4)
     check_greedy_parity(hf_model, lp_model, tokens[:4], steps=16, label="olmo_hybrid_tiny")
@@ -337,7 +337,7 @@ def test_olmo_hybrid_tiny_parity() -> None:
         hf_add = run_hf_logits(hf_model, tokens)
     finally:
         h.remove()
-    hp = loupe.HookProgram()
+    hp = melatonin.HookProgram()
     hp.add("blocks.1.resid_pre", vec, scale=1.0)
     lp_add = np.asarray(lp_model.forward(tokens, hooks=hp).logits)
     assert float(np.max(np.abs(hf_add - lp_add))) < 1e-4
@@ -350,9 +350,9 @@ def test_olmo3_tiny_parity() -> None:
     hf_model = AutoModelForCausalLM.from_pretrained(
         tiny, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_model = loupe.Model.load(str(tiny))
+    lp_model = melatonin.Model.load(str(tiny))
     hf_sites = _capture_olmo_family_sites(hf_model, torch.tensor([tokens], dtype=torch.long), "olmo3")
-    _, lp_sites = run_loupe_all_sites(lp_model, tokens)
+    _, lp_sites = run_melatonin_all_sites(lp_model, tokens)
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=1e-4, min_cos_tol=0.99999, label="olmo3_tiny")
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label="olmo3_tiny", max_abs_tol=1e-4)
     check_greedy_parity(hf_model, lp_model, tokens[:4], steps=16, label="olmo3_tiny")
@@ -365,7 +365,7 @@ def test_olmo3_tiny_parity() -> None:
         hf_ab = run_hf_logits(hf_model, tokens)
     finally:
         h.remove()
-    hp = loupe.HookProgram()
+    hp = melatonin.HookProgram()
     hp.set_units("blocks.0.attn.z", [1], 0.0, unit_width=16)
     lp_ab = np.asarray(lp_model.forward(tokens, hooks=hp).logits)
     diff = float(np.max(np.abs(hf_ab - lp_ab)))

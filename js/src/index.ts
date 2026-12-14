@@ -1,5 +1,5 @@
 /**
- * `@stdlogits/loupe` — WebGPU interpretability engine for browser & native.
+ * `@stdlogits/melatonin` — WebGPU interpretability engine for browser & native.
  */
 
 import initWasm, {
@@ -9,7 +9,7 @@ import initWasm, {
   WasmSae,
   WasmSession,
   WasmWeightBuilder,
-} from "./wasm/loupe_wasm.js";
+} from "./wasm/melatonin_wasm.js";
 import {
   HttpRangeWeightSource,
   InMemoryWeightSource,
@@ -75,15 +75,15 @@ export interface ForwardOutput {
 export interface LoadModelOptions {
   /** GPU weight storage precision (`"f16"` default for browsers; `"f32"` for exact parity). */
   weightDtype?: WeightDtype;
-  /** Optional shared `LoupeContext` from `initLoupe()`. */
-  context?: LoupeContext;
+  /** Optional shared `MelatoninContext` from `initMelatonin()`. */
+  context?: MelatoninContext;
   /** Optional progress callback during streaming weight upload. */
   onProgress?: (progress: LoadProgress) => void;
 }
 
 export interface ForwardOptions {
   batchSize?: number;
-  session?: LoupeSession;
+  session?: MelatoninSession;
   hooks?: HookProgram | PreparedHookProgram;
 }
 
@@ -139,7 +139,7 @@ export interface HeadWeights {
 }
 
 export interface SampleOptions {
-  session?: LoupeSession;
+  session?: MelatoninSession;
   hooks?: HookProgram | PreparedHookProgram;
   temperature?: number;
   topK?: number;
@@ -158,21 +158,21 @@ export interface SampleResult {
 }
 
 let wasmInitialized = false;
-let defaultContext: LoupeContext | null = null;
+let defaultContext: MelatoninContext | null = null;
 
 /** Initialize the wasm module and request a WebGPU adapter & device. */
-export async function initLoupe(wasmModuleOrUrl?: URL | string | BufferSource): Promise<LoupeContext> {
+export async function initMelatonin(wasmModuleOrUrl?: URL | string | BufferSource): Promise<MelatoninContext> {
   if (!wasmInitialized) {
     await initWasm(wasmModuleOrUrl ? { module_or_path: wasmModuleOrUrl } : undefined);
     wasmInitialized = true;
   }
   const inner = await WasmGpuContext.init();
-  const ctx = new LoupeContext(inner);
+  const ctx = new MelatoninContext(inner);
   if (!defaultContext) defaultContext = ctx;
   return ctx;
 }
 
-export class LoupeContext {
+export class MelatoninContext {
   /** @internal */
   readonly _inner: WasmGpuContext;
 
@@ -429,7 +429,7 @@ export class PreparedHookProgram {
   }
 }
 
-export class LoupeSae {
+export class MelatoninSae {
   /** @internal */
   readonly _inner: WasmSae;
   private readonly model: WasmModel;
@@ -474,7 +474,7 @@ export class LoupeSae {
   }
 }
 
-export class LoupeSession {
+export class MelatoninSession {
   /** @internal */
   readonly _inner: WasmSession;
 
@@ -507,7 +507,7 @@ export class LoupeSession {
   }
 }
 
-export class LoupeModel {
+export class MelatoninModel {
   private readonly inner: WasmModel;
   readonly info: ModelInfo;
 
@@ -523,8 +523,8 @@ export class LoupeModel {
   static async load(
     source: WeightSource,
     options: LoadModelOptions = {},
-  ): Promise<LoupeModel> {
-    const ctx = options.context ?? defaultContext ?? (await initLoupe());
+  ): Promise<MelatoninModel> {
+    const ctx = options.context ?? defaultContext ?? (await initMelatonin());
     const weightDtype = options.weightDtype ?? "f16";
     const configJson = await source.readText("config.json");
     const builder = new WasmWeightBuilder(ctx._inner, configJson, weightDtype);
@@ -537,7 +537,7 @@ export class LoupeModel {
         options.onProgress,
       );
       const model = builder.build();
-      return new LoupeModel(model);
+      return new MelatoninModel(model);
     } finally {
       builder.free();
     }
@@ -547,13 +547,13 @@ export class LoupeModel {
   static async loadFromHuggingFace(
     repoId: string,
     options: LoadModelOptions & { revision?: string; headers?: Record<string, string> } = {},
-  ): Promise<LoupeModel> {
+  ): Promise<MelatoninModel> {
     const src = HttpRangeWeightSource.fromHuggingFace(
       repoId,
       options.revision ?? "main",
       options.headers,
     );
-    return LoupeModel.load(src, options);
+    return MelatoninModel.load(src, options);
   }
 
   siteNames(): string[] {
@@ -564,8 +564,8 @@ export class LoupeModel {
     return this.inner.sites() as SiteDescriptor[];
   }
 
-  newSession(maxSeq: number): LoupeSession {
-    return new LoupeSession(this.inner.new_session(maxSeq));
+  newSession(maxSeq: number): MelatoninSession {
+    return new MelatoninSession(this.inner.new_session(maxSeq));
   }
 
   prepareHooks(hooks: HookProgram): PreparedHookProgram {
@@ -698,7 +698,7 @@ export class LoupeModel {
     threshold?: Float32Array | number[];
     maxAct?: Float32Array | number[];
     subtractBDec?: boolean;
-  }): LoupeSae {
+  }): MelatoninSae {
     const inner = this.inner.create_sae(
       opts.dModel,
       opts.nFeatures,
@@ -710,7 +710,7 @@ export class LoupeModel {
       opts.maxAct ? toF32(opts.maxAct) : undefined,
       opts.subtractBDec ?? false,
     );
-    return new LoupeSae(this.inner, inner);
+    return new MelatoninSae(this.inner, inner);
   }
 
   async topUnits(
@@ -780,7 +780,7 @@ export class LoupeModel {
 
     if (opts.hooks instanceof PreparedHookProgram) {
       if (!opts.session) {
-        throw new Error("sampleNext with PreparedHookProgram requires a LoupeSession");
+        throw new Error("sampleNext with PreparedHookProgram requires a MelatoninSession");
       }
       return (await this.inner.sample_next_prepared_with_session(
         tokArr,

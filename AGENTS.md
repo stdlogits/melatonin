@@ -2,7 +2,7 @@
 
 ## What this is
 
-`loupe` (a working name) is a WebGPU interpretability engine. It runs open-weight language models on the GPU
+`melatonin` is a WebGPU interpretability engine; drowse.ai runs on it, as drowsing runs on melatonin. It runs open-weight language models on the GPU
 through `wgpu`, in the browser (wasm) and natively (Metal, Vulkan). Every interesting point inside each block is a
 named *site* that can be read or written at runtime:
 
@@ -36,16 +36,30 @@ As of 2026-12 nothing like this exists:
 
 ## The wider plan (2026-12-14)
 
-1. drowse catches up to neuron-lens: attention neurons, query neurons, experts, the penultimate R-lens.
-2. This engine.
-3. A shared Rust core for drowse's semantics: the steering grammar, lowering and manifold fit math. It compiles to
-   wasm for the browser and through pyo3 for drowse's Python. In the browser it lowers onto this engine's hooks; in
-   Python, onto torch hooks.
-4. drowse.ai moves onto this engine, and the MLC forks are retired.
-5. Optionally, a Read mode on neuron-lens.com: type text and see which catalogued units fire.
+1. **drowse catches up to neuron-lens.** Done the same day: attention neurons, query neurons, experts, the
+   penultimate R-lens, and every per-family catalog.
+2. **This engine.** Phases A–C are done: Qwen3, then every target family, then browser delivery and the general
+   interpretability ops.
+3. **`drowse-core`**, a Rust crate inside the drowse repo, holds drowse's semantics: the steering grammar, lowering
+   and manifold fit math. It is compiled into drowse's PyPI wheel through pyo3, and to wasm for drowse.ai. In the
+   browser it lowers onto this engine's hooks; in Python, onto torch hooks.
+   - It lives in the drowse repo because a PyPI package can't depend on a git repo. That also lets one PR change
+     the Python and the core together.
+   - drowse-only semantics belong in drowse-core, built on this engine's custom-kernel and StateBank API: curved
+     manifolds and their feet, gates and triggers, and the canonical order of curved and affine terms.
+   - Ops any interpretability user would want belong here.
+4. **drowse.ai moves onto this engine**, and the MLC/WebLLM/TVM forks are retired.
+5. **Optionally, a Read mode on neuron-lens.com**: type text and see which catalogued units fire.
 
-Packaging follows the Ledger pattern. Consumers pin a git tag (`github:stdlogits/loupe#vX.Y.Z` for npm), with no
-submodules.
+a9's calls so far:
+- Extensibility and usefulness come first and speed second; another agent optimizes the kernels later.
+- The repository stays private until it carries drowse.ai, and goes public after that.
+- The license is not chosen yet. The packages are marked unpublished (`publish = false`, `"private": true`) until it
+  is.
+
+Packaging follows the Ledger pattern. Consumers pin a git tag (`github:stdlogits/melatonin#vX.Y.Z` for npm), with no
+submodules, and the built package is committed under `dist/`. The crates are `melatonin-core`, `melatonin-py` and
+`melatonin-wasm`, and the npm package is `@stdlogits/melatonin`.
 
 ## Models
 
@@ -94,17 +108,17 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
 ## Layout
 
 - `DESIGN.md`: engine architecture, WGSL/buffer design, hook API, full site vocabulary across all 11 model families, Phase C browser delivery + interpretability ops, and roadmap.
-- `crates/loupe-core/`: pure Rust + `wgpu` engine (native Metal/Vulkan and `wasm32-unknown-unknown`):
+- `crates/melatonin-core/`: pure Rust + `wgpu` engine (native Metal/Vulkan and `wasm32-unknown-unknown`):
   - `device.rs`, `tensor.rs` (`DType`, `WeightDtype`, F32 & packed F16 `Matrix`), `kernel.rs`, `weights.rs` (`SafetensorsDir`, `InMemorySafetensors`, `PreloadedWeightSource`), `cache.rs`, `hooks.rs` (`HookProgram`, `PreparedHookProgram`), `site.rs`, `error.rs`
   - `ops/`: typed GPU ops and WGSL kernels (`shaders.rs`, `shaders_b.rs`, `shaders_c.rs`, `hook_ops.rs`, `interp.rs`, `matmul.rs`, `attn.rs`, `norm.rs`, `rope.rs`, `elem.rs`, `embed.rs`, `deltanet.rs`, `moe.rs`)
   - `model/`: `mod.rs` (`LoadedModel` + C2 ops), `qwen3.rs`, unified `decoder.rs`, plus loaders `qwen3_5.rs`, `qwen3_moe.rs`, `olmo.rs`, `gemma.rs`, `gpt.rs`
-- `crates/loupe-py/`: `pyo3` native Python extension (`loupe_native`), built into `python/build/` (gitignored).
-- `crates/loupe-wasm/`: `wasm-bindgen` browser crate exposing `WasmGpuContext`, `WasmWeightBuilder`, `WasmModel`, `WasmSession`, `WasmPreparedHookProgram`, and `WasmSae`.
-- `js/src/`: TypeScript API for `@stdlogits/loupe` (`index.ts`, `weights.ts` with `WeightSource` / `HttpRangeWeightSource` / `InMemoryWeightSource`, `tokenizer.ts` zero-dep HF `tokenizer.json` BPE tokenizer).
-- `dist/`: committed compiled JS, `.d.ts`, and `dist/wasm/loupe_wasm_bg.wasm` for tag-pinned npm installs (`github:stdlogits/loupe#vX.Y.Z`, Ledger pattern).
-- `python/loupe/`: thin Python wrapper (`Model`, `Session`, `HookProgram`, `PreparedHookProgram`, `Sae`, `ForwardOutput`, `GpuTensor`).
-- `scripts/`: `build_py.sh` (builds `python/build/loupe_native.so`), `build_wasm.sh` (builds `dist/`), `check_wasm_dist.sh` (verifies committed `dist/` is current), and `make_fixtures.py` (generates deterministic tiny random checkpoints into `fixtures/`, gitignored).
-- `tests/`: live parity suite against HF `transformers` and `neuron-lens` (`_parity_helpers.py`, `test_qwen3_parity.py`, `test_qwen3_5_parity.py`, `test_olmo_parity.py`, `test_moe_parity.py`, `test_gemma_parity.py`, `test_gpt_parity.py`, `test_interp_ops_parity.py`) plus `browser_smoke.mjs` (headless Chromium WebGPU smoke test vs native `loupe`).
+- `crates/melatonin-py/`: `pyo3` native Python extension (`melatonin_native`), built into `python/build/` (gitignored).
+- `crates/melatonin-wasm/`: `wasm-bindgen` browser crate exposing `WasmGpuContext`, `WasmWeightBuilder`, `WasmModel`, `WasmSession`, `WasmPreparedHookProgram`, and `WasmSae`.
+- `js/src/`: TypeScript API for `@stdlogits/melatonin` (`index.ts`, `weights.ts` with `WeightSource` / `HttpRangeWeightSource` / `InMemoryWeightSource`, `tokenizer.ts` zero-dep HF `tokenizer.json` BPE tokenizer).
+- `dist/`: committed compiled JS, `.d.ts`, and `dist/wasm/melatonin_wasm_bg.wasm` for tag-pinned npm installs (`github:stdlogits/melatonin#vX.Y.Z`, Ledger pattern).
+- `python/melatonin/`: thin Python wrapper (`Model`, `Session`, `HookProgram`, `PreparedHookProgram`, `Sae`, `ForwardOutput`, `GpuTensor`).
+- `scripts/`: `build_py.sh` (builds `python/build/melatonin_native.so`), `build_wasm.sh` (builds `dist/`), `check_wasm_dist.sh` (verifies committed `dist/` is current), and `make_fixtures.py` (generates deterministic tiny random checkpoints into `fixtures/`, gitignored).
+- `tests/`: live parity suite against HF `transformers` and `neuron-lens` (`_parity_helpers.py`, `test_qwen3_parity.py`, `test_qwen3_5_parity.py`, `test_olmo_parity.py`, `test_moe_parity.py`, `test_gemma_parity.py`, `test_gpt_parity.py`, `test_interp_ops_parity.py`) plus `browser_smoke.mjs` (headless Chromium WebGPU smoke test vs native `melatonin`).
 
 ## Commands
 
@@ -113,14 +127,14 @@ When running inside a sandbox where `~/.cargo` or `~/.npm` is read-only, prefix 
 ```bash
 # Rust checks (lint, GPU unit tests, browser wasm32 targets)
 PYO3_PYTHON=/Users/a9lim/.venv/bin/python cargo clippy --workspace -- -D warnings
-cargo test -p loupe-core
-cargo check -p loupe-core --target wasm32-unknown-unknown
-cargo check -p loupe-wasm --target wasm32-unknown-unknown
+cargo test -p melatonin-core
+cargo check -p melatonin-core --target wasm32-unknown-unknown
+cargo check -p melatonin-wasm --target wasm32-unknown-unknown
 
-# Build the Python extension into python/build/loupe_native.so
+# Build the Python extension into python/build/melatonin_native.so
 ./scripts/build_py.sh
 
-# Build @stdlogits/loupe JS + wasm into dist/ and verify freshness
+# Build @stdlogits/melatonin JS + wasm into dist/ and verify freshness
 ./scripts/build_wasm.sh
 ./scripts/check_wasm_dist.sh
 

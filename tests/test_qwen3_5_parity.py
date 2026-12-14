@@ -15,7 +15,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb, l
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-import loupe  # noqa: E402
+import melatonin  # noqa: E402
 from _parity_helpers import (  # noqa: E402
     check_greedy_parity,
     check_kv_or_recurrent_decode_parity,
@@ -24,7 +24,7 @@ from _parity_helpers import (  # noqa: E402
     ensure_fixture,
     find_hf_snapshot,
     run_hf_logits,
-    run_loupe_all_sites,
+    run_melatonin_all_sites,
     try_import_neuron_lens,
 )
 
@@ -195,11 +195,11 @@ def test_qwen3_5_tiny_sites_decode_units_and_hooks() -> None:
     hf_model = AutoModelForCausalLM.from_pretrained(
         tiny, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_model = loupe.Model.load(str(tiny))
+    lp_model = melatonin.Model.load(str(tiny))
 
     # 1. All-site parity (includes neuron-lens query_neurons.sides when importable)
     hf_sites = capture_hf_qwen3_5_sites(hf_model, torch.tensor([tokens], dtype=torch.long))
-    _, lp_sites = run_loupe_all_sites(lp_model, tokens)
+    _, lp_sites = run_melatonin_all_sites(lp_model, tokens)
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=1e-4, min_cos_tol=0.99999, label="qwen3_5_tiny")
 
     # 2. Recurrent + KV decode parity (full prefill == step-by-step == mixed prefill+decode)
@@ -215,7 +215,7 @@ def test_qwen3_5_tiny_sites_decode_units_and_hooks() -> None:
         x0 = torch.from_numpy(hf_sites["blocks.0.ln1.out"])
         with torch.no_grad():
             s0 = qn.sides(hf_model.model.layers[0].linear_attn, x0)
-        # Note: neuron_lens uses F.normalize(eps=1e-6) vs HF/loupe's rsqrt(sum_sq + 1e-6);
+        # Note: neuron_lens uses F.normalize(eps=1e-6) vs HF/melatonin's rsqrt(sum_sq + 1e-6);
         # on tiny random init with ||x||~1e-3 this shifts scale slightly, while cos stays > 0.9999.
         qk_cos = cos_sim(lp_sites["blocks.0.attn.query_key"], s0["key"].numpy())
         qr_cos = cos_sim(lp_sites["blocks.0.attn.query_read"], s0["read"].numpy())
@@ -232,7 +232,7 @@ def test_qwen3_5_tiny_sites_decode_units_and_hooks() -> None:
             hf_out = run_hf_logits(hf_model, tokens)
         finally:
             h.remove()
-        hp = loupe.HookProgram()
+        hp = melatonin.HookProgram()
         hp.set_units(f"blocks.{layer_idx}.attn.z", units, 0.0)
         lp_out = np.asarray(lp_model.forward(tokens, hooks=hp).logits)
         diff = float(np.max(np.abs(hf_out - lp_out)))
@@ -287,7 +287,7 @@ def test_qwen3_5_tiny_sites_decode_units_and_hooks() -> None:
         hf_key_ab = run_hf_logits(hf_model, tokens)
     finally:
         h_key.remove()
-    hp_key = loupe.HookProgram()
+    hp_key = melatonin.HookProgram()
     hp_key.set_units("blocks.0.attn.query_key", q_units, 0.0)
     lp_key_ab = np.asarray(lp_model.forward(tokens, hooks=hp_key).logits)
     diff_k = float(np.max(np.abs(hf_key_ab - lp_key_ab)))
@@ -306,7 +306,7 @@ def test_qwen3_5_tiny_sites_decode_units_and_hooks() -> None:
         hf_q_ab = run_hf_logits(hf_model, tokens)
     finally:
         h_q.remove()
-    hp_q = loupe.HookProgram()
+    hp_q = melatonin.HookProgram()
     hp_q.set_units("blocks.0.attn.q", q_units, 0.0)
     hp_q.read("blocks.0.attn.query_read")
     out_q = lp_model.forward(tokens, hooks=hp_q)
@@ -318,7 +318,7 @@ def test_qwen3_5_tiny_sites_decode_units_and_hooks() -> None:
     assert float(np.max(np.abs(qr_after[:, :, q_units]))) == 0.0
 
     # 7. PositionSpec::FromAbsolute(1) skips position 0 (drowse sink-skipping semantics)
-    hp_abs = loupe.HookProgram()
+    hp_abs = melatonin.HookProgram()
     hp_abs.set_units("blocks.2.attn.z", [0, 1], 0.0, positions=("from_abs", 1))
     hp_abs.read("blocks.2.attn.z")
     out_abs = lp_model.forward(tokens, hooks=hp_abs)
@@ -335,11 +335,11 @@ def test_qwen3_5_08b_real_parity_and_greedy() -> None:
     hf_model = Qwen3_5ForConditionalGeneration.from_pretrained(
         snap, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
-    lp_model = loupe.Model.load(str(snap))
+    lp_model = melatonin.Model.load(str(snap))
 
     tokens = [785, 6722, 315, 9625, 374]
     hf_sites = capture_hf_qwen3_5_sites(hf_model, torch.tensor([tokens], dtype=torch.long))
-    _, lp_sites = run_loupe_all_sites(lp_model, tokens)
+    _, lp_sites = run_melatonin_all_sites(lp_model, tokens)
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=3e-3, min_cos_tol=0.9999, label="Qwen3.5-0.8B")
 
     # Recurrent + KV decode parity on real 24-layer Qwen3.5-0.8B
