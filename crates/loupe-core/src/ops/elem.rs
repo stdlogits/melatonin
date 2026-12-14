@@ -8,7 +8,7 @@ use crate::ops::shaders_b::{
     ADD_POS_EMBED_WGSL, CONCAT_3_WGSL, GELU_MUL_WGSL, SCALE_WGSL, SIGMOID_MUL_WGSL,
     SLICE_LAST_WGSL, SOFTCAP_WGSL, SPLIT_3_WGSL, SPLIT_QKV_WGSL, SPLIT_Q_GATE_WGSL, UNARY_ACT_WGSL,
 };
-use crate::ops::{dispatch_2d, Ops};
+use crate::ops::{dispatch_2d, dispatch_rows, Ops};
 use crate::tensor::{DType, Matrix, Tensor};
 
 #[repr(C)]
@@ -35,7 +35,7 @@ struct ArgmaxUniforms {
     batch: u32,
     seq_len: u32,
     vocab_size: u32,
-    _pad: u32,
+    grid_x: u32,
 }
 
 impl Ops {
@@ -292,11 +292,12 @@ impl Ops {
             &entries,
         );
 
+        let (wg_x, wg_y, grid_x) = dispatch_rows(batch);
         let u = ArgmaxUniforms {
             batch: batch as u32,
             seq_len: seq_len as u32,
             vocab_size: vocab_size as u32,
-            _pad: 0,
+            grid_x,
         };
         let (u_chunk, u_off) = uniforms.push(&u);
         let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -323,7 +324,7 @@ impl Ops {
         });
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(batch as u32, 1, 1);
+        pass.dispatch_workgroups(wg_x, wg_y, 1);
 
         Ok(out)
     }

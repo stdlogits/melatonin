@@ -686,7 +686,7 @@ struct Uniforms {
     n_v_heads: u32,
     d_k: u32,
     d_v: u32,
-    _pad0: u32,
+    grid_x: u32,
     _pad1: u32,
 };
 
@@ -707,7 +707,7 @@ fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let head_job = wg.x;
+    let head_job = wg.y * u.grid_x + wg.x;
     if (head_job >= u.batch * u.n_v_heads) { return; }
     let hv = head_job % u.n_v_heads;
     let b = head_job / u.n_v_heads;
@@ -794,6 +794,10 @@ struct Uniforms {
     d_v: u32,
     norm_eps: f32,
     bd_stride: u32, // offset of decay inside packed `bd` buffer
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -816,7 +820,7 @@ fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let head_job = wg.x;
+    let head_job = wg.y * u.grid_x + wg.x;
     if (head_job >= u.batch * u.n_v_heads) { return; }
     let hv = head_job % u.n_v_heads;
     let b = head_job / u.n_v_heads;
@@ -1020,7 +1024,7 @@ struct Uniforms {
     d_model: u32,
     inter_dim: u32,
     act_mode: u32, // 0 = silu, 1 = gelu_pytorch_tanh
-    _pad0: u32,
+    grid_x: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -1040,8 +1044,10 @@ fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let i_idx = wg.x * 4u + lid.y;
-    let pair = wg.y; // row * top_k + slot
+    let i_groups = (u.inter_dim + 3u) / 4u;
+    let job = wg.y * u.grid_x + wg.x;
+    let pair = job / i_groups;
+    let i_idx = (job - pair * i_groups) * 4u + lid.y;
     let tid = lid.x;
 
     var g_acc: f32 = 0.0;
@@ -1097,6 +1103,10 @@ struct Uniforms {
     top_k: u32,
     d_model: u32,
     inter_dim: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -1112,8 +1122,10 @@ fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let d_idx = wg.x * 4u + lid.y;
-    let pair = wg.y;
+    let d_groups = (u.d_model + 3u) / 4u;
+    let job = wg.y * u.grid_x + wg.x;
+    let pair = job / d_groups;
+    let d_idx = (job - pair * d_groups) * 4u + lid.y;
     let tid = lid.x;
 
     var acc: f32 = 0.0;

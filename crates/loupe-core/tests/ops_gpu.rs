@@ -192,3 +192,39 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let st = state_bank.get("gate").unwrap().to_vec_f32_blocking(&ctx).unwrap();
     assert!((st[0] - 15.0).abs() < 1e-5);
 }
+
+#[test]
+fn test_oversized_dispatch_exceeding_65535_workgroups() {
+    let ctx = GpuContext::new_blocking().expect("gpu init");
+    let ops = Ops::new(ctx.clone());
+
+    // N = 262_148 rows with M = 1 requires 65_537 GEMV workgroups (> WebGPU's 65_535 limit).
+    let n = 262_148usize;
+    let k = 8usize;
+    let x_data: Vec<f32> = (0..k).map(|i| (i as f32 + 1.0) * 0.25).collect();
+    let mut w_data = vec![0.0f32; n * k];
+    let probe_rows = [0usize, 1, 65_535 * 4 - 1, 65_535 * 4, 262_144, n - 1];
+    for &r in &probe_rows {
+        for ki in 0..k {
+            w_data[r * k + ki] = ((r % 97) as f32 * 0.01) + (ki as f32 * 0.1);
+        }
+    }
+
+    let x = Tensor::from_f32_slice(&ctx, "x-big", vec![1, 1, k], &x_data).unwrap();
+    let w = Matrix::from_f32(&ctx, "w-big", n, k, &w_data).unwrap();
+    let mut uniforms = ops.new_uniform_arena();
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let y = ops.linear(&mut enc, &mut uniforms, &x, &w, None).unwrap();
+    uniforms.upload();
+    ctx.queue.submit([enc.finish()]);
+    let got = y.to_vec_f32_blocking(&ctx).unwrap();
+    assert_eq!(got.len(), n);
+
+    for &r in &probe_rows {
+        let expected: f32 = (0..k).map(|ki| x_data[ki] * w_data[r * k + ki]).sum();
+        let diff = (got[r] - expected).abs();
+        assert!(diff < 1e-4, "row {r}: got={} expected={expected} diff={diff}", got[r]);
+    }
+}

@@ -9,7 +9,7 @@ use crate::ops::shaders_b::{
     DELTANET_GATE_WEIGHT_WGSL, DELTANET_QUERY_KEY_WGSL, DELTANET_QUERY_READ_REDUCE_WGSL,
     DELTANET_RULE_WGSL, DELTANET_RULE_WITH_READ_WGSL,
 };
-use crate::ops::{dispatch_2d, Ops};
+use crate::ops::{dispatch_2d, dispatch_rows, Ops};
 use crate::tensor::{DType, Tensor};
 
 #[repr(C)]
@@ -61,7 +61,7 @@ struct DeltaRuleUniforms {
     n_v_heads: u32,
     d_k: u32,
     d_v: u32,
-    _pad0: u32,
+    grid_x: u32,
     _pad1: u32,
 }
 
@@ -85,6 +85,10 @@ struct DeltaRuleReadUniforms {
     d_v: u32,
     norm_eps: f32,
     bd_stride: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -453,6 +457,7 @@ impl Ops {
                 "main",
                 &entries,
             );
+            let (wx, wy, grid_x) = dispatch_rows(batch * n_v_heads);
             let u = DeltaRuleUniforms {
                 batch: batch as u32,
                 seq_len: seq_len as u32,
@@ -460,7 +465,7 @@ impl Ops {
                 n_v_heads: n_v_heads as u32,
                 d_k: d_k as u32,
                 d_v: d_v as u32,
-                _pad0: 0,
+                grid_x,
                 _pad1: 0,
             };
             let (uc, uo) = uniforms.push(&u);
@@ -508,7 +513,7 @@ impl Ops {
             });
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups((batch * n_v_heads) as u32, 1, 1);
+            pass.dispatch_workgroups(wx, wy, 1);
             return Ok((out_o, None));
         };
 
@@ -604,6 +609,7 @@ impl Ops {
                 "main",
                 &entries,
             );
+            let (wx, wy, grid_x) = dispatch_rows(batch * n_v_heads);
             let u = DeltaRuleReadUniforms {
                 batch: batch as u32,
                 seq_len: seq_len as u32,
@@ -613,6 +619,10 @@ impl Ops {
                 d_v: d_v as u32,
                 norm_eps,
                 bd_stride: bd_len as u32,
+                grid_x,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
             let (uc, uo) = uniforms.push(&u);
             let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -663,7 +673,7 @@ impl Ops {
             });
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups((batch * n_v_heads) as u32, 1, 1);
+            pass.dispatch_workgroups(wx, wy, 1);
         }
 
         // Reduce read_sq over value heads per key head, sqrt, sign by q

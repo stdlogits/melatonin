@@ -1103,6 +1103,13 @@ impl<'a> HookRunner<'a> {
                     let (wx, wy) = dispatch_2d(tensor.numel(), 256);
                     [wx, wy, 1]
                 });
+                let max_wg = self.ops.ctx.limits.max_compute_workgroups_per_dimension;
+                if wg[0] > max_wg || wg[1] > max_wg || wg[2] > max_wg {
+                    return Err(LoupeError::InvalidHook(format!(
+                        "custom hook workgroups {:?} exceed adapter limit {max_wg}",
+                        wg
+                    )));
+                }
                 if wg[0] > 0 && wg[1] > 0 && wg[2] > 0 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("custom-hook"),

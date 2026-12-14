@@ -370,12 +370,16 @@ def make_gemma3_tiny() -> pathlib.Path:
 
 
 def make_gemma4_12b_tiny() -> pathlib.Path:
-    """Shrunk from google/gemma-4-12B (Gemma4Unified): k_eq_v, global_head_dim, proportional RoPE, layer_scalar."""
+    """Shrunk from cached google/gemma-4-12B real config.json, preserving all text_config options."""
     out_dir = FIXTURES / "gemma4_12b_tiny"
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(208)
-    cfg = Gemma4UnifiedTextConfig(
+    snap = _find_cached_snapshot("google/gemma-4-12B")
+    tc = json.loads((snap / "config.json").read_text())["text_config"] if snap and (snap / "config.json").exists() else {}
+    tc = dict(tc)
+    tc.update(
         vocab_size=256,
+        vocab_size_per_layer_input=256,
         hidden_size=64,
         intermediate_size=128,
         num_hidden_layers=4,
@@ -384,27 +388,11 @@ def make_gemma4_12b_tiny() -> pathlib.Path:
         num_global_key_value_heads=1,
         head_dim=16,
         global_head_dim=32,
-        attention_k_eq_v=True,
         sliding_window=4,
-        layer_types=["sliding_attention", "sliding_attention", "full_attention", "sliding_attention"],
-        rms_norm_eps=1e-6,
-        final_logit_softcapping=30.0,
-        hidden_size_per_layer_input=0,
-        num_kv_shared_layers=0,
-        use_double_wide_mlp=False,
-        tie_word_embeddings=True,
-        rope_parameters={
-            "full_attention": {
-                "partial_rotary_factor": 0.25,
-                "rope_theta": 1000000.0,
-                "rope_type": "proportional",
-            },
-            "sliding_attention": {
-                "rope_theta": 10000.0,
-                "rope_type": "default",
-            },
-        },
+        layer_types=["sliding_attention", "sliding_attention", "full_attention", "full_attention"],
     )
+    tc.pop("model_type", None)
+    cfg = Gemma4UnifiedTextConfig(**tc)
     model = Gemma4UnifiedForCausalLM(cfg).to(torch.float32)
     _randomize_norms(model)
     with torch.no_grad():
@@ -415,11 +403,14 @@ def make_gemma4_12b_tiny() -> pathlib.Path:
 
 
 def make_gemma4_e2b_tiny() -> pathlib.Path:
-    """Shrunk from google/gemma-4-E2B: Per-Layer Embeddings, KV sharing, double-wide MLP, proportional RoPE."""
+    """Shrunk from cached google/gemma-4-E2B real config.json, preserving all text_config options."""
     out_dir = FIXTURES / "gemma4_e2b_tiny"
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(209)
-    cfg = Gemma4TextConfig(
+    snap = _find_cached_snapshot("google/gemma-4-E2B")
+    tc = json.loads((snap / "config.json").read_text())["text_config"] if snap and (snap / "config.json").exists() else {}
+    tc = dict(tc)
+    tc.update(
         vocab_size=256,
         vocab_size_per_layer_input=256,
         hidden_size=64,
@@ -427,12 +418,10 @@ def make_gemma4_e2b_tiny() -> pathlib.Path:
         hidden_size_per_layer_input=16,
         num_hidden_layers=5,
         num_kv_shared_layers=2,
-        use_double_wide_mlp=True,
         num_attention_heads=4,
         num_key_value_heads=1,
         head_dim=16,
         global_head_dim=32,
-        attention_k_eq_v=False,
         sliding_window=4,
         layer_types=[
             "sliding_attention",
@@ -441,21 +430,10 @@ def make_gemma4_e2b_tiny() -> pathlib.Path:
             "sliding_attention",
             "full_attention",
         ],
-        rms_norm_eps=1e-6,
-        final_logit_softcapping=30.0,
-        tie_word_embeddings=True,
-        rope_parameters={
-            "full_attention": {
-                "partial_rotary_factor": 0.25,
-                "rope_theta": 1000000.0,
-                "rope_type": "proportional",
-            },
-            "sliding_attention": {
-                "rope_theta": 10000.0,
-                "rope_type": "default",
-            },
-        },
     )
+    tc.pop("model_type", None)
+    tc.pop("dtype", None)
+    cfg = Gemma4TextConfig(**tc)
     model = Gemma4ForCausalLM(cfg).to(torch.float32)
     _randomize_norms(model)
     with torch.no_grad():

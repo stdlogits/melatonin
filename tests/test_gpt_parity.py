@@ -176,6 +176,18 @@ def test_pythia_70m_real_parity_hooks_and_greedy() -> None:
         hf_sites, lp_sites, max_abs_tol=1e-2, rel_tol=5e-4, min_cos_tol=0.99999, label="pythia-70m"
     )
 
+    # Conditioning check against HF fp64: Pythia-70m L4-L5 queries reach ~970 with sharp softmax,
+    # causing ~1e-4 relative f32 sensitivity; verify loupe is no worse than HF fp32 against fp64.
+    hf64 = AutoModelForCausalLM.from_pretrained(
+        ckpt, dtype=torch.float64, attn_implementation="eager", local_files_only=True
+    ).eval()
+    with torch.no_grad():
+        logits64 = hf64(input_ids=torch.tensor([tokens], dtype=torch.long), use_cache=False).logits.detach().cpu().numpy()
+    err_hf32 = float(np.max(np.abs(hf_sites["logits"].astype(np.float64) - logits64)))
+    err_lp = float(np.max(np.abs(lp_sites["logits"].astype(np.float64) - logits64)))
+    print(f"[pythia-70m vs fp64] logits err: hf_fp32={err_hf32:.3e}, loupe={err_lp:.3e}")
+    assert err_lp <= err_hf32 * 1.1
+
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label="pythia-70m", max_abs_tol=1e-2)
     check_greedy_parity(hf_model, lp_model, tokens, steps=32, label="pythia-70m")
 

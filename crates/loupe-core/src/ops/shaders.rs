@@ -43,7 +43,7 @@ struct Uniforms {
     k: u32,
     col_offset: u32,
     has_bias: u32,
-    _pad0: u32,
+    grid_x: u32,
     _pad1: u32,
 };
 
@@ -60,8 +60,10 @@ fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let row = wg.x * 4u + lid.y;
-    let m_idx = wg.y;
+    let n_groups = (u.n_chunk + 3u) / 4u;
+    let job = wg.y * u.grid_x + wg.x;
+    let m_idx = job / n_groups;
+    let row = (job - m_idx * n_groups) * 4u + lid.y;
     let tid = lid.x;
 
     var acc: f32 = 0.0;
@@ -107,7 +109,7 @@ struct Uniforms {
     k: u32,
     col_offset: u32,
     has_bias: u32,
-    _pad0: u32,
+    grid_x: u32,
     _pad1: u32,
 };
 
@@ -127,9 +129,13 @@ fn main(
 ) {
     let lx = lid.x;
     let ly = lid.y;
-    let m_row = wg.y * 16u + ly;
-    let n_col = wg.x * 16u + lx;
-    let w_load_row = wg.x * 16u + ly;
+    let n_tiles = (u.n_chunk + 15u) / 16u;
+    let tile_id = wg.y * u.grid_x + wg.x;
+    let tm = tile_id / n_tiles;
+    let tn = tile_id - tm * n_tiles;
+    let m_row = tm * 16u + ly;
+    let n_col = tn * 16u + lx;
+    let w_load_row = tn * 16u + ly;
 
     var acc: f32 = 0.0;
     let num_tiles = (u.k + 15u) / 16u;
@@ -553,7 +559,7 @@ struct Uniforms {
     batch: u32,
     seq_len: u32,
     vocab_size: u32,
-    _pad: u32,
+    grid_x: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -568,7 +574,7 @@ fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let b = wg.x;
+    let b = wg.y * u.grid_x + wg.x;
     if (b >= u.batch) {
         return;
     }

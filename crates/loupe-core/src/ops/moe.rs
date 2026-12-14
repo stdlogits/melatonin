@@ -7,7 +7,7 @@ use crate::ops::shaders_b::{
     MOE_COMBINE_WGSL, MOE_DENSE_ACT_SYNC_WGSL, MOE_EXPERT_ACT_WGSL, MOE_EXPERT_DOWN_WGSL,
     MOE_EXPERT_NORM_WGSL, MOE_EXPERT_RESCALE_WGSL, MOE_ROUTER_TOPK_WGSL,
 };
-use crate::ops::{dispatch_2d, Ops};
+use crate::ops::{dispatch_2d, dispatch_rows, Ops};
 use crate::tensor::{DType, Tensor};
 
 #[repr(C)]
@@ -31,7 +31,7 @@ struct ExpertActUniforms {
     d_model: u32,
     inter_dim: u32,
     act_mode: u32,
-    _pad0: u32,
+    grid_x: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -43,6 +43,10 @@ struct ExpertDownUniforms {
     top_k: u32,
     d_model: u32,
     inter_dim: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -201,13 +205,15 @@ impl Ops {
             "main",
             &entries,
         );
+        let total_wg = inter_dim.div_ceil(4) * (batch * seq_len * top_k);
+        let (wg_x, wg_y, grid_x) = dispatch_rows(total_wg);
         let u = ExpertActUniforms {
             n_tokens: (batch * seq_len) as u32,
             top_k: top_k as u32,
             d_model: d_model as u32,
             inter_dim: inter_dim as u32,
             act_mode,
-            _pad0: 0,
+            grid_x,
             _pad1: 0,
             _pad2: 0,
         };
@@ -242,8 +248,6 @@ impl Ops {
                 },
             ],
         });
-        let wg_x = (inter_dim as u32).div_ceil(4);
-        let wg_y = (batch * seq_len * top_k) as u32;
         if wg_x > 0 && wg_y > 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("moe-expert-act"),
@@ -287,11 +291,17 @@ impl Ops {
             "main",
             &entries,
         );
+        let total_wg = d_model.div_ceil(4) * (batch * seq_len * top_k);
+        let (wg_x, wg_y, grid_x) = dispatch_rows(total_wg);
         let u = ExpertDownUniforms {
             n_tokens: (batch * seq_len) as u32,
             top_k: top_k as u32,
             d_model: d_model as u32,
             inter_dim: inter_dim as u32,
+            grid_x,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         let (uc, uo) = uniforms.push(&u);
         let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -320,8 +330,6 @@ impl Ops {
                 },
             ],
         });
-        let wg_x = (d_model as u32).div_ceil(4);
-        let wg_y = (batch * seq_len * top_k) as u32;
         if wg_x > 0 && wg_y > 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("moe-expert-down"),

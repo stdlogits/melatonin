@@ -4,7 +4,7 @@ use crate::device::UniformArena;
 use crate::error::{LoupeError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders::{MATMUL_GEMV_WGSL, MATMUL_TILED_WGSL};
-use crate::ops::Ops;
+use crate::ops::{dispatch_rows, Ops};
 use crate::tensor::{DType, Matrix, Tensor};
 
 #[repr(C)]
@@ -16,7 +16,7 @@ struct MatmulUniforms {
     k: u32,
     col_offset: u32,
     has_bias: u32,
-    _pad0: u32,
+    grid_x: u32,
     _pad1: u32,
 }
 
@@ -73,6 +73,15 @@ impl Ops {
         let has_bias = u32::from(bias.is_some());
 
         for chunk in &w.chunks {
+            let total_wg = if use_gemv {
+                chunk.rows.div_ceil(4) * m
+            } else {
+                chunk.rows.div_ceil(16) * m.div_ceil(16)
+            };
+            let (wg_x, wg_y, grid_x) = dispatch_rows(total_wg);
+            if wg_x == 0 {
+                continue;
+            }
             let u = MatmulUniforms {
                 m: m as u32,
                 n_chunk: chunk.rows as u32,
@@ -80,7 +89,7 @@ impl Ops {
                 k: k as u32,
                 col_offset: chunk.row_start as u32,
                 has_bias,
-                _pad0: 0,
+                grid_x,
                 _pad1: 0,
             };
             let (u_chunk, u_off) = uniforms.push(&u);
@@ -117,15 +126,7 @@ impl Ops {
             });
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[u_off]);
-            if use_gemv {
-                let wg_x = (chunk.rows as u32).div_ceil(4);
-                let wg_y = m as u32;
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            } else {
-                let wg_x = (chunk.rows as u32).div_ceil(16);
-                let wg_y = (m as u32).div_ceil(16);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
         Ok(out)
