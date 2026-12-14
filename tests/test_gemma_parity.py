@@ -203,7 +203,7 @@ def test_gemma3_270m_real_parity() -> None:
     tokens = [2, 818, 5279, 529, 6081, 563]
     hf_sites = _capture_gemma_sites(hf_model, torch.tensor([tokens], dtype=torch.long), family="gemma3")
     _, lp_sites = run_loupe_all_sites(lp_model, tokens)
-    compare_site_dicts(hf_sites, lp_sites, max_abs_tol=3e-3, min_cos_tol=0.9999, label="gemma-3-270m")
+    compare_site_dicts(hf_sites, lp_sites, max_abs_tol=3e-3, rel_tol=1e-5, min_cos_tol=0.9999, label="gemma-3-270m")
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label="gemma-3-270m", max_abs_tol=2e-3)
     check_greedy_parity(hf_model, lp_model, tokens, steps=32, label="gemma-3-270m")
 
