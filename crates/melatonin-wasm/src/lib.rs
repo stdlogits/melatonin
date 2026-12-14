@@ -7,7 +7,7 @@ use melatonin_core::{
     LoadedModel, Matrix, PatchSource, PhaseFilter, PositionSpec, PreloadedWeightSource,
     PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, WeightDtype, WriteOp,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
@@ -599,7 +599,8 @@ impl WasmModel {
                 WeightDtype::F32 => "f32",
             },
         });
-        serde_wasm_bindgen::to_value(&val).map_err(js_err)
+        val.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_err)
     }
 
     pub fn site_names(&self) -> Array {
@@ -626,7 +627,8 @@ impl WasmModel {
                 })
             })
             .collect();
-        serde_wasm_bindgen::to_value(&list).map_err(js_err)
+        list.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_err)
     }
 
     pub fn new_session(&self, max_seq: usize) -> WasmSession {

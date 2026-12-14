@@ -30,8 +30,19 @@ export interface HfTokenizerJson {
         pretokenizers?: Array<{
             type?: string;
             replacement?: string;
+            pattern?: {
+                Regex?: string;
+                String?: string;
+            };
         }>;
         replacement?: string;
+        pattern?: {
+            Regex?: string;
+            String?: string;
+        };
+    };
+    normalizer?: {
+        type?: string;
     };
 }
 export declare class Tokenizer {
@@ -41,6 +52,8 @@ export declare class Tokenizer {
     private readonly mergeRanks;
     private readonly mode;
     private readonly metaspaceChar;
+    private readonly splitRegex;
+    private readonly nfcNormalize;
     private readonly bpeCache;
     private constructor();
     static fromJson(json: string | HfTokenizerJson): Tokenizer;

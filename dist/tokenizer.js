@@ -6,6 +6,22 @@
  * ~1.5-2.5 MB of regex/Unicode tables to the WebGPU binary. Consumers may also bypass this
  * and pass raw token ID arrays from `@huggingface/transformers` or any custom tokenizer.
  */
+const DEFAULT_BYTE_LEVEL_REGEX = /'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu;
+/** Convert Rust/Python inline `(?i:...)` ASCII contractions into JS RegExp syntax. */
+function compilePreTokenizerRegex(pattern) {
+    if (!pattern)
+        return DEFAULT_BYTE_LEVEL_REGEX;
+    const translated = pattern.replace(/\(\?i:([^)]+)\)/g, (_m, inner) => {
+        const ci = inner.replace(/[a-zA-Z]/g, (ch) => `[${ch.toLowerCase()}${ch.toUpperCase()}]`);
+        return `(?:${ci})`;
+    });
+    try {
+        return new RegExp(translated, "gu");
+    }
+    catch {
+        return DEFAULT_BYTE_LEVEL_REGEX;
+    }
+}
 /** Standard GPT-2 / Qwen / Pythia / OLMo byte-to-unicode table. */
 function buildByteEncoder() {
     const bs = [];
@@ -43,6 +59,8 @@ export class Tokenizer {
     mergeRanks;
     mode;
     metaspaceChar;
+    splitRegex;
+    nfcNormalize;
     bpeCache = new Map();
     constructor(json) {
         this.vocab = new Map();
@@ -75,6 +93,11 @@ export class Tokenizer {
             this.vocab.has("\u2581the");
         this.mode = usesMetaspace ? "metaspace" : "byte_level";
         this.metaspaceChar = json.decoder?.replacement ?? json.pre_tokenizer?.replacement ?? "\u2581";
+        const splitPat = json.pre_tokenizer?.pattern?.Regex ??
+            json.pre_tokenizer?.pretokenizers?.find((p) => p.type === "Split" && p.pattern?.Regex)
+                ?.pattern?.Regex;
+        this.splitRegex = compilePreTokenizerRegex(splitPat);
+        this.nfcNormalize = json.normalizer?.type === "NFC";
     }
     static fromJson(json) {
         const parsed = typeof json === "string" ? JSON.parse(json) : json;
@@ -153,8 +176,9 @@ export class Tokenizer {
                     ids.push(sid);
                 continue;
             }
+            const textSeg = this.nfcNormalize ? seg.text.normalize("NFC") : seg.text;
             if (this.mode === "metaspace") {
-                const norm = seg.text.replace(/ /g, this.metaspaceChar);
+                const norm = textSeg.replace(/ /g, this.metaspaceChar);
                 for (const piece of this.bpe(norm)) {
                     const id = this.vocab.get(piece);
                     if (id !== undefined) {
@@ -173,7 +197,7 @@ export class Tokenizer {
             }
             else {
                 // GPT-2 / Qwen / Pythia byte-level pre-tokenization
-                const chunks = seg.text.match(/'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu) ?? [seg.text];
+                const chunks = textSeg.match(this.splitRegex) ?? [textSeg];
                 for (const chunk of chunks) {
                     const bytes = UTF8_ENC.encode(chunk);
                     let encoded = "";
@@ -202,7 +226,28 @@ export class Tokenizer {
         }
         const joined = pieces.join("");
         if (this.mode === "metaspace") {
-            return joined.split(this.metaspaceChar).join(" ");
+            // Decode SentencePiece / Gemma byte-fallback tokens (<0xXX>) as raw UTF-8 bytes.
+            const out = [];
+            let pendingBytes = [];
+            const flushBytes = () => {
+                if (pendingBytes.length > 0) {
+                    out.push(UTF8_DEC.decode(Uint8Array.from(pendingBytes)));
+                    pendingBytes = [];
+                }
+            };
+            for (const piece of pieces) {
+                if (piece.length === 6 && piece.startsWith("<0x") && piece.endsWith(">")) {
+                    const byteVal = Number.parseInt(piece.slice(3, 5), 16);
+                    if (!Number.isNaN(byteVal)) {
+                        pendingBytes.push(byteVal);
+                        continue;
+                    }
+                }
+                flushBytes();
+                out.push(piece.split(this.metaspaceChar).join(" "));
+            }
+            flushBytes();
+            return out.join("");
         }
         const bytes = [];
         for (const ch of joined) {
