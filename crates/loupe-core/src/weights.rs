@@ -22,12 +22,16 @@ fn decode_view_f32(name: &str, view: safetensors::tensor::TensorView<'_>) -> Res
     let out = match view.dtype() {
         StDtype::F32 => bytemuck::cast_slice::<u8, f32>(raw).to_vec(),
         StDtype::BF16 => raw
-            .chunks_exact(2)
-            .map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16::from_le_bytes(b).to_f32())
             .collect(),
         StDtype::F16 => raw
-            .chunks_exact(2)
-            .map(|b| f16::from_le_bytes([b[0], b[1]]).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f16::from_le_bytes(b).to_f32())
             .collect(),
         other => {
             return Err(LoupeError::WeightLoad(format!(

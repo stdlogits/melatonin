@@ -35,21 +35,21 @@ impl GpuContext {
         let adapter_info = adapter.get_info();
         let adapter_limits = adapter.limits();
 
-        let mut required_limits = wgpu::Limits::default();
-        required_limits.max_buffer_size = adapter_limits.max_buffer_size;
-        required_limits.max_storage_buffer_binding_size =
-            adapter_limits.max_storage_buffer_binding_size;
-        required_limits.max_compute_workgroup_storage_size =
-            adapter_limits.max_compute_workgroup_storage_size;
-        required_limits.max_compute_invocations_per_workgroup =
-            adapter_limits.max_compute_invocations_per_workgroup;
-        required_limits.max_compute_workgroup_size_x = adapter_limits.max_compute_workgroup_size_x;
-        required_limits.max_compute_workgroup_size_y = adapter_limits.max_compute_workgroup_size_y;
-        required_limits.max_compute_workgroup_size_z = adapter_limits.max_compute_workgroup_size_z;
-        required_limits.max_compute_workgroups_per_dimension =
-            adapter_limits.max_compute_workgroups_per_dimension;
-        required_limits.max_storage_buffers_per_shader_stage =
-            adapter_limits.max_storage_buffers_per_shader_stage;
+        let required_limits = wgpu::Limits {
+            max_buffer_size: adapter_limits.max_buffer_size,
+            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+            max_compute_workgroup_storage_size: adapter_limits.max_compute_workgroup_storage_size,
+            max_compute_invocations_per_workgroup: adapter_limits
+                .max_compute_invocations_per_workgroup,
+            max_compute_workgroup_size_x: adapter_limits.max_compute_workgroup_size_x,
+            max_compute_workgroup_size_y: adapter_limits.max_compute_workgroup_size_y,
+            max_compute_workgroup_size_z: adapter_limits.max_compute_workgroup_size_z,
+            max_compute_workgroups_per_dimension: adapter_limits
+                .max_compute_workgroups_per_dimension,
+            max_storage_buffers_per_shader_stage: adapter_limits
+                .max_storage_buffers_per_shader_stage,
+            ..Default::default()
+        };
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {

@@ -44,13 +44,13 @@ impl Ops {
         }
         let dim = *shape.last().unwrap();
         let num_rows: usize = shape[..shape.len() - 1].iter().product();
-        if let Some(w) = weight {
-            if w.numel() != dim {
-                return Err(LoupeError::ShapeMismatch(format!(
-                    "rms_norm weight len {} != dim {dim}",
-                    w.numel()
-                )));
-            }
+        if let Some(w) = weight
+            && w.numel() != dim
+        {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "rms_norm weight len {} != dim {dim}",
+                w.numel()
+            )));
         }
 
         let out = self.alloc_tensor("rms-norm-out", shape.to_vec(), DType::F32);

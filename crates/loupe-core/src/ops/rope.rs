@@ -38,6 +38,7 @@ pub fn build_default_inv_freq(
 
 impl Ops {
     /// Apply half-rotation RoPE to `x` of shape `[batch, seq_len, n_heads, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
     pub fn rope(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -55,7 +56,10 @@ impl Ops {
             )));
         }
         let (batch, seq_len, n_heads, head_dim) = (s[0], s[1], s[2], s[3]);
-        if rotary_dim > head_dim || rotary_dim % 2 != 0 || inv_freq.numel() != rotary_dim / 2 {
+        if rotary_dim > head_dim
+            || !rotary_dim.is_multiple_of(2)
+            || inv_freq.numel() != rotary_dim / 2
+        {
             return Err(LoupeError::ShapeMismatch(format!(
                 "invalid rotary_dim {rotary_dim} for head_dim {head_dim} and inv_freq len {}",
                 inv_freq.numel()

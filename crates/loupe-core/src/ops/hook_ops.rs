@@ -232,6 +232,7 @@ impl<'a> HookRunner<'a> {
         Ok((s[0], s[1], dim, trailing))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_read(
         &mut self,
         site: &str,
@@ -452,6 +453,7 @@ impl<'a> HookRunner<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gather_rows(
         &self,
         tensor: &Tensor,

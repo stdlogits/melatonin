@@ -1,0 +1,790 @@
+use std::sync::Arc;
+
+use serde::Deserialize;
+
+use crate::cache::{KvCache, LayerCache, Session};
+use crate::device::GpuContext;
+use crate::error::{LoupeError, Result};
+use crate::hooks::{ForwardOutput, HookProgram, Phase, RunContext};
+use crate::model::ModelInfo;
+use crate::ops::hook_ops::HookRunner;
+use crate::ops::norm::RmsNormMode;
+use crate::ops::rope::build_default_inv_freq;
+use crate::ops::Ops;
+use crate::site::{SiteDescriptor, SiteKind};
+use crate::tensor::{Matrix, Tensor};
+use crate::weights::WeightSource;
+
+fn default_rms_eps() -> f32 {
+    1e-6
+}
+
+fn default_hidden_act() -> String {
+    "silu".to_owned()
+}
+
+fn default_max_pos() -> usize {
+    40960
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Qwen3Config {
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    #[serde(default)]
+    pub head_dim: Option<usize>,
+    #[serde(default = "default_rms_eps")]
+    pub rms_norm_eps: f32,
+    #[serde(default)]
+    pub rope_theta: Option<f64>,
+    #[serde(default)]
+    pub rope_parameters: Option<serde_json::Value>,
+    #[serde(default = "default_max_pos")]
+    pub max_position_embeddings: usize,
+    #[serde(default)]
+    pub attention_bias: bool,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+    #[serde(default)]
+    pub sliding_window: Option<usize>,
+    #[serde(default)]
+    pub layer_types: Option<Vec<String>>,
+    #[serde(default = "default_hidden_act")]
+    pub hidden_act: String,
+}
+
+impl Qwen3Config {
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+            .unwrap_or(self.hidden_size / self.num_attention_heads)
+    }
+
+    pub fn resolved_rope_theta(&self) -> f64 {
+        if let Some(params) = &self.rope_parameters
+            && let Some(theta) = params.get("rope_theta").and_then(|v| v.as_f64())
+        {
+            return theta;
+        }
+        self.rope_theta.unwrap_or(1_000_000.0)
+    }
+
+    pub fn layer_sliding_window(&self, layer_idx: usize) -> Option<usize> {
+        let is_sliding = self
+            .layer_types
+            .as_ref()
+            .and_then(|v| v.get(layer_idx))
+            .is_some_and(|t| t == "sliding_attention");
+        if is_sliding {
+            self.sliding_window
+        } else {
+            None
+        }
+    }
+}
+
+struct Qwen3LayerWeights {
+    input_layernorm: Tensor,
+    q_proj: Matrix,
+    q_bias: Option<Tensor>,
+    k_proj: Matrix,
+    k_bias: Option<Tensor>,
+    v_proj: Matrix,
+    v_bias: Option<Tensor>,
+    o_proj: Matrix,
+    o_bias: Option<Tensor>,
+    q_norm: Tensor,
+    k_norm: Tensor,
+    post_attention_layernorm: Tensor,
+    gate_proj: Matrix,
+    up_proj: Matrix,
+    down_proj: Matrix,
+}
+
+pub struct Qwen3Model {
+    pub ops: Arc<Ops>,
+    pub config: Qwen3Config,
+    info: ModelInfo,
+    sites: Vec<SiteDescriptor>,
+    embed_tokens: Matrix,
+    layers: Vec<Qwen3LayerWeights>,
+    norm: Tensor,
+    lm_head: Matrix,
+    inv_freq: Tensor,
+}
+
+fn load_matrix(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> Result<Matrix> {
+    let (shape, data) = source.load_f32(name)?;
+    if shape.len() != 2 {
+        return Err(LoupeError::WeightLoad(format!(
+            "expected 2D matrix for {name}, got {shape:?}"
+        )));
+    }
+    Matrix::from_f32(ctx, name, shape[0], shape[1], &data)
+}
+
+fn load_vec(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> Result<Tensor> {
+    let (shape, data) = source.load_f32(name)?;
+    Tensor::from_f32_slice(ctx, name, shape, &data)
+}
+
+fn load_opt_vec(
+    ctx: &GpuContext,
+    source: &dyn WeightSource,
+    name: &str,
+) -> Result<Option<Tensor>> {
+    if source.contains(name) {
+        Ok(Some(load_vec(ctx, source, name)?))
+    } else {
+        Ok(None)
+    }
+}
+
+impl Qwen3Model {
+    pub fn load(ctx: Arc<GpuContext>, source: &dyn WeightSource) -> Result<Self> {
+        let cfg_str = source.config_json()?;
+        let config: Qwen3Config = serde_json::from_str(&cfg_str)?;
+        if config.hidden_act != "silu" {
+            return Err(LoupeError::Unsupported(format!(
+                "qwen3 hidden_act '{}' not supported (expected 'silu')",
+                config.hidden_act
+            )));
+        }
+
+        let head_dim = config.head_dim();
+        let ops = Ops::new(Arc::clone(&ctx));
+
+        let embed_tokens = load_matrix(&ctx, source, "model.embed_tokens.weight")?;
+        let lm_head = if config.tie_word_embeddings || !source.contains("lm_head.weight") {
+            embed_tokens.clone()
+        } else {
+            load_matrix(&ctx, source, "lm_head.weight")?
+        };
+        let norm = load_vec(&ctx, source, "model.norm.weight")?;
+
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for l in 0..config.num_hidden_layers {
+            let p = format!("model.layers.{l}");
+            layers.push(Qwen3LayerWeights {
+                input_layernorm: load_vec(&ctx, source, &format!("{p}.input_layernorm.weight"))?,
+                q_proj: load_matrix(&ctx, source, &format!("{p}.self_attn.q_proj.weight"))?,
+                q_bias: if config.attention_bias {
+                    load_opt_vec(&ctx, source, &format!("{p}.self_attn.q_proj.bias"))?
+                } else {
+                    None
+                },
+                k_proj: load_matrix(&ctx, source, &format!("{p}.self_attn.k_proj.weight"))?,
+                k_bias: if config.attention_bias {
+                    load_opt_vec(&ctx, source, &format!("{p}.self_attn.k_proj.bias"))?
+                } else {
+                    None
+                },
+                v_proj: load_matrix(&ctx, source, &format!("{p}.self_attn.v_proj.weight"))?,
+                v_bias: if config.attention_bias {
+                    load_opt_vec(&ctx, source, &format!("{p}.self_attn.v_proj.bias"))?
+                } else {
+                    None
+                },
+                o_proj: load_matrix(&ctx, source, &format!("{p}.self_attn.o_proj.weight"))?,
+                o_bias: if config.attention_bias {
+                    load_opt_vec(&ctx, source, &format!("{p}.self_attn.o_proj.bias"))?
+                } else {
+                    None
+                },
+                q_norm: load_vec(&ctx, source, &format!("{p}.self_attn.q_norm.weight"))?,
+                k_norm: load_vec(&ctx, source, &format!("{p}.self_attn.k_norm.weight"))?,
+                post_attention_layernorm: load_vec(
+                    &ctx,
+                    source,
+                    &format!("{p}.post_attention_layernorm.weight"),
+                )?,
+                gate_proj: load_matrix(&ctx, source, &format!("{p}.mlp.gate_proj.weight"))?,
+                up_proj: load_matrix(&ctx, source, &format!("{p}.mlp.up_proj.weight"))?,
+                down_proj: load_matrix(&ctx, source, &format!("{p}.mlp.down_proj.weight"))?,
+            });
+        }
+
+        let inv_freq = build_default_inv_freq(&ctx, head_dim, config.resolved_rope_theta())?;
+
+        let info = ModelInfo {
+            model_type: "qwen3".to_owned(),
+            num_layers: config.num_hidden_layers,
+            hidden_size: config.hidden_size,
+            intermediate_size: config.intermediate_size,
+            num_attention_heads: config.num_attention_heads,
+            num_key_value_heads: config.num_key_value_heads,
+            head_dim,
+            vocab_size: config.vocab_size,
+            max_position_embeddings: config.max_position_embeddings,
+        };
+
+        let sites = build_qwen3_sites(&info);
+
+        Ok(Self {
+            ops,
+            config,
+            info,
+            sites,
+            embed_tokens,
+            layers,
+            norm,
+            lm_head,
+            inv_freq,
+        })
+    }
+
+    pub fn info(&self) -> &ModelInfo {
+        &self.info
+    }
+
+    pub fn sites(&self) -> &[SiteDescriptor] {
+        &self.sites
+    }
+
+    pub fn new_session(&self, batch_size: usize, max_seq: usize) -> Session {
+        let head_dim = self.info.head_dim;
+        let layers = (0..self.info.num_layers)
+            .map(|l| {
+                LayerCache::Kv(KvCache::new(
+                    &self.ops.ctx,
+                    batch_size,
+                    self.info.num_key_value_heads,
+                    max_seq,
+                    head_dim,
+                    self.config.layer_sliding_window(l),
+                ))
+            })
+            .collect();
+        Session::new(layers, batch_size, max_seq)
+    }
+
+    /// Encode the full Qwen3 forward pass into `encoder`, returning `(logits_tensor, hook_runner)`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_forward<'a>(
+        &'a self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        hooks: &'a HookProgram,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut crate::device::UniformArena,
+    ) -> Result<(Tensor, HookRunner<'a>, usize)> {
+        if batch_size == 0 || !input_ids.len().is_multiple_of(batch_size) {
+            return Err(LoupeError::ShapeMismatch(format!(
+                "input_ids len {} not divisible by batch_size {batch_size}",
+                input_ids.len()
+            )));
+        }
+        let seq_len = input_ids.len() / batch_size;
+        if seq_len == 0 {
+            return Err(LoupeError::ShapeMismatch("seq_len must be > 0".into()));
+        }
+
+        let (pos_offset, phase, step) = if let Some(sess) = session.as_deref() {
+            if sess.batch_size != batch_size {
+                return Err(LoupeError::ShapeMismatch(format!(
+                    "session batch_size {} != {batch_size}",
+                    sess.batch_size
+                )));
+            }
+            let phase = if sess.pos == 0 {
+                Phase::Prefill
+            } else {
+                Phase::Decode
+            };
+            (sess.pos, phase, sess.step)
+        } else {
+            (0, Phase::Prefill, 0)
+        };
+
+        let total_kv = pos_offset + seq_len;
+        let run_ctx = RunContext {
+            batch: batch_size,
+            seq_len,
+            pos_offset,
+            phase,
+            step,
+        };
+
+        let mut ephemeral_session = if session.is_none() {
+            Some(self.new_session(batch_size, seq_len))
+        } else {
+            None
+        };
+        let active_session = match session {
+            Some(s) => s,
+            None => ephemeral_session.as_mut().unwrap(),
+        };
+
+        let token_tensor =
+            Tensor::from_u32_slice(&self.ops.ctx, "input-ids", vec![batch_size, seq_len], input_ids)?;
+
+        let mut runner = HookRunner::new(&self.ops, hooks, run_ctx, None);
+
+        // Wait: if a hook references `state_slot`, bind from `active_session.state_bank`!
+        // We can run the loop with a local runner that borrows `&active_session.state_bank`,
+        // then extract `pending_reads` and `gpu_cache` into a detached runner before mutating
+        // `active_session.pos` / `step`.
+        let (logits, pending_reads, gpu_cache) = {
+            let mut local_runner =
+                HookRunner::new(&self.ops, hooks, run_ctx, Some(&active_session.state_bank));
+
+            let mut x = self
+                .ops
+                .embed(encoder, uniforms, &token_tensor, &self.embed_tokens, batch_size, seq_len)?;
+            local_runner.visit("embed", &x, encoder, uniforms)?;
+
+            let eps = self.config.rms_norm_eps;
+            let n_heads = self.info.num_attention_heads;
+            let n_kv_heads = self.info.num_key_value_heads;
+            let head_dim = self.info.head_dim;
+            let scale = (head_dim as f32).powf(-0.5);
+
+            for (l, layer) in self.layers.iter().enumerate() {
+                local_runner.visit(&format!("blocks.{l}.resid_pre"), &x, encoder, uniforms)?;
+
+                let ln1 = self.ops.rms_norm(
+                    encoder,
+                    uniforms,
+                    &x,
+                    Some(&layer.input_layernorm),
+                    eps,
+                    RmsNormMode::Standard,
+                )?;
+                local_runner.visit(&format!("blocks.{l}.ln1.out"), &ln1, encoder, uniforms)?;
+
+                let q_proj = self
+                    .ops
+                    .linear(encoder, uniforms, &ln1, &layer.q_proj, layer.q_bias.as_ref())?
+                    .reshape(vec![batch_size, seq_len, n_heads, head_dim])?;
+                let q = self.ops.rms_norm(
+                    encoder,
+                    uniforms,
+                    &q_proj,
+                    Some(&layer.q_norm),
+                    eps,
+                    RmsNormMode::Standard,
+                )?;
+                drop(q_proj);
+                local_runner.visit(&format!("blocks.{l}.attn.q"), &q, encoder, uniforms)?;
+
+                let k_proj = self
+                    .ops
+                    .linear(encoder, uniforms, &ln1, &layer.k_proj, layer.k_bias.as_ref())?
+                    .reshape(vec![batch_size, seq_len, n_kv_heads, head_dim])?;
+                let k = self.ops.rms_norm(
+                    encoder,
+                    uniforms,
+                    &k_proj,
+                    Some(&layer.k_norm),
+                    eps,
+                    RmsNormMode::Standard,
+                )?;
+                drop(k_proj);
+                local_runner.visit(&format!("blocks.{l}.attn.k"), &k, encoder, uniforms)?;
+
+                let v = self
+                    .ops
+                    .linear(encoder, uniforms, &ln1, &layer.v_proj, layer.v_bias.as_ref())?
+                    .reshape(vec![batch_size, seq_len, n_kv_heads, head_dim])?;
+                drop(ln1);
+                local_runner.visit(&format!("blocks.{l}.attn.v"), &v, encoder, uniforms)?;
+
+                let q_rot = self.ops.rope(
+                    encoder,
+                    uniforms,
+                    &q,
+                    &self.inv_freq,
+                    head_dim,
+                    pos_offset,
+                    1.0,
+                )?;
+                drop(q);
+                local_runner.visit(&format!("blocks.{l}.attn.q_rot"), &q_rot, encoder, uniforms)?;
+
+                let k_rot = self.ops.rope(
+                    encoder,
+                    uniforms,
+                    &k,
+                    &self.inv_freq,
+                    head_dim,
+                    pos_offset,
+                    1.0,
+                )?;
+                drop(k);
+                local_runner.visit(&format!("blocks.{l}.attn.k_rot"), &k_rot, encoder, uniforms)?;
+
+                let kv = active_session
+                    .kv_layer(l)
+                    .ok_or_else(|| LoupeError::Config(format!("missing KV cache for layer {l}")))?;
+                self.ops
+                    .kv_cache_update(encoder, uniforms, &k_rot, &v, kv, pos_offset)?;
+                drop(k_rot);
+                drop(v);
+
+                let pattern = self.ops.attn_scores_softmax(
+                    encoder, uniforms, &q_rot, kv, total_kv, pos_offset, scale, None,
+                )?;
+                drop(q_rot);
+                local_runner.visit(
+                    &format!("blocks.{l}.attn.pattern"),
+                    &pattern,
+                    encoder,
+                    uniforms,
+                )?;
+
+                let z = self
+                    .ops
+                    .attn_weighted_v(encoder, uniforms, &pattern, kv)?
+                    .reshape(vec![batch_size, seq_len, n_heads * head_dim])?;
+                drop(pattern);
+                local_runner.visit(&format!("blocks.{l}.attn.z"), &z, encoder, uniforms)?;
+
+                let attn_out = self
+                    .ops
+                    .linear(encoder, uniforms, &z, &layer.o_proj, layer.o_bias.as_ref())?;
+                drop(z);
+                local_runner.visit(&format!("blocks.{l}.attn.out"), &attn_out, encoder, uniforms)?;
+
+                let resid_mid = self.ops.add(encoder, uniforms, &x, &attn_out)?;
+                drop(x);
+                drop(attn_out);
+                local_runner.visit(
+                    &format!("blocks.{l}.resid_mid"),
+                    &resid_mid,
+                    encoder,
+                    uniforms,
+                )?;
+
+                let ln2 = self.ops.rms_norm(
+                    encoder,
+                    uniforms,
+                    &resid_mid,
+                    Some(&layer.post_attention_layernorm),
+                    eps,
+                    RmsNormMode::Standard,
+                )?;
+                local_runner.visit(&format!("blocks.{l}.ln2.out"), &ln2, encoder, uniforms)?;
+
+                let gate = self
+                    .ops
+                    .linear(encoder, uniforms, &ln2, &layer.gate_proj, None)?;
+                local_runner.visit(&format!("blocks.{l}.mlp.gate"), &gate, encoder, uniforms)?;
+
+                let up = self
+                    .ops
+                    .linear(encoder, uniforms, &ln2, &layer.up_proj, None)?;
+                drop(ln2);
+                local_runner.visit(&format!("blocks.{l}.mlp.up"), &up, encoder, uniforms)?;
+
+                let act = self.ops.silu_mul(encoder, uniforms, &gate, &up)?;
+                drop(gate);
+                drop(up);
+                local_runner.visit(&format!("blocks.{l}.mlp.act"), &act, encoder, uniforms)?;
+
+                let mlp_out = self
+                    .ops
+                    .linear(encoder, uniforms, &act, &layer.down_proj, None)?;
+                drop(act);
+                local_runner.visit(&format!("blocks.{l}.mlp.out"), &mlp_out, encoder, uniforms)?;
+
+                x = self.ops.add(encoder, uniforms, &resid_mid, &mlp_out)?;
+                drop(resid_mid);
+                drop(mlp_out);
+                local_runner.visit(&format!("blocks.{l}.resid_post"), &x, encoder, uniforms)?;
+            }
+
+            let norm_final = self.ops.rms_norm(
+                encoder,
+                uniforms,
+                &x,
+                Some(&self.norm),
+                eps,
+                RmsNormMode::Standard,
+            )?;
+            drop(x);
+            local_runner.visit("norm_final", &norm_final, encoder, uniforms)?;
+
+            let logits = self
+                .ops
+                .linear(encoder, uniforms, &norm_final, &self.lm_head, None)?;
+            drop(norm_final);
+            local_runner.visit("logits", &logits, encoder, uniforms)?;
+
+            (logits, local_runner.pending_reads, local_runner.gpu_cache)
+        };
+
+        active_session.pos = total_kv;
+        if phase == Phase::Decode {
+            active_session.step += 1;
+        }
+
+        runner.pending_reads = pending_reads;
+        runner.gpu_cache = gpu_cache;
+        Ok((logits, runner, seq_len))
+    }
+
+    pub async fn forward_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+    ) -> Result<ForwardOutput> {
+        let mut uniforms = self.ops.new_uniform_arena();
+        let mut encoder =
+            self.ops
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("qwen3-forward"),
+                });
+
+        let (logits, runner, _) =
+            self.encode_forward(input_ids, batch_size, session, hooks, &mut encoder, &mut uniforms)?;
+
+        uniforms.upload();
+        self.ops.ctx.queue.submit([encoder.finish()]);
+
+        let (reads, gpu_cache) = runner.finish_reads_async().await?;
+        Ok(ForwardOutput {
+            logits,
+            reads,
+            gpu_cache,
+        })
+    }
+
+    /// Prefill `prompt_ids` and greedily generate `max_new_tokens` tokens using GPU argmax and KV caching.
+    pub async fn generate_greedy_async(
+        &self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        hooks: &HookProgram,
+    ) -> Result<Vec<u32>> {
+        if prompt_ids.is_empty() {
+            return Err(LoupeError::ShapeMismatch("prompt_ids cannot be empty".into()));
+        }
+        if max_new_tokens == 0 {
+            return Ok(Vec::new());
+        }
+
+        let max_seq = prompt_ids.len() + max_new_tokens;
+        let mut session = self.new_session(1, max_seq);
+        let mut uniforms = self.ops.new_uniform_arena();
+        let mut generated = Vec::with_capacity(max_new_tokens);
+
+        let mut next_input: Vec<u32> = prompt_ids.to_vec();
+        for _ in 0..max_new_tokens {
+            uniforms.reset();
+            let mut encoder =
+                self.ops
+                    .ctx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("qwen3-greedy-step"),
+                    });
+            let (logits, runner, _) = self.encode_forward(
+                &next_input,
+                1,
+                Some(&mut session),
+                hooks,
+                &mut encoder,
+                &mut uniforms,
+            )?;
+            let argmax_t = self.ops.argmax_last(&mut encoder, &mut uniforms, &logits)?;
+            let staging = self.ops.ctx.create_staging_read_buffer("argmax-readback", 4);
+            encoder.copy_buffer_to_buffer(argmax_t.buffer(), 0, &staging, 0, 4);
+
+            uniforms.upload();
+            self.ops.ctx.queue.submit([encoder.finish()]);
+
+            let _ = runner.finish_reads_async().await?;
+            let ids = self.ops.ctx.read_staging_u32_async(&staging, 1).await?;
+            let next_tok = ids[0];
+            generated.push(next_tok);
+            next_input.clear();
+            next_input.push(next_tok);
+        }
+
+        Ok(generated)
+    }
+}
+
+fn build_qwen3_sites(info: &ModelInfo) -> Vec<SiteDescriptor> {
+    let mut sites = Vec::with_capacity(3 + info.num_layers * 17);
+    let d = info.hidden_size;
+    let ff = info.intermediate_size;
+    let h = info.num_attention_heads;
+    let kv_h = info.num_key_value_heads;
+    let hd = info.head_dim;
+
+    sites.push(SiteDescriptor::new(
+        "embed",
+        None,
+        SiteKind::Embed,
+        vec![d],
+        None,
+        "Token embeddings entering block 0",
+    ));
+
+    for l in 0..info.num_layers {
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.resid_pre"),
+            Some(l),
+            SiteKind::Residual,
+            vec![d],
+            None,
+            "Residual stream entering block",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.ln1.out"),
+            Some(l),
+            SiteKind::Norm,
+            vec![d],
+            None,
+            "Output of input_layernorm",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.attn.q"),
+            Some(l),
+            SiteKind::AttentionQ,
+            vec![h, hd],
+            Some(hd),
+            "Queries after q_norm, before RoPE",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.attn.k"),
+            Some(l),
+            SiteKind::AttentionK,
+            vec![kv_h, hd],
+            Some(hd),
+            "Keys after k_norm, before RoPE",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.attn.v"),
+            Some(l),
+            SiteKind::AttentionV,
+            vec![kv_h, hd],
+            Some(hd),
+            "Values after v_proj",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.attn.q_rot"),
+            Some(l),
+            SiteKind::AttentionQRot,
+            vec![h, hd],
+            Some(hd),
+            "Queries after RoPE",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.attn.k_rot"),
+            Some(l),
+            SiteKind::AttentionKRot,
+            vec![kv_h, hd],
+            Some(hd),
+            "Keys after RoPE, written to KV cache",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.attn.pattern"),
+            Some(l),
+            SiteKind::AttentionPattern,
+            vec![],
+            None,
+            "Post-softmax attention weights [B, n_heads, T_q, T_total]",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.attn.z"),
+            Some(l),
+            SiteKind::AttentionZ,
+            vec![h * hd],
+            Some(hd),
+            "Concatenated head outputs entering o_proj (head h = slice h of width head_dim)",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.attn.out"),
+            Some(l),
+            SiteKind::AttentionOut,
+            vec![d],
+            None,
+            "Attention output added to residual stream",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.resid_mid"),
+            Some(l),
+            SiteKind::Residual,
+            vec![d],
+            None,
+            "Residual stream after attention, entering MLP",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.ln2.out"),
+            Some(l),
+            SiteKind::Norm,
+            vec![d],
+            None,
+            "Output of post_attention_layernorm",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.mlp.gate"),
+            Some(l),
+            SiteKind::MlpGate,
+            vec![ff],
+            Some(1),
+            "MLP gate_proj output pre-SiLU",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.mlp.up"),
+            Some(l),
+            SiteKind::MlpUp,
+            vec![ff],
+            Some(1),
+            "MLP up_proj output",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.mlp.act"),
+            Some(l),
+            SiteKind::MlpAct,
+            vec![ff],
+            Some(1),
+            "MLP neuron activations silu(gate) * up entering down_proj",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.mlp.out"),
+            Some(l),
+            SiteKind::MlpOut,
+            vec![d],
+            None,
+            "MLP output added to residual stream",
+        ));
+        sites.push(SiteDescriptor::new(
+            format!("blocks.{l}.resid_post"),
+            Some(l),
+            SiteKind::Residual,
+            vec![d],
+            None,
+            "Residual stream leaving block",
+        ));
+    }
+
+    sites.push(SiteDescriptor::new(
+        "norm_final",
+        None,
+        SiteKind::Norm,
+        vec![d],
+        None,
+        "Output of final decoder RMSNorm entering lm_head",
+    ));
+    sites.push(SiteDescriptor::new(
+        "logits",
+        None,
+        SiteKind::Logits,
+        vec![info.vocab_size],
+        None,
+        "Output logits from lm_head",
+    ));
+
+    sites
+}

@@ -145,6 +145,7 @@ impl Ops {
     }
 
     /// Stage 1 of GQA attention: returns `pattern` (`[B, n_heads, seq_q, total_kv]`).
+    #[allow(clippy::too_many_arguments)]
     pub fn attn_scores_softmax(
         &self,
         encoder: &mut wgpu::CommandEncoder,
