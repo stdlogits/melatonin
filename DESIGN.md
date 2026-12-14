@@ -102,7 +102,7 @@ Inside `forward_pass`, the model executes its op sequence and calls `hook_runner
 A `HookProgram` maps `SiteId -> Vec<HookAction>`. Actions on a site execute in exact registration order, so reads can inspect pre-intervention values, post-intervention values, or both.
 
 Every action carries:
-- **`positions: PositionSpec`**: `All`, `Last`, `Range { start, end }`, `Indices(Vec<u32>)` (relative to the current pass's `0..T`), or `Absolute(Vec<u32>)` (matched against `pos_offset + t`, enabling position-specific interventions across prefill and decode).
+- **`positions: PositionSpec`**: `All`, `Last`, `Range { start, end }`, `Indices(Vec<u32>)` (relative to the current pass's `0..T`), `Absolute(Vec<u32>)` (matched against `pos_offset + t`), or `FromAbsolute(usize)` (matches every position with `pos_offset + t >= start`, e.g., `FromAbsolute(1)` skips attention-sink position 0 during prefill and matches every decode step).
 - **`phase: PhaseFilter`**: `Any`, `PrefillOnly`, `DecodeOnly`, or `StepRange { start, end }`.
 
 #### Reads
@@ -262,6 +262,14 @@ Using the same `blocks.{L}.attn.*` prefix means `attn.z` is always the input to 
 | `blocks.{L}.attn.proj` | `[B, T, d_model]` | Output of `o_proj` before `post_attention_layernorm` (Olmicro). |
 | `blocks.{L}.attn.out` | `[B, T, d_model]` | Mixer contribution added to the residual stream. |
 
+**Query-neuron ablation semantics (Gated DeltaNet):**
+A query neuron `n = h * d_k + c` owns row `c` of the recurrent state matrix `S_t` across key head `h`'s value heads. Its two sides correspond to two distinct causal interventions:
+- **Key-side ablation (`blocks.{L}.attn.k` or `blocks.{L}.attn.query_key`):** Zeroing (or editing) channel `n` on `attn.k` directly edits `k̂_{t,c}`; writing to `attn.query_key` propagates back to `k̂_{t,c} = query_key'_{t,c} / max(β̄_t, 1e-30)` before the delta-rule update. Zeroing prevents slot `c` from writing `k̂_{t,c} u_t` into `S_t` and removes it from the prediction `k̂_t^T S_{t-1}` (while preserving existing decayed state from earlier tokens).
+- **Query-side ablation (`blocks.{L}.attn.q`):** Zeroing (or editing) channel `n` on `attn.q` edits `q̂_{t,c}` before the readout `o_t = Σ_c q̂_{t,c} S_t[c, :]`. Zeroing stops slot `c` from contributing to `o_t` (and zeroes `attn.query_read` on channel `n`) while leaving the recurrent memory `S_t` intact for future tokens.
+- **`blocks.{L}.attn.query_read` is a derived readout magnitude** (computed inside the recurrent pass only when hooked to keep the shader within WebGPU's 8-storage-buffer limit). Reads match `neuron_lens.query_neurons.sides`; interventions target `attn.q` (read side) or `attn.k` / `attn.query_key` (write side).
+- **L2-norm epsilon:** `loupe` follows HF's `l2norm(x, eps=1e-6) = x * rsqrt(sum(x^2) + 1e-6)` so all forward activations and logits match HF to `~1e-6`. (`neuron_lens/query_neurons.py` uses `F.normalize(eps=1e-6)` = `x / max(||x||, 1e-6)`, which agrees on trained weights for `pos >= 1` and differs only when `||x||^2 ~ 1e-6` such as 1-tap `conv1d` at position 0.)
+- **Recurrent execution:** The delta-rule kernel runs sequentially over `t = 0..T` per `(batch, v_head)` workgroup carrying the same `S` and `conv_tail` buffers across steps, so full prefill, step-by-step decode, and mixed prefill-then-decode execute identical arithmetic.
+
 ### 3.4 MLP Sites (`blocks.{L}.mlp.*`)
 
 #### Dense Gated MLP (SwiGLU / GeGLU)
@@ -292,10 +300,10 @@ Used by: `qwen3_moe`, `qwen3_5_moe`, `gemma4` (when `enable_moe_block = true`).
 | `blocks.{L}.mlp.router_logits` | `[B, T, E]` | Raw router logits (`gate(x)` / `router.proj(norm(x) * scale * d^{-1/2})`). |
 | `blocks.{L}.mlp.router_weights` | `[B, T, top_k]` | Top-k routing weights `ρ` (renormalized where configured; times `per_expert_scale` in Gemma 4). |
 | `blocks.{L}.mlp.router_indices` | `[B, T, top_k]` (`u32`) | Selected expert IDs. |
-| `blocks.{L}.mlp.act` | logical `[B, T, E*I + I_sh]` | **MoE neurons:** routed neuron `e*I + i` has activation `ρ * act(g) * u` (0 when unrouted); shared expert neuron `E*I + j` comes last with `σ(s) * act(g) * u`. Stored sparsely on GPU as `[B, T, top_k, I]` + optional `[B, T, I_sh]`; unit gathers and writes index directly into active slots. |
-| `blocks.{L}.mlp.expert_out` | sparse `[B, T, top_k, d_model]` | Per-active-expert weighted output `ρ * down_proj_e(act_e)`. |
-| `blocks.{L}.mlp.expert_norm` | `[B, T, E]` | **Expert activation:** `‖expert_out_e‖` (0 for inactive experts). |
-| `blocks.{L}.mlp.shared.act` | `[B, T, I_sh]` | Shared expert activation (with sigmoid gate) when present (`qwen3_5_moe`, Gemma 4 parallel dense MLP). |
+| `blocks.{L}.mlp.act` | `[B, T, E*I + I_sh]` | **MoE neurons:** routed neuron `e*I + i` has activation `ρ * act(g) * u` (0 when unrouted); shared expert neuron `E*I + j` comes last with `σ(s) * act(g) * u`. Materialized only when `mlp.act` is hooked; writes sync back into active expert slots (`[B, T, top_k, I]`) and shared expert activations before `down_proj`. |
+| `blocks.{L}.mlp.expert_out` | sparse `[B, T, top_k, d_model]` | Per-active-expert weighted output `down_proj_e(ρ * act_e)`. |
+| `blocks.{L}.mlp.expert_norm` | `[B, T, E]` | **Expert activation:** `‖expert_out_e‖` (0 for inactive experts). Writing to `mlp.expert_norm` (e.g., `set_units(..., [e], 0.0)`) rescales active `expert_out[row, slot, :]` by `new_norm / old_norm` before combining into `mlp.out`. |
+| `blocks.{L}.mlp.shared.act` | `[B, T, I_sh]` | Shared expert activation (with sigmoid gate) when present (`qwen3_5_moe`). |
 | `blocks.{L}.mlp.out` | `[B, T, d_model]` | Combined MLP contribution added to the residual stream. |
 
 ### 3.5 Architecture-Specific Summary Table
@@ -318,25 +326,20 @@ Used by: `qwen3_moe`, `qwen3_5_moe`, `gemma4` (when `enable_moe_block = true`).
 
 ## 4. Phase Roadmap
 
-### Phase A (Current)
+### Phase A (Complete)
 - `DESIGN.md` and Cargo workspace (`loupe-core`, `loupe-py`).
 - Core `wgpu` runtime (`GpuContext`, `UniformArena`, `BufferPool`, `KernelCache`, `Ops`, `HookProgram`, `Session`/`Cache`/`StateBank`, `SafetensorsLoader` with `bf16 -> f32` and large-matrix row sharding).
 - `qwen3` end-to-end (prefill, KV-cached decode, greedy generation, all sites readable and writable including dual-frame `ProjectOut`, `SetUnits`, `MeanAblateUnits`, `Patch`, and `CustomWgsl`).
 - Live pytest parity harness against HF transformers on tiny random `qwen3` and `Qwen/Qwen3-0.6B` (per-site tolerances, hook parity, 32-step greedy decode).
-- Verify `loupe-core` builds cleanly for `wasm32-unknown-unknown`.
+- Verified `loupe-core` builds cleanly for `wasm32-unknown-unknown`.
 
-### Phase B — Architecture Coverage
-1. **Shared building blocks first:** `LayerNorm`, zero-centered `RMSNorm`, weightless `RMSNorm`, `gelu_pytorch_tanh`, `Conv1D` weight transpose, bias-enabled `linear`, partial RoPE, sliding-window attention, attention logit softcap, gated attention (`attn.gate`, `attn.z_pre_gate`), `GatedDeltaNet` (`causal_conv1d` + chunked/recurrent delta rule + `RMSNormGated` + query-neuron sites), and MoE (`topk_router`, sparse expert dispatch/combine, sparse unit gathers/writes, `expert_norm`).
-2. **Models in order of leverage (each verified with tiny random + cached real checkpoint parity):**
-   - `qwen3_5` (validates gated attention, Gated DeltaNet, attention neurons, query neurons, partial RoPE, zero-centered RMSNorm, VL prefix stripping — tested against `Qwen/Qwen3.5-0.8B`).
-   - `olmicro` and `olmo_hybrid` (reuses DeltaNet + adds `allow_neg_eigval`, separate convs, sandwich norms, `embed_norm`, `attn_gate`, NoPE — tested against `allenai/Olmicro-275M-base`).
-   - `qwen3_moe` and `qwen3_5_moe` (validates sparse MoE, shared expert, expert norms, sparse neuron hooks — tested on tiny random + `Qwen3-30B-A3B` / `Qwen3.5-35B-A3B` on `jobe` or sharded subset).
-   - `olmo3` (post-norm-only layout, full-width `q_norm`/`k_norm`, sliding window, YaRN RoPE).
-   - `gemma3_text` and `gemma4` (sandwich norms, `embed_scale`, logit softcaps, `v_norm`, KV-sharing layers, `layer_scalar`, PLE, parallel MoE).
-   - `gpt_neox` (Pythia: `LayerNorm`, parallel residual, fused QKV, biases, partial RoPE) and `gpt2` (learned positional embeddings, `Conv1D`, ungated GELU).
+### Phase B — Architecture Coverage (Complete)
+- Unified `DecoderModel` (`model/decoder.rs`) and Phase B WGSL kernels (`ops/shaders_b.rs`, `ops/deltanet.rs`, `ops/moe.rs`, `ops/norm.rs`, `ops/elem.rs`, `ops/rope.rs`): two-pass `LayerNorm`, `RMSNormGated`, `L2Norm`, exact erf GELU & Metal-safe clamped tanh GELU, `Conv1D` weight transpose, unaligned F32 safetensors decoding, YaRN and proportional RoPE, sliding-window attention, `GatedDeltaNet` (`causal_conv1d` + recurrent delta rule + `query_key`/`query_read`), sparse MoE (`topk_router`, active expert MLP, `expert_norm` rescaling, dense/sparse `mlp.act` sync), and `PositionSpec::FromAbsolute`.
+- All 11 target model families loaded and verified live against HF transformers and `neuron-lens` (`attn_neurons`, `query_neurons`, `experts`): `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen3_5_moe`, `olmicro`, `olmo_hybrid`, `olmo3`, `gemma3_text`, `gemma4` (both `gemma4_unified` / 12B and `gemma4` / E2B with PLE & KV sharing), `gpt_neox` (Pythia), and `gpt2`.
+- Real checkpoint parity + 32-step greedy decode verified on `Qwen/Qwen3-0.6B`, `Qwen/Qwen3.5-0.8B`, `allenai/Olmicro-275M-base`, `EleutherAI/pythia-70m`, and `openai-community/gpt2`.
 
 ### Phase C — Browser Delivery, Lens Reads, and Sampling
 1. **`loupe-wasm` crate (`wasm-bindgen`):** Async WebGPU init (`navigator.gpu`), streaming safetensors loader (HTTP range requests / IndexedDB cache), TypeScript API + `@stdlogits/loupe` package (`github:stdlogits/loupe#vX.Y.Z`), and Playwright headless-Chromium WebGPU smoke test.
-2. **GPU lens reads:** A dedicated `LensReader` op applying a per-layer linear lens matrix `J_L` (`[d_model, d_model]`) to a residual or direction, followed by `norm_final`, `lm_head`, and **GPU top-k** (two-stage workgroup top-k over vocab chunks) so `drowse.ai` and `neuron-lens.com` never pull `[151936]` floats to JS per token.
-3. **Sampling & stateful steering hooks:** GPU-side temperature, top-k, top-p, repetition penalty, RNG sampling; built-in `StateBank` hooks (`ProbeToState`, `GatedAdd`, `GatedProjectOut`) ready for the shared Rust drowse steering core.
+2. **GPU lens reads:** A dedicated `LensReader` op applying a per-layer linear lens matrix `J_L` (`[d_model, d_model]`) to a residual or direction, followed by `norm_final`, `lm_head`, and **GPU top-k** (two-stage workgroup top-k over vocab chunks) so `drowse.ai` and `neuron-lens.com` never pull `[vocab]` floats to JS per token.
+3. **Sampling & drowse runtime ops:** GPU-side temperature, top-k, top-p, repetition penalty, RNG sampling; built-in curved-manifold & geometry-feet ops backed by `StateBank` (pinning one canonical curved-vs-affine composition order across Python and browser), plus a single-readback per-token probe bundle so host-side trigger/gate logic incurs at most one small GPU->host sync per token.
 4. **Weight precision & optimization pass:** `f16` / quantized weights (Q4_K / Q8_0), subgroup-accelerated GEMM/GEMV, FlashAttention for long prefills, and fused residual+norm kernels — all confined behind `ops/` and `weights.rs`.

@@ -90,3 +90,36 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
   committed. No recorded outputs serve as goldens.
 - **Commits** are full sentences saying what is now true (see the history of the stdlogits repositories). Credit for
   Claude and Gemini goes in the README, not in commit trailers.
+
+## Layout
+
+- `DESIGN.md`: engine architecture, WGSL/buffer design, hook API, full site vocabulary across all 11 model families, and phase roadmap.
+- `crates/loupe-core/`: pure Rust + `wgpu` engine (native Metal/Vulkan and `wasm32-unknown-unknown`):
+  - `device.rs`, `tensor.rs`, `kernel_cache.rs`, `uniform.rs`, `weights.rs`, `cache.rs`, `hooks.rs`, `site.rs`, `error.rs`
+  - `ops/`: typed GPU ops and WGSL kernels (`shaders.rs`, `shaders_b.rs`, `hook_ops.rs`, `matmul.rs`, `attn.rs`, `norm.rs`, `rope.rs`, `elem.rs`, `embed.rs`, `deltanet.rs`, `moe.rs`)
+  - `model/`: `mod.rs` (`LoadedModel`), `qwen3.rs`, unified `decoder.rs`, plus loaders `qwen3_5.rs`, `qwen3_moe.rs`, `olmo.rs`, `gemma.rs`, `gpt.rs`
+- `crates/loupe-py/`: `pyo3` native Python extension (`loupe_native`), built into `python/build/` (gitignored).
+- `python/loupe/`: thin Python wrapper (`Model`, `Session`, `HookProgram`, `ForwardOutput`).
+- `scripts/`: `build_py.sh` (builds `python/build/loupe_native.so`) and `make_fixtures.py` (generates deterministic tiny random checkpoints into `fixtures/`, gitignored).
+- `tests/`: live parity suite against HF `transformers` and `neuron-lens` (`_parity_helpers.py`, `test_qwen3_parity.py`, `test_qwen3_5_parity.py`, `test_olmo_parity.py`, `test_moe_parity.py`, `test_gemma_parity.py`, `test_gpt_parity.py`).
+
+## Commands
+
+When running inside a sandbox where `~/.cargo` is read-only, prefix cargo commands with `export CARGO_HOME=$PWD/.cargo-home`.
+
+```bash
+# Rust checks (lint, unit tests, browser wasm32 target)
+PYO3_PYTHON=/Users/a9lim/.venv/bin/python cargo clippy --workspace -- -D warnings
+cargo test -p loupe-core
+cargo check -p loupe-core --target wasm32-unknown-unknown
+
+# Build the Python extension into python/build/loupe_native.so
+./scripts/build_py.sh
+
+# Generate tiny random parity fixtures into fixtures/ (offline)
+HF_HUB_OFFLINE=1 /Users/a9lim/.venv/bin/python scripts/make_fixtures.py
+
+# Run the full live HF + neuron-lens parity suite (offline)
+HF_HUB_OFFLINE=1 PYTHONPATH=python:python/build:/Users/a9lim/Work/neuron-lens:tests \
+  /Users/a9lim/.venv/bin/pytest -v -s
+```
