@@ -108,6 +108,7 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
 ## Layout
 
 - `DESIGN.md`: engine architecture, WGSL/buffer design, hook API, full site vocabulary across all 11 model families, Phase C browser delivery + interpretability ops, and roadmap.
+- `BENCHMARKS.md`: baseline Browser WebGPU vs Native Metal measurements (load, memory, prefill, decode, prepared hooks, lens reads) and per-op GPU timing map on real HF checkpoints.
 - `crates/melatonin-core/`: pure Rust + `wgpu` engine (native Metal/Vulkan and `wasm32-unknown-unknown`):
   - `device.rs`, `tensor.rs` (`DType`, `WeightDtype`, F32 & packed F16 `Matrix`), `kernel.rs`, `weights.rs` (`SafetensorsDir`, `InMemorySafetensors`, `PreloadedWeightSource`), `cache.rs`, `hooks.rs` (`HookProgram`, `PreparedHookProgram`), `site.rs`, `error.rs`
   - `ops/`: typed GPU ops and WGSL kernels (`shaders.rs`, `shaders_b.rs`, `shaders_c.rs`, `hook_ops.rs`, `interp.rs`, `matmul.rs`, `attn.rs`, `norm.rs`, `rope.rs`, `elem.rs`, `embed.rs`, `deltanet.rs`, `moe.rs`)
@@ -117,8 +118,8 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
 - `js/src/`: TypeScript API for `@stdlogits/melatonin` (`index.ts`, `weights.ts` with `WeightSource` / `HttpRangeWeightSource` / `InMemoryWeightSource`, `tokenizer.ts` zero-dep HF `tokenizer.json` BPE tokenizer).
 - `dist/`: committed compiled JS, `.d.ts`, and `dist/wasm/melatonin_wasm_bg.wasm` for tag-pinned npm installs (`github:stdlogits/melatonin#vX.Y.Z`, Ledger pattern).
 - `python/melatonin/`: thin Python wrapper (`Model`, `Session`, `HookProgram`, `PreparedHookProgram`, `Sae`, `ForwardOutput`, `GpuTensor`).
-- `scripts/`: `build_py.sh` (builds `python/build/melatonin_native.so`), `build_wasm.sh` (builds `dist/`), `check_wasm_dist.sh` (verifies committed `dist/` is current), and `make_fixtures.py` (generates deterministic tiny random checkpoints into `fixtures/`, gitignored).
-- `tests/`: live parity suite against HF `transformers` and `neuron-lens` (`_parity_helpers.py`, `test_qwen3_parity.py`, `test_qwen3_5_parity.py`, `test_olmo_parity.py`, `test_moe_parity.py`, `test_gemma_parity.py`, `test_gpt_parity.py`, `test_interp_ops_parity.py`) plus `browser_smoke.mjs` (headless Chromium WebGPU smoke test vs native `melatonin`).
+- `scripts/`: `build_py.sh` (builds `python/build/melatonin_native.so`), `build_wasm.sh` (builds `dist/`), `check_wasm_dist.sh` (verifies committed `dist/` is current), `make_fixtures.py` (generates deterministic tiny random checkpoints into `fixtures/`, gitignored), and `bench_real_models.mjs` (side-by-side Browser WebGPU vs Native Metal benchmark harness).
+- `tests/`: live parity suite against HF `transformers` and `neuron-lens` (`_parity_helpers.py`, `test_qwen3_parity.py`, `test_qwen3_5_parity.py`, `test_olmo_parity.py`, `test_moe_parity.py`, `test_gemma_parity.py`, `test_gpt_parity.py`, `test_interp_ops_parity.py`), `browser_smoke.mjs` (headless Chromium WebGPU smoke test vs native `melatonin`), and `browser_real_models.mjs` (real cached HF checkpoint verification in headless Chromium WebGPU).
 
 ## Commands
 
@@ -147,4 +148,13 @@ HF_HUB_OFFLINE=1 PYTHONPATH=python:python/build:/Users/a9lim/Work/neuron-lens:te
 
 # Run the headless Chromium WebGPU browser smoke test (f32, packed f16, C2 ops, Tokenizer)
 node tests/browser_smoke.mjs
+
+# Verify real cached HF checkpoints (Qwen3-0.6B, Qwen3.5-0.8B, Gemma-3-270m) in headless Chromium WebGPU
+HF_HUB_OFFLINE=1 node tests/browser_real_models.mjs
+
+# Run the side-by-side Browser WebGPU vs Native Metal baseline benchmark (packed f16)
+HF_HUB_OFFLINE=1 node scripts/bench_real_models.mjs
+
+# Run the native Metal hardware TIMESTAMP_QUERY per-op profiler (packed f16, or pass `f32`)
+cargo run --release -p melatonin-core --example profile_ops
 ```

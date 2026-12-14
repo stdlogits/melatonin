@@ -20,7 +20,9 @@
     "build:ts": "tsc -p tsconfig.json",
     "build": "./scripts/build_wasm.sh",
     "check:dist": "./scripts/check_wasm_dist.sh",
-    "test:browser": "node tests/browser_smoke.mjs"
+    "test:browser": "node tests/browser_smoke.mjs",
+    "test:real": "HF_HUB_OFFLINE=1 node tests/browser_real_models.mjs",
+    "bench": "HF_HUB_OFFLINE=1 node scripts/bench_real_models.mjs"
   },
   "devDependencies": {
     "playwright-core": "^1.52.0",
