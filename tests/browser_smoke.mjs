@@ -69,6 +69,43 @@ hp3_w.add("blocks.0.resid_pre", vec, scale=1.0)
 hp3_w.set_units("blocks.1.mlp.act", [0, 3, 7], 0.0)
 out3_w = m3.forward(q3_tokens, hooks=hp3_w)
 
+# v0.2 native reference: wire v1 + scale_shift_units + PerRow custom_wgsl (d=64 < 256) + StateBank
+per_row_wgsl = """
+struct HookContext {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+    n_pos: u32, n_rows: u32, grid_x: u32, _pad: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@group(0) @binding(4) var<storage, read> positions: array<u32>;
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.y * ctx.grid_x + wg.x;
+    if (row >= ctx.n_rows) { return; }
+    let b = row / ctx.n_pos;
+    let p = positions[row % ctx.n_pos];
+    let base = (b * ctx.seq_len + p) * ctx.dim;
+    var j = lid.x;
+    while (j < ctx.dim) {
+        x[base + j] = x[base + j] + params[0] * state[j];
+        j += 64u;
+    }
+}
+"""
+foot = np.linspace(-0.15, 0.15, 64, dtype=np.float32)
+hp3_v2 = melatonin.HookProgram()
+hp3_v2.scale_shift_units("blocks.0.mlp.act", [1, 5, 11], [0.5, 0.0, -1.0], [0.25, -0.5, 0.1], positions=[0, 3, 5])
+hp3_v2.custom_wgsl("blocks.1.resid_post", per_row_wgsl, params=[0.75], state_slot="foot", workgroups="per_row", positions=[0, 2, 5])
+v2_wire_json, v2_wire_bufs = hp3_v2.to_wire()
+sess_v2 = m3.new_session(max_seq=32)
+sess_v2.create_state_zeros("foot", 64)
+sess_v2.write_state("foot", foot)
+prep_v2 = m3.prepare_hooks_from_wire(v2_wire_json, v2_wire_bufs)
+out3_v2, _ = m3.forward_prepared(q3_tokens, prepared=prep_v2, session=sess_v2)
+
 # C2 native references on qwen3_tiny
 hp3_r = melatonin.HookProgram()
 hp3_r.read("blocks.1.resid_post")
@@ -112,6 +149,10 @@ print(json.dumps({
     "q3_mlp_act": np.asarray(out3.reads["blocks.0.mlp.act"]).ravel().tolist(),
     "q3_attn_z": np.asarray(out3.reads["blocks.1.attn.z"]).ravel().tolist(),
     "q3_hook_logits": np.asarray(out3_w.logits).ravel().tolist(),
+    "q3_v2_wire_json": v2_wire_json,
+    "q3_v2_wire_bufs": [b.tolist() for b in v2_wire_bufs],
+    "q3_v2_foot": foot.tolist(),
+    "q3_v2_logits": np.asarray(out3_v2.logits).ravel().tolist(),
     "q3_greedy": g3,
     "q3_lens_ids": np.asarray(lens_ref["top_ids"]).ravel().tolist(),
     "q3_lens_probs": np.asarray(lens_ref["top_probs"]).ravel().tolist(),
@@ -288,7 +329,7 @@ async function main() {
 
     await page.goto(url);
     const res = await page.evaluate(
-      async ({ baseUrl, q3Tokens, q35Tokens, tokText, tokWord, tokSpacedWord }) => {
+      async ({ baseUrl, q3Tokens, q35Tokens, tokText, tokWord, tokSpacedWord, v2WireJson, v2WireBufs, v2Foot }) => {
         const mod = await import(`${baseUrl}/dist/index.js`);
         const ctx = await mod.initMelatonin(`${baseUrl}/dist/wasm/melatonin_wasm_bg.wasm`);
 
@@ -315,7 +356,31 @@ async function main() {
           .setUnits("blocks.1.mlp.act", [0, 3, 7], 0.0);
         const prep3W = m3.prepareHooks(hp3W);
         const out3W = await m3.forward(q3Tokens, { hooks: prep3W });
+        // Toggle all inactive -> must match unhooked baseline logits
+        prep3W.setAllActive(false);
+        const out3WOff = await m3.forward(q3Tokens, { hooks: prep3W });
         prep3W.free();
+
+        // v0.2 wire format v1 + PerRow custom_wgsl (d=64 < 256) + @binding(4) positions + StateBank in-place ops
+        let rejectedBadWire = false;
+        try {
+          m3.prepareHooksFromWire(JSON.stringify({ format: 99, actions: [] }), []);
+        } catch (_e) {
+          rejectedBadWire = true;
+        }
+        const prepV2 = m3.prepareHooksFromWire(v2WireJson, v2WireBufs);
+        const sessV2 = m3.newSession(32);
+        sessV2.createStateZeros("foot", 64);
+        const hasBeforeReset = sessV2.hasState("foot");
+        sessV2.writeState("foot", v2Foot);
+        const out3V2 = await m3.forward(q3Tokens, { session: sessV2, hooks: prepV2 });
+        sessV2.zeroState("foot");
+        const footZeroed = Array.from(await sessV2.getState("foot"));
+        sessV2.reset();
+        const hasAfterReset = sessV2.hasState("foot");
+        sessV2.free();
+        prepV2.free();
+
         const g3 = Array.from(await m3.generateGreedy(q3Tokens.slice(0, 4), 16));
 
         // C2 ops in browser WebGPU
@@ -391,6 +456,14 @@ async function main() {
           q3MlpAct: Array.from(out3.reads["blocks.0.mlp.act"].data),
           q3AttnZ: Array.from(out3.reads["blocks.1.attn.z"].data),
           q3HookLogits: Array.from(out3W.logits),
+          q3HookOffLogits: Array.from(out3WOff.logits),
+          q3V2Logits: Array.from(out3V2.logits),
+          v2Checks: {
+            rejectedBadWire,
+            hasBeforeReset,
+            hasAfterReset,
+            footZeroMax: Math.max(...footZeroed.map((v) => Math.abs(v))),
+          },
           q3Greedy: g3,
           q3LensIds: Array.from(lensOut.topIds),
           q3LensProbs: Array.from(lensOut.topProbs),
@@ -421,6 +494,9 @@ async function main() {
         tokText: ref.tok_ref?.text ?? null,
         tokWord: ref.tok_ref?.word ?? null,
         tokSpacedWord: ref.tok_ref?.spaced_word ?? null,
+        v2WireJson: ref.q3_v2_wire_json,
+        v2WireBufs: ref.q3_v2_wire_bufs,
+        v2Foot: ref.q3_v2_foot,
       },
     );
 
@@ -430,6 +506,8 @@ async function main() {
       ["qwen3_tiny f32 blocks.0.mlp.act", maxAbs(res.q3MlpAct, ref.q3_mlp_act), cosSim(res.q3MlpAct, ref.q3_mlp_act), 1e-5],
       ["qwen3_tiny f32 blocks.1.attn.z", maxAbs(res.q3AttnZ, ref.q3_attn_z), cosSim(res.q3AttnZ, ref.q3_attn_z), 1e-5],
       ["qwen3_tiny f32 hooks (add+setUnits)", maxAbs(res.q3HookLogits, ref.q3_hook_logits), cosSim(res.q3HookLogits, ref.q3_hook_logits), 1e-5],
+      ["qwen3_tiny f32 hooks inactive mask", maxAbs(res.q3HookOffLogits, res.q3Logits), cosSim(res.q3HookOffLogits, res.q3Logits), 0],
+      ["qwen3_tiny f32 wire v1 (scaleShift+PerRow)", maxAbs(res.q3V2Logits, ref.q3_v2_logits), cosSim(res.q3V2Logits, ref.q3_v2_logits), 1e-5],
       ["qwen3_tiny f32 C2 lensRead probs", maxAbs(res.q3LensProbs, ref.q3_lens_probs), cosSim(res.q3LensProbs, ref.q3_lens_probs), 1e-6],
       ["qwen3_tiny f32 C2 lensRead probes", maxAbs(res.q3LensProbes, ref.q3_lens_probes), cosSim(res.q3LensProbes, ref.q3_lens_probes), 1e-6],
       ["qwen3_tiny f32 C2 topUnits scores", maxAbs(res.q3TopuPosScores, ref.q3_topu_pos_scores), cosSim(res.q3TopuPosScores, ref.q3_topu_pos_scores), 1e-6],
@@ -470,6 +548,9 @@ async function main() {
     }
     if (res.q3SampTok !== ref.q3_samp_tok || Math.abs(res.q3SampEnt - ref.q3_samp_ent) > 1e-6) {
       throw new Error(`C2 sampleNext mismatch: browser=(${res.q3SampTok},${res.q3SampEnt}) native=(${ref.q3_samp_tok},${ref.q3_samp_ent})`);
+    }
+    if (!res.v2Checks.rejectedBadWire || !res.v2Checks.hasBeforeReset || res.v2Checks.hasAfterReset || res.v2Checks.footZeroMax !== 0) {
+      throw new Error(`v0.2 browser wire/state checks failed: ${JSON.stringify(res.v2Checks)}`);
     }
     console.log(`  greedy 16 tokens: qwen3(f32)=match, qwen3(f16)=match, qwen3_5(f32)=match; C2 sampleNext token+entropy=exact match`);
 

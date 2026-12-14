@@ -509,3 +509,289 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert _max_abs(o_r.reads["u_act"], o_p.reads["u_act"]) == 0.0
         tok = int(np.argmax(o_r.logits[0, -1]))
     print("\n[C2 prepared_hooks] 8/8 decode steps: 0 payload uploads, 0.0 max_abs diff")
+
+
+def test_wire_format_v1_and_active_mask_parity():
+    """Verify shared wire format v1 round-trip, strict version validation, and PreparedHookProgram active mask."""
+    import json
+
+    assert melatonin.HOOK_PROGRAM_WIRE_VERSION == 1
+    ckpt = FIXTURES / "qwen3_tiny"
+    lm = melatonin.Model.load(str(ckpt))
+    d = lm.info["hidden_size"]
+    rng = np.random.default_rng(606)
+    vec0 = rng.standard_normal(d).astype(np.float32) * 0.25
+    vec1 = rng.standard_normal(d).astype(np.float32) * 0.25
+    tokens = [2, 9, 17, 31]
+
+    # Build via HookProgram, serialize to wire v1, reconstruct via from_wire and prepare_hooks_from_wire
+    hp = melatonin.HookProgram()
+    hp.add("blocks.0.resid_mid", vec0, scale=0.75)
+    hp.add("blocks.1.resid_post", vec1, scale=-0.5)
+    hp.read("blocks.1.resid_post", tag="post")
+    wire_json, wire_bufs = hp.to_wire()
+    parsed = json.loads(wire_json)
+    assert parsed["format"] == 1
+    assert len(parsed["actions"]) == 3
+    assert len(wire_bufs) == 2
+
+    hp_rt = melatonin.HookProgram.from_wire(wire_json, wire_bufs)
+    assert len(hp_rt) == 3
+    prep = lm.prepare_hooks_from_wire(wire_json, wire_bufs)
+    assert prep.num_actions == 3
+    assert prep.active == [True, True, True]
+
+    # Strict validation: unknown version, missing format, unknown field
+    with pytest.raises(RuntimeError, match="unsupported hook program wire format version"):
+        lm.prepare_hooks_from_wire(json.dumps({"format": 2, "actions": []}), [])
+    with pytest.raises(RuntimeError):
+        melatonin.HookProgram.from_wire(json.dumps({"actions": []}), [])
+    with pytest.raises(RuntimeError):
+        lm.prepare_hooks_from_wire(json.dumps({"format": 1, "actions": [], "unexpected": 1}), [])
+    with pytest.raises(RuntimeError):
+        prep.set_active([True, False])  # wrong length
+
+    # Baseline unhooked vs all-inactive prepared
+    base_out = lm.forward(tokens)
+    prep.set_all_active(False)
+    assert prep.active == [False, False, False]
+    off_out, _ = lm.forward_prepared(tokens, prepared=prep)
+    assert off_out.reads == {}
+    assert _max_abs(base_out.logits, off_out.logits) == 0.0
+
+    # Enable only action 0 + read action 2 -> matches single-add program bit-for-bit
+    prep.set_active([True, False, True])
+    hp_only0 = melatonin.HookProgram()
+    hp_only0.add("blocks.0.resid_mid", vec0, scale=0.75)
+    hp_only0.read("blocks.1.resid_post", tag="post")
+    ref0 = lm.forward(tokens, hooks=hp_only0)
+    got0, _ = lm.forward_prepared(tokens, prepared=prep)
+    assert _max_abs(got0.logits, ref0.logits) == 0.0
+    assert _max_abs(got0.reads["post"], ref0.reads["post"]) == 0.0
+
+    # Decode step toggling active mask dynamically with 0 payload uploads
+    sess_p = lm.new_session(max_seq=32)
+    sess_r = lm.new_session(max_seq=32)
+    lm.forward(tokens, session=sess_p)
+    lm.forward(tokens, session=sess_r)
+    prep.set_action_active(1, True)
+    assert prep.active == [True, True, True]
+    o_p, uploads = lm.forward_prepared([5], prepared=prep, session=sess_p)
+    o_r = lm.forward([5], hooks=hp_rt, session=sess_r)
+    assert uploads == 0
+    assert _max_abs(o_p.logits, o_r.logits) == 0.0
+    print("\n[wire v1 + active mask] exact parity (0.0 diff) and 0 decode uploads")
+
+
+def test_scale_shift_units_live_hf_parity():
+    """Verify ScaleShiftUnits via shared wire format against live HF PyTorch hooks on mlp.act, attn.z, and MoE expert_norm."""
+    import json
+
+    # 1. qwen3_tiny: mlp.act (unit_width=1) and attn.z (unit_width=head_dim)
+    ckpt = FIXTURES / "qwen3_tiny"
+    hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
+    hf.eval()
+    lm = melatonin.Model.load(str(ckpt))
+    hd = lm.info["head_dim"]
+    tokens = [3, 11, 21, 37, 48]
+
+    mlp_idx = [1, 7, 19, 42]
+    mlp_scale = np.array([0.25, 0.0, -1.5, 0.8], dtype=np.float32)
+    mlp_shift = np.array([0.4, -0.3, 0.2, 0.5], dtype=np.float32)
+
+    head_idx = [1, 3]
+    head_scale = np.array([0.5, 0.2], dtype=np.float32)
+    head_shift = np.linspace(-0.2, 0.3, len(head_idx) * hd, dtype=np.float32)
+
+    # Emit raw wire v1 JSON directly (as an external generator like drowse-core would)
+    wire = {
+        "format": 1,
+        "actions": [
+            {
+                "op": "scale_shift_units",
+                "site": "blocks.0.mlp.act",
+                "indices": mlp_idx,
+                "scale_buf_idx": 0,
+                "shift_buf_idx": 1,
+                "unit_width": 1,
+                "positions": {"kind": "indices", "indices": [0, 2, 4]},
+                "phase": {"kind": "any"},
+            },
+            {
+                "op": "scale_shift_units",
+                "site": "blocks.1.attn.z",
+                "indices": head_idx,
+                "scale_buf_idx": 2,
+                "shift_buf_idx": 3,
+                "unit_width": hd,
+                "positions": {"kind": "all"},
+                "phase": {"kind": "any"},
+            },
+        ],
+    }
+    prep = lm.prepare_hooks_from_wire(
+        json.dumps(wire), [mlp_scale, mlp_shift, head_scale, head_shift]
+    )
+    out_m, _ = lm.forward_prepared(tokens, prepared=prep)
+
+    handles = []
+
+    def mlp_pre_hook(_mod, args):
+        x = args[0].clone()
+        for p in [0, 2, 4]:
+            for k, u in enumerate(mlp_idx):
+                x[:, p, u] = x[:, p, u] * float(mlp_scale[k]) + float(mlp_shift[k])
+        return (x,) + args[1:]
+
+    def attn_o_pre_hook(_mod, args):
+        x = args[0].clone()
+        for k, h in enumerate(head_idx):
+            sl = slice(h * hd, (h + 1) * hd)
+            sh = torch.from_numpy(head_shift[k * hd : (k + 1) * hd])
+            x[:, :, sl] = x[:, :, sl] * float(head_scale[k]) + sh
+        return (x,) + args[1:]
+
+    handles.append(hf.model.layers[0].mlp.down_proj.register_forward_pre_hook(mlp_pre_hook))
+    handles.append(hf.model.layers[1].self_attn.o_proj.register_forward_pre_hook(attn_o_pre_hook))
+    try:
+        with torch.no_grad():
+            hf_logits = hf(torch.tensor([tokens])).logits.numpy()
+    finally:
+        for h in handles:
+            h.remove()
+
+    err = _max_abs(out_m.logits, hf_logits)
+    assert err < 1e-4, f"qwen3_tiny scale_shift_units logits err={err}"
+
+    # 2. qwen3_moe_tiny: mlp.expert_norm via ScaleShiftUnits
+    ckpt_moe = FIXTURES / "qwen3_moe_tiny"
+    lm_moe = melatonin.Model.load(str(ckpt_moe))
+    hp_read = melatonin.HookProgram()
+    hp_read.read("blocks.0.mlp.expert_norm", tag="norm_before")
+    base_moe = lm_moe.forward(tokens, hooks=hp_read)
+    norms_before = base_moe.reads["norm_before"]  # [1, T, E]
+    n_experts = norms_before.shape[-1]
+    e_idx = list(range(n_experts))
+    e_scale = np.full(n_experts, 0.5, dtype=np.float32)
+    e_shift = np.full(n_experts, 0.1, dtype=np.float32)
+
+    hp_moe = melatonin.HookProgram()
+    hp_moe.scale_shift_units("blocks.0.mlp.expert_norm", e_idx, e_scale, e_shift)
+    hp_moe.read("blocks.0.mlp.expert_norm", tag="norm_after")
+    wire_moe_json, wire_moe_bufs = hp_moe.to_wire()
+    prep_moe = lm_moe.prepare_hooks_from_wire(wire_moe_json, wire_moe_bufs)
+    out_moe, _ = lm_moe.forward_prepared(tokens, prepared=prep_moe)
+    expected_norms = norms_before * 0.5 + 0.1
+    norm_err = _max_abs(out_moe.reads["norm_after"], expected_norms)
+    assert norm_err < 1e-5
+    assert _max_abs(out_moe.logits, base_moe.logits) > 1e-3
+    print(f"\n[scale_shift_units] qwen3_tiny hf_err={err:.2e}, qwen3_moe expert_norm_err={norm_err:.2e}")
+
+
+def test_custom_wgsl_per_row_small_dim_and_session_state_wire_parity():
+    """Verify CustomWorkgroups::PerRow at d < 256, @binding(4) positions, and Session.reset / in-place state ops."""
+    import json
+
+    ckpt = FIXTURES / "qwen3_tiny"
+    hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
+    hf.eval()
+    lm = melatonin.Model.load(str(ckpt))
+    d = lm.info["hidden_size"]
+    assert d < 256, "test relies on d < 256 to exercise PerRow workgroup dispatch"
+
+    tokens = [1, 5, 13, 21, 34, 55]
+    selected_pos = [0, 2, 5]
+    rng = np.random.default_rng(707)
+    foot = rng.standard_normal(d).astype(np.float32) * 0.3
+    alpha = 0.75
+
+    per_row_wgsl = """
+struct HookContext {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+    n_pos: u32, n_rows: u32, grid_x: u32, _pad: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@group(0) @binding(4) var<storage, read> positions: array<u32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.y * ctx.grid_x + wg.x;
+    if (row >= ctx.n_rows) { return; }
+    let b = row / ctx.n_pos;
+    let p = positions[row % ctx.n_pos];
+    let base = (b * ctx.seq_len + p) * ctx.dim;
+    var j = lid.x;
+    while (j < ctx.dim) {
+        x[base + j] = x[base + j] + params[0] * state[j];
+        j += 64u;
+    }
+}
+"""
+    wire = {
+        "format": 1,
+        "actions": [
+            {
+                "op": "custom_wgsl",
+                "site": "blocks.0.resid_post",
+                "source": per_row_wgsl,
+                "entry_point": "main",
+                "params_buf_idx": 0,
+                "state_slot": "foot",
+                "workgroups": {"kind": "per_row"},
+                "positions": {"kind": "indices", "indices": selected_pos},
+                "phase": {"kind": "any"},
+            }
+        ],
+    }
+    prep = lm.prepare_hooks_from_wire(json.dumps(wire), [np.array([alpha], dtype=np.float32)])
+
+    sess = lm.new_session(max_seq=32)
+    sess.create_state_zeros("foot", d)
+    assert sess.has_state("foot")
+    sess.write_state("foot", foot)
+    assert _max_abs(sess.read_state("foot"), foot) == 0.0
+
+    out_m, _ = lm.forward_prepared(tokens, prepared=prep, session=sess)
+
+    # Live HF reference: add alpha * foot only on selected_pos [0, 2, 5] at layer 0 output
+    def layer0_post_hook(_mod, _args, output):
+        if isinstance(output, tuple):
+            h = output[0].clone()
+            for p in selected_pos:
+                h[:, p, :] = h[:, p, :] + alpha * torch.from_numpy(foot)
+            return (h,) + output[1:]
+        h = output.clone()
+        for p in selected_pos:
+            h[:, p, :] = h[:, p, :] + alpha * torch.from_numpy(foot)
+        return h
+
+    handle = hf.model.layers[0].register_forward_hook(layer0_post_hook)
+    try:
+        with torch.no_grad():
+            hf_logits = hf(torch.tensor([tokens])).logits.numpy()
+    finally:
+        handle.remove()
+
+    err = _max_abs(out_m.logits, hf_logits)
+    assert err < 1e-4, f"per_row custom_wgsl logits err={err}"
+
+    # In-place zero_state + zero_all_state + Session.reset clearing StateBank
+    sess.zero_state("foot")
+    assert _max_abs(sess.read_state("foot"), np.zeros(d, dtype=np.float32)) == 0.0
+    sess.write_state("foot", foot)
+    sess.zero_all_state()
+    assert _max_abs(sess.read_state("foot"), np.zeros(d, dtype=np.float32)) == 0.0
+
+    sess.reset()
+    assert sess.pos == 0 and sess.step == 0
+    assert not sess.has_state("foot")
+    with pytest.raises(ValueError):
+        sess.read_state("foot")
+    print(f"\n[per_row custom_wgsl + session state] d={d}<256 hf_err={err:.2e}, reset clears StateBank")
