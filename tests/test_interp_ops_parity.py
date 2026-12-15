@@ -1045,3 +1045,144 @@ def test_v03_before_writes_read_on_live_model():
     assert _max_abs(out_off.reads["pre"], base_resid) == 0.0
     assert _max_abs(out_off.reads["post"], base_resid) == 0.0
     print("\n[v0.3 before_writes] appended pre-write read matched unsteered resid_post (0.0 diff)")
+
+
+def test_v031_logits_modes_and_return_logits_skip():
+    """Verify logits='none' | 'last' | {'positions': [...]} parity on Qwen3 & Gemma3 (softcap) and return_logits=False skip."""
+    for name in ("qwen3_tiny", "gemma3_tiny"):
+        lm = melatonin.Model.load(str(FIXTURES / name))
+        tokens = [1, 5, 11, 19, 27, 33, 41, 55]
+
+        out_all = lm.forward(tokens, logits="all")
+        out_last = lm.forward(tokens, logits="last")
+        out_pos = lm.forward(tokens, logits={"positions": [0, 3, 7]})
+        out_pos_list = lm.forward(tokens, logits=[0, 3, 7])
+        out_none = lm.forward(tokens, logits="none")
+        out_ret_false = lm.forward(tokens, return_logits=False)
+
+        assert out_all.logits is not None and out_all.logits.shape[:2] == (1, len(tokens))
+        assert out_last.logits is not None and out_last.logits.shape[:2] == (1, 1)
+        assert out_pos.logits is not None and out_pos.logits.shape[:2] == (1, 3)
+        assert out_none.logits is None
+        assert out_ret_false.logits is None
+
+        err_last = _max_abs(out_last.logits, out_all.logits[:, -1:, :])
+        err_pos = _max_abs(out_pos.logits, out_all.logits[:, [0, 3, 7], :])
+        err_pos_list = _max_abs(out_pos_list.logits, out_pos.logits)
+        assert err_last < 1e-5, f"{name} last logits err={err_last}"
+        assert err_pos < 1e-5, f"{name} positions logits err={err_pos}"
+        assert err_pos_list == 0.0
+
+        # Active hook on "logits" + logits="none" raises RuntimeError, while logits="last" runs hook and returns last row
+        hp_logits = melatonin.HookProgram()
+        hp_logits.add("logits", np.full(lm.info["vocab_size"], 0.25, dtype=np.float32))
+        with pytest.raises(RuntimeError):
+            lm.forward(tokens, hooks=hp_logits, logits="none")
+        out_hook_last = lm.forward(tokens, hooks=hp_logits, logits="last")
+        assert _max_abs(out_hook_last.logits, out_all.logits[:, -1:, :] + 0.25) < 1e-5
+
+        # Prepared forward also respects logits modes
+        hp_r = melatonin.HookProgram()
+        hp_r.read("blocks.0.resid_post", tag="r0", positions="last")
+        prep = lm.prepare_hooks(hp_r)
+        out_p, _ = lm.forward_prepared(tokens, prepared=prep, logits="last")
+        assert out_p.logits is not None and out_p.logits.shape[:2] == (1, 1)
+        assert _max_abs(out_p.logits, out_last.logits) == 0.0
+        assert out_p.reads["r0"].shape == (1, 1, lm.info["hidden_size"])
+    print("\n[v0.3.1 logits modes] Qwen3 & Gemma3 (softcap) all/last/positions/none parity passed")
+
+
+def test_v031_resident_lens_matrix_parity():
+    """Verify resident LensMatrix ([d, d] and stacked [L, d, d]) matches inline lens_read & s_lens_footprint bit-for-bit."""
+    lm = melatonin.Model.load(str(FIXTURES / "qwen3_tiny"))
+    d = lm.info["hidden_size"]
+    rng = np.random.default_rng(31)
+    vecs = rng.standard_normal((4, d)).astype(np.float32) * 0.2
+    j0 = (np.eye(d, dtype=np.float32) + rng.standard_normal((d, d)).astype(np.float32) * 0.05)
+    j1 = (np.eye(d, dtype=np.float32) * 0.8 + rng.standard_normal((d, d)).astype(np.float32) * 0.05)
+    stacked = np.stack([j0, j1], axis=0)
+
+    h_single = lm.create_lens_matrix(j0)
+    assert isinstance(h_single, melatonin.LensMatrix)
+    assert h_single.d_model == d and h_single.num_layers == 1 and h_single.byte_size == d * d * 4
+
+    h_stack = lm.create_lens_matrix(stacked)
+    assert h_stack.d_model == d and h_stack.num_layers == 2 and h_stack.byte_size == 2 * d * d * 4
+
+    probes = [0, 3, 17, 63]
+    ref0 = lm.lens_read(vecs, lens_matrix=j0, top_k=8, probe_token_ids=probes)
+    got0 = lm.lens_read(vecs, lens_matrix=h_single, top_k=8, probe_token_ids=probes)
+    assert np.array_equal(ref0["top_ids"], got0["top_ids"])
+    assert _max_abs(ref0["top_probs"], got0["top_probs"]) == 0.0
+    assert _max_abs(ref0["probe_probs"], got0["probe_probs"]) == 0.0
+
+    ref1 = lm.lens_read(vecs, lens_matrix=j1, top_k=8, probe_token_ids=probes)
+    got1 = lm.lens_read(vecs, lens_matrix=h_stack, lens_layer=1, top_k=8, probe_token_ids=probes)
+    assert np.array_equal(ref1["top_ids"], got1["top_ids"])
+    assert _max_abs(ref1["top_probs"], got1["top_probs"]) == 0.0
+
+    # Out-of-range layer raises RuntimeError
+    with pytest.raises(RuntimeError):
+        lm.lens_read(vecs, lens_matrix=h_stack, lens_layer=2)
+
+    # S-lens footprint with resident k_matrix
+    mean_e = rng.standard_normal(d).astype(np.float32) * 0.05
+    fp_ref = lm.s_lens_footprint(vecs, mean_e, k_matrix=j1, top_k=6, probe_token_ids=probes)
+    fp_got = lm.s_lens_footprint(vecs, mean_e, k_matrix=h_stack, k_layer=1, top_k=6, probe_token_ids=probes)
+    assert np.array_equal(fp_ref["top_ids"], fp_got["top_ids"])
+    assert _max_abs(fp_ref["top_scores"], fp_got["top_scores"]) == 0.0
+    assert _max_abs(fp_ref["probe_scores"], fp_got["probe_scores"]) == 0.0
+    print("\n[v0.3.1 resident LensMatrix] single [d,d] & stacked [L,d,d] matched inline bit-for-bit (0.0 diff)")
+
+
+def test_v031_session_truncate_dense_sliding_and_refuse_recurrent():
+    """Verify Session.truncate on dense KV (qwen3), sliding-window KV (gemma3), and refusal on DeltaNet (qwen3_5)."""
+    prefix = [2, 6, 10, 14, 18, 22]
+    branch_a = [30, 31, 32]
+    branch_b = [40, 41, 42]
+
+    for name in ("qwen3_tiny", "gemma3_tiny"):
+        lm = melatonin.Model.load(str(FIXTURES / name))
+
+        # Reference fresh prefix + branch_b
+        sess_ref = lm.new_session(32)
+        lm.forward(prefix, session=sess_ref, logits="none")
+        ref_out = lm.forward(branch_b, session=sess_ref, logits="all")
+
+        # Forked session: prefill prefix, decode branch_a, truncate back to len(prefix), run branch_b
+        sess = lm.new_session(32)
+        sess.declare_state("foot", 4)
+        sess.write_state("foot", np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32))
+        lm.forward(prefix, session=sess, logits="none")
+        for tok in branch_a:
+            lm.forward([tok], session=sess, logits="none")
+        assert sess.pos == len(prefix) + len(branch_a)
+        assert sess.step == len(branch_a)
+
+        sess.truncate(len(prefix))
+        assert sess.pos == len(prefix) and sess.step == 0
+        assert _max_abs(sess.read_state("foot"), np.zeros(4, dtype=np.float32)) == 0.0
+        fork_out = lm.forward(branch_b, session=sess, logits="all")
+        assert _max_abs(fork_out.logits, ref_out.logits) == 0.0
+
+        # Truncate mid-prefix (to 3) also matches a fresh 3-token prefix + branch_b
+        sess_ref3 = lm.new_session(32)
+        lm.forward(prefix[:3], session=sess_ref3, logits="none")
+        ref3_out = lm.forward(branch_b, session=sess_ref3, logits="all")
+
+        sess.truncate(3)
+        assert sess.pos == 3 and sess.step == 0
+        fork3_out = lm.forward(branch_b, session=sess, logits="all")
+        assert _max_abs(fork3_out.logits, ref3_out.logits) < 1e-5
+
+    # Recurrent Gated DeltaNet (qwen3_5_tiny): refuse 0 < len < pos, allow len == pos and len == 0
+    lm35 = melatonin.Model.load(str(FIXTURES / "qwen3_5_tiny"))
+    s35 = lm35.new_session(32)
+    lm35.forward(prefix, session=s35, logits="none")
+    s35.truncate(len(prefix))  # no-op succeeds
+    with pytest.raises(RuntimeError, match="recurrent Gated DeltaNet"):
+        s35.truncate(3)
+    assert s35.pos == len(prefix)
+    s35.truncate(0)
+    assert s35.pos == 0 and s35.step == 0
+    print("\n[v0.3.1 Session.truncate] dense & sliding-window KV exact (0.0 diff); DeltaNet refused cleanly")

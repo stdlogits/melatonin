@@ -170,6 +170,80 @@ emb_ref = m3.embed_rows([3, 19, 44])
 nw_ref = m3.neuron_weights(0, [2, 5])
 samp_ref = m3.sample_next(q3_tokens, temperature=0.8, top_k=16, top_p=0.9, seed=42, return_top_k=6)
 
+# v0.3.1 M1 standalone custom WGSL reference (reducer + uniforms + cold + positions + state)
+v31_wgsl = """
+struct HookContext {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+    n_pos: u32, n_rows: u32, grid_x: u32, flags: u32,
+    u0: u32, u1: u32, u2: u32, u3: u32,
+    u4: u32, u5: u32, u6: u32, u7: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@group(0) @binding(4) var<storage, read> positions: array<u32>;
+
+var<workgroup> smem: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.y * ctx.grid_x + wg.x;
+    if (row >= ctx.n_rows) { return; }
+    let b = row / ctx.n_pos;
+    let p = positions[row % ctx.n_pos];
+    let base = (b * ctx.seq_len + p) * ctx.dim;
+    var acc: f32 = 0.0;
+    for (var k: u32 = 0u; k < ctx.u0; k = k + 1u) {
+        var v: f32 = 0.0;
+        if (lid.x < ctx.dim) { v = x[base + lid.x]; }
+        smem[lid.x] = v;
+        workgroupBarrier();
+        acc = acc + smem[k % ctx.dim] * params[0];
+        workgroupBarrier();
+    }
+    var j = lid.x;
+    while (j < ctx.dim) {
+        x[base + j] = x[base + j] + acc + f32(p);
+        j = j + 64u;
+    }
+    if (row == ctx.n_rows - 1u && lid.x == 0u) {
+        state[0] = acc;
+        state[1] = select(0.0, 1.0, (ctx.flags & 1u) != 0u);
+    }
+}
+"""
+v31_in = np.linspace(-1.0, 1.0, 6 * 12, dtype=np.float32).reshape(6, 12)
+v31_out, v31_st = melatonin.run_custom_wgsl(
+    v31_wgsl,
+    v31_in,
+    params=[0.5],
+    uniforms=[3],
+    state=np.zeros(2, dtype=np.float32),
+    positions=[0, 2, 5],
+    workgroups="per_row",
+    cold=True,
+)
+# v0.3.1 M3 resident lens matrix reference (stacked 2 x d x d)
+d3 = m3.info["hidden_size"]
+v31_lens_mats = np.stack([
+    np.eye(d3, dtype=np.float32) * 0.9 + 0.01,
+    np.eye(d3, dtype=np.float32) * 0.7 - 0.02,
+], axis=0)
+v31_lens_h = m3.create_lens_matrix(v31_lens_mats)
+v31_lens_ref = m3.lens_read(
+    np.asarray(out3_r.reads["blocks.1.resid_post"]).reshape(-1, d3),
+    lens_matrix=v31_lens_h,
+    lens_layer=1,
+    top_k=8,
+    probe_token_ids=[0, 7, 19, 127],
+)
+# v0.3.1 M4 session truncate reference: prefix q3_tokens[:3] + [25, 29]
+s3_ref = m3.new_session(32)
+m3.forward(q3_tokens[:3], session=s3_ref, logits="none")
+v31_trunc_ref = m3.forward([25, 29], session=s3_ref, logits="all")
+
 m35 = melatonin.Model.load(str(root / "fixtures" / "qwen3_5_tiny"))
 hp35 = melatonin.HookProgram()
 hp35.read("blocks.0.attn.query_key")
@@ -220,6 +294,14 @@ print(json.dumps({
     "q3_samp_tok": int(samp_ref["token_id"]),
     "q3_samp_ent": float(samp_ref["entropy"]),
     "q3_samp_top_probs": list(samp_ref["top_probs"]),
+    "v31_wgsl": v31_wgsl,
+    "v31_in": v31_in.ravel().tolist(),
+    "v31_out": v31_out.ravel().tolist(),
+    "v31_st": v31_st.ravel().tolist(),
+    "v31_lens_mats": v31_lens_mats.ravel().tolist(),
+    "v31_lens_ids": np.asarray(v31_lens_ref["top_ids"]).ravel().tolist(),
+    "v31_lens_probs": np.asarray(v31_lens_ref["top_probs"]).ravel().tolist(),
+    "v31_trunc_logits": np.asarray(v31_trunc_ref.logits).ravel().tolist(),
     "q35_tokens": q35_tokens,
     "q35_logits": np.asarray(out35.logits).ravel().tolist(),
     "q35_query_key": np.asarray(out35.reads["blocks.0.attn.query_key"]).ravel().tolist(),
@@ -384,7 +466,7 @@ async function main() {
 
     await page.goto(url);
     const res = await page.evaluate(
-      async ({ baseUrl, q3Tokens, q35Tokens, tokText, tokWord, tokSpacedWord, v2WireJson, v2WireBufs, v2Foot, v3WireJson, v3WireBufs }) => {
+      async ({ baseUrl, q3Tokens, q35Tokens, tokText, tokWord, tokSpacedWord, v2WireJson, v2WireBufs, v2Foot, v3WireJson, v3WireBufs, v31Wgsl, v31In, v31LensMats }) => {
         const mod = await import(`${baseUrl}/dist/index.js`);
         const ctx = await mod.initMelatonin(`${baseUrl}/dist/wasm/melatonin_wasm_bg.wasm`);
 
@@ -477,6 +559,47 @@ async function main() {
           seed: 42,
           returnTopK: 6,
         });
+
+        // v0.3.1 M1: standalone runCustomWgsl without a model
+        const v31Custom = await ctx.runCustomWgsl(v31Wgsl, new Float32Array(v31In), {
+          shape: [6, 12],
+          params: [0.5],
+          uniforms: [3],
+          state: [0, 0],
+          positions: { indices: [0, 2, 5] },
+          workgroups: "per_row",
+          cold: true,
+        });
+
+        // v0.3.1 M2: logits modes ("none", "last", { positions })
+        const out3None = await m3.forward(q3Tokens, { logits: "none" });
+        const out3Last = await m3.forward(q3Tokens, { logits: "last" });
+        const out3Pos = await m3.forward(q3Tokens, { logits: { positions: [0, 3, 5] } });
+
+        // v0.3.1 M3: resident MelatoninLensMatrix (stacked 2 x d x d)
+        const v31LensHandle = m3.createLensMatrix(new Float32Array(v31LensMats));
+        const v31LensOut = await m3.lensRead(out3R.reads["blocks.1.resid_post"].data, {
+          nRows: q3Tokens.length,
+          lensMatrix: v31LensHandle,
+          lensLayer: 1,
+          topK: 8,
+          probeTokenIds: [0, 7, 19, 127],
+        });
+        const v31LensMeta = {
+          dModel: v31LensHandle.dModel,
+          numLayers: v31LensHandle.numLayers,
+          byteSize: v31LensHandle.byteSize,
+        };
+        v31LensHandle.free();
+
+        // v0.3.1 M4: session.truncate on dense KV cache
+        const sessTrunc = m3.newSession(32);
+        await m3.forward(q3Tokens, { session: sessTrunc, logits: "none" });
+        sessTrunc.truncate(3);
+        const truncPosAfter = sessTrunc.pos;
+        const out3Trunc = await m3.forward([25, 29], { session: sessTrunc });
+        sessTrunc.free();
+
         m3.free();
 
         // 2. qwen3_tiny in packed f16 weights (browser default!)
@@ -501,6 +624,15 @@ async function main() {
           const r = await m35.forward([t], { session: sess35 });
           stepLogits35.push(...r.logits);
         }
+        // v0.3.1 M4: DeltaNet session refuses non-zero truncation, allows truncate(0)
+        let q35TruncRefused = false;
+        try {
+          sess35.truncate(2);
+        } catch (_e) {
+          q35TruncRefused = true;
+        }
+        sess35.truncate(0);
+        const q35PosAfterZeroTrunc = sess35.pos;
         sess35.free();
         const g35 = Array.from(await m35.generateGreedy(q35Tokens.slice(0, 4), 16));
         m35.free();
@@ -558,6 +690,22 @@ async function main() {
           q3SampTok: sampOut.tokenId,
           q3SampEnt: sampOut.entropy,
           q3SampTopProbs: Array.from(sampOut.topProbs),
+          v31CustomData: Array.from(v31Custom.data),
+          v31CustomShape: v31Custom.shape,
+          v31CustomState: v31Custom.state ? Array.from(v31Custom.state) : null,
+          v31NoneLen: out3None.logits.length,
+          v31NoneShape: out3None.logitsShape,
+          v31LastLogits: Array.from(out3Last.logits),
+          v31LastShape: out3Last.logitsShape,
+          v31PosLogits: Array.from(out3Pos.logits),
+          v31PosShape: out3Pos.logitsShape,
+          v31LensMeta,
+          v31LensIds: Array.from(v31LensOut.topIds),
+          v31LensProbs: Array.from(v31LensOut.topProbs),
+          v31TruncPosAfter: truncPosAfter,
+          v31TruncLogits: Array.from(out3Trunc.logits),
+          v31Q35TruncRefused: q35TruncRefused,
+          v31Q35PosAfterZeroTrunc: q35PosAfterZeroTrunc,
           q3F16Logits: Array.from(out3f16.logits),
           q3F16Greedy: g3f16,
           q35Logits: Array.from(out35.logits),
@@ -581,6 +729,9 @@ async function main() {
         v2Foot: ref.q3_v2_foot,
         v3WireJson: ref.q3_v3_wire_json,
         v3WireBufs: ref.q3_v3_wire_bufs,
+        v31Wgsl: ref.v31_wgsl,
+        v31In: ref.v31_in,
+        v31LensMats: ref.v31_lens_mats,
       },
     );
 
@@ -603,6 +754,10 @@ async function main() {
       ["qwen3_tiny f32 C2 embedRows", maxAbs(res.q3EmbedRows, ref.q3_embed_rows), cosSim(res.q3EmbedRows, ref.q3_embed_rows), 1e-6],
       ["qwen3_tiny f32 C2 neuronWeights.down", maxAbs(res.q3NwDown, ref.q3_nw_down), cosSim(res.q3NwDown, ref.q3_nw_down), 1e-6],
       ["qwen3_tiny f32 C2 sampleNext probs", maxAbs(res.q3SampTopProbs, ref.q3_samp_top_probs), cosSim(res.q3SampTopProbs, ref.q3_samp_top_probs), 1e-6],
+      ["v0.3.1 M1 runCustomWgsl data vs native", maxAbs(res.v31CustomData, ref.v31_out), cosSim(res.v31CustomData, ref.v31_out), 1e-5],
+      ["v0.3.1 M2 logits='last' vs full", maxAbs(res.v31LastLogits, res.q3Logits.slice(-res.v31LastLogits.length)), cosSim(res.v31LastLogits, res.q3Logits.slice(-res.v31LastLogits.length)), 1e-5],
+      ["v0.3.1 M3 resident lensRead probs", maxAbs(res.v31LensProbs, ref.v31_lens_probs), cosSim(res.v31LensProbs, ref.v31_lens_probs), 1e-6],
+      ["v0.3.1 M4 session.truncate vs fresh", maxAbs(res.v31TruncLogits, ref.v31_trunc_logits), cosSim(res.v31TruncLogits, ref.v31_trunc_logits), 1e-5],
       ["qwen3_tiny f16 logits vs native f32", maxAbs(res.q3F16Logits, ref.q3_logits), cosSim(res.q3F16Logits, ref.q3_logits), 5e-3],
       ["qwen3_5_tiny f32 logits vs native", maxAbs(res.q35Logits, ref.q35_logits), cosSim(res.q35Logits, ref.q35_logits), 1e-5],
       ["qwen3_5_tiny f32 recurrent decode", maxAbs(res.q35StepLogits, res.q35Logits), cosSim(res.q35StepLogits, res.q35Logits), 1e-5],
@@ -650,6 +805,29 @@ async function main() {
       res.v3Checks.v3HasAfterClear
     ) {
       throw new Error(`v0.3 browser state/cold checks failed: ${JSON.stringify(res.v3Checks)}`);
+    }
+    const vocab3 = res.v31LastLogits.length;
+    const expectedPosLogits = [
+      ...res.q3Logits.slice(0 * vocab3, 1 * vocab3),
+      ...res.q3Logits.slice(3 * vocab3, 4 * vocab3),
+      ...res.q3Logits.slice(5 * vocab3, 6 * vocab3),
+    ];
+    if (
+      JSON.stringify(res.v31CustomShape) !== JSON.stringify([6, 12]) ||
+      !res.v31CustomState ||
+      maxAbs(res.v31CustomState, ref.v31_st) > 1e-5 ||
+      res.v31NoneLen !== 0 ||
+      res.v31NoneShape[1] !== 0 ||
+      res.v31LastShape[1] !== 1 ||
+      res.v31PosShape[1] !== 3 ||
+      maxAbs(res.v31PosLogits, expectedPosLogits) > 1e-5 ||
+      res.v31LensMeta.numLayers !== 2 ||
+      JSON.stringify(res.v31LensIds) !== JSON.stringify(ref.v31_lens_ids) ||
+      res.v31TruncPosAfter !== 3 ||
+      !res.v31Q35TruncRefused ||
+      res.v31Q35PosAfterZeroTrunc !== 0
+    ) {
+      throw new Error("v0.3.1 browser M1-M4 checks failed");
     }
     console.log(`  greedy 16 tokens: qwen3(f32)=match, qwen3(f16)=match, qwen3_5(f32)=match; C2 sampleNext token+entropy=exact match`);
 
