@@ -51,6 +51,28 @@ const MODELS = [
     seedTokens: [2, 818, 5279, 529, 7001, 563],
     hookLayers: [4, 9, 14],
     lensLayer: 16,
+    dtype: "f16",
+  },
+];
+
+const Q4_MODELS = [
+  {
+    slug: "q4_qwen3_1_7b",
+    repoId: "stdlogits/drowse-web-qwen3-1.7b",
+    hfDir: "models--stdlogits--drowse-web-qwen3-1.7b",
+    seedTokens: [785, 6722, 315, 9625, 374],
+    hookLayers: [7, 14, 21],
+    lensLayer: 26,
+    dtype: "q4f32",
+  },
+  {
+    slug: "q4_gemma3_1b",
+    repoId: "stdlogits/drowse-web-gemma3-1b",
+    hfDir: "models--stdlogits--drowse-web-gemma3-1b",
+    seedTokens: [2, 818, 5279, 529, 7001, 563],
+    hookLayers: [6, 13, 20],
+    lensLayer: 24,
+    dtype: "q4f32",
   },
 ];
 
@@ -356,7 +378,12 @@ async function benchBrowserModel(browser, baseUrl, spec, snapPath, dtype = "f16"
     .readdirSync(snapPath)
     .filter(
       (f) =>
-        f === "config.json" || f === "model.safetensors.index.json" || f.endsWith(".safetensors"),
+        f === "config.json" ||
+        f === "model.safetensors.index.json" ||
+        f.endsWith(".safetensors") ||
+        f === "mlc-chat-config.json" ||
+        f === "tensor-cache.json" ||
+        (f.startsWith("params_shard_") && f.endsWith(".bin")),
     );
 
   try {
@@ -589,8 +616,10 @@ async function benchBrowserModel(browser, baseUrl, spec, snapPath, dtype = "f16"
 
 async function main() {
   const jsonOnly = process.argv.includes("--json");
+  const q4Mode = process.argv.includes("--q4");
+  const activeModels = q4Mode ? Q4_MODELS : MODELS;
   const snapshots = {};
-  for (const spec of MODELS) {
+  for (const spec of activeModels) {
     snapshots[spec.slug] = findSnapshot(spec.hfDir);
   }
   const { server, url } = await startStaticRangeServer(snapshots);
@@ -631,13 +660,14 @@ async function main() {
       ],
     });
 
-    for (const spec of MODELS) {
+    for (const spec of activeModels) {
+      const dt = spec.dtype || "f16";
       if (!jsonOnly) {
-        console.error(`Benchmarking ${spec.repoId} (packed f16)...`);
+        console.error(`Benchmarking ${spec.repoId} (${dt})...`);
       }
-      const nativeRes = benchNativeModel(spec, snapshots[spec.slug], "f16");
-      const browserRes = await benchBrowserModel(browser, url, spec, snapshots[spec.slug], "f16");
-      allResults.models[spec.repoId] = { native: nativeRes, browser: browserRes };
+      const nativeRes = benchNativeModel(spec, snapshots[spec.slug], dt);
+      const browserRes = await benchBrowserModel(browser, url, spec, snapshots[spec.slug], dt);
+      allResults.models[spec.repoId] = { dtype: dt, native: nativeRes, browser: browserRes };
     }
   } finally {
     if (browser) await browser.close();
@@ -654,8 +684,8 @@ async function main() {
   console.log(
     `\nMachine: ${cpuBrand}, macOS ${macVersion}, ${chromiumVersion} (medians: load=${LOAD_RUNS}x, prefill=${PREFILL_RUNS}x, decode=${DECODE_RUNS}x${DECODE_STEPS} toks @ pos=128)\n`,
   );
-  for (const [repoId, { native: n, browser: b }] of Object.entries(allResults.models)) {
-    console.log(`=== ${repoId} (packed f16) ===`);
+  for (const [repoId, { dtype: dt, native: n, browser: b }] of Object.entries(allResults.models)) {
+    console.log(`=== ${repoId} (${dt}) ===`);
     console.log(
       `  Load time:         browser HTTP=${b.load_http_ms.toFixed(0)} ms / InMem=${b.load_inmem_ms.toFixed(0)} ms  |  native mmap=${n.load_ms.toFixed(0)} ms`,
     );

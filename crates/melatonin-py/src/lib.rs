@@ -951,6 +951,14 @@ impl PyModel {
         d.set_item("head_dim", i.head_dim)?;
         d.set_item("vocab_size", i.vocab_size)?;
         d.set_item("max_position_embeddings", i.max_position_embeddings)?;
+        d.set_item(
+            "weight_dtype",
+            match self.inner.embed_tokens().dtype {
+                WeightDtype::F32 => "f32",
+                WeightDtype::F16 => "f16",
+                WeightDtype::Q4F32 => "q4f32",
+            },
+        )?;
         d.set_item("adapter_name", &self.inner.ctx().adapter_name)?;
         Ok(d)
     }
