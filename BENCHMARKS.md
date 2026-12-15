@@ -21,8 +21,9 @@ export CARGO_HOME=$PWD/.cargo-home npm_config_cache=$PWD/.npm-cache
 # 1. Verify all 3 real checkpoints in headless Chromium WebGPU vs native Metal & HF transformers
 HF_HUB_OFFLINE=1 node tests/browser_real_models.mjs
 
-# 2. Reproduce the side-by-side Browser WebGPU vs Native Metal baseline table (packed f16)
+# 2. Reproduce the side-by-side Browser WebGPU vs Native Metal baseline table (packed f16, or pass `--q4`)
 HF_HUB_OFFLINE=1 node scripts/bench_real_models.mjs
+HF_HUB_OFFLINE=1 node scripts/bench_real_models.mjs --q4
 
 # 3. Reproduce the native Metal hardware TIMESTAMP_QUERY per-op GPU timing breakdown (packed f16)
 cargo run --release -p melatonin-core --example profile_ops
@@ -66,6 +67,25 @@ Methodology (`scripts/bench_real_models.mjs`):
 | **Decode + hooks + lens** *(delta)* | 11.07 ms/tok *(+2.39 ms)* | 14.92 ms/tok *(+1.47 ms)* | 12.13 ms/tok *(+2.78 ms)* | 16.21 ms/tok *(+2.10 ms)* | 8.39 ms/tok *(+2.03 ms)* | 12.09 ms/tok *(+1.63 ms)* |
 
 > **Headline surprise:** Browser WebGPU (Chromium Dawn/Tint -> Metal) is **3.4–4.3× faster on prefill** and **1.5–1.6× faster on decode** than native Metal (`wgpu`/Naga -> Metal) running the exact same WGSL shaders on the exact same M5 Max GPU (see finding #2 below).
+
+---
+
+## Side-by-Side MLC `q4f32_1` Weights (v0.4.0)
+
+Recorded on **2026-12-14** (`HF_HUB_OFFLINE=1 node scripts/bench_real_models.mjs --q4`, same M5 Max / macOS 27.3 / Chrome 153.0.8010.12 machine, `sampleNext` using `LogitsMode::Last`, medians of 3 loads / 5 prefill runs / 5×32 decode steps @ `pos = 128`, `max_seq = 600`):
+
+| Metric (`q4f32`) | `drowse-web-qwen3-1.7b` Browser | `drowse-web-qwen3-1.7b` Native | `drowse-web-gemma3-1b` Browser | `drowse-web-gemma3-1b` Native |
+|---|---:|---:|---:|---:|
+| **Load time** | 1,635 ms (HTTP) / **77 ms** (InMem) | 178 ms (mmap) | 1,751 ms (HTTP) / **93 ms** (InMem) | 105 ms (mmap) |
+| **Peak GPU memory (tracked, prefill-512)** | **1,246 MiB** | **1,246 MiB** | **704 MiB** | **704 MiB** |
+| &emsp;*Weights / Session cache / Scratch pool* | *1,026 / 131 / 89 MiB* | *1,026 / 131 / 89 MiB* | *596 / 30 / 78 MiB* | *596 / 30 / 78 MiB* |
+| **OS peak RSS (process)** | 2,585 MiB (GPU proc) | 2,297 MiB | 1,584 MiB (GPU proc) | 1,424 MiB |
+| **Prefill 128 tok/s** *(median ms)* | **1,743.9 tok/s** *(73.4 ms)* | 643.2 tok/s *(199.0 ms)* | **3,026.0 tok/s** *(42.3 ms)* | 1,217.1 tok/s *(105.2 ms)* |
+| **Prefill 512 tok/s** *(median ms)* | **1,573.9 tok/s** *(325.3 ms)* | 600.4 tok/s *(852.7 ms)* | **1,667.8 tok/s** *(307.0 ms)* | 1,189.3 tok/s *(430.5 ms)* |
+| **Decode tok/s** *(plain, @ pos=128)* | **118.0 tok/s** *(8.47 ms/tok)* | 63.0 tok/s *(15.87 ms/tok)* | **90.2 tok/s** *(11.09 ms/tok)* | 68.7 tok/s *(14.56 ms/tok)* |
+| **Decode + prepared hooks** *(delta)* | 8.50 ms/tok *(+0.03 ms)* | 14.53 ms/tok *(-1.34 ms)* | 10.73 ms/tok *(-0.36 ms)* | 14.44 ms/tok *(-0.12 ms)* |
+| **Decode + lens read** *(delta)* | 9.28 ms/tok *(+0.81 ms)* | 17.89 ms/tok *(+2.02 ms)* | 13.22 ms/tok *(+2.13 ms)* | 15.90 ms/tok *(+1.34 ms)* |
+| **Decode + hooks + lens** *(delta)* | 9.64 ms/tok *(+1.17 ms)* | 17.68 ms/tok *(+1.81 ms)* | 13.30 ms/tok *(+2.21 ms)* | 20.39 ms/tok *(+5.83 ms)* |
 
 ---
 
