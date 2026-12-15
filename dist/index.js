@@ -38,6 +38,45 @@ export class MelatoninContext {
     get maxBufferSize() {
         return this._inner.max_buffer_size();
     }
+    /**
+     * Dispatch a standalone `CustomWgsl` compute shader on a `[rows, dim]` or `[batch, seqLen, dim]`
+     * float32 buffer without loading a model, using the exact same `@group(0)` hook ABI.
+     */
+    async runCustomWgsl(source, data, options) {
+        const dataArr = toF32(data);
+        const shapeArr = Uint32Array.from(options.shape);
+        const paramsArr = options.params ? toF32(options.params) : undefined;
+        let uniformsArr;
+        if (options.uniforms && options.uniforms.length > 0) {
+            if (options.uniforms.length > 8) {
+                throw new Error(`runCustomWgsl uniforms accepts at most 8 u32 values, got ${options.uniforms.length}`);
+            }
+            uniformsArr =
+                options.uniforms instanceof Uint32Array
+                    ? options.uniforms
+                    : Uint32Array.from(options.uniforms);
+        }
+        const stateArr = options.state ? toF32(options.state) : undefined;
+        const posJson = options.positions !== undefined ? JSON.stringify(encodePos(options.positions)) : undefined;
+        const wgJson = options.workgroups !== undefined
+            ? JSON.stringify(encodeWorkgroups(options.workgroups))
+            : undefined;
+        return (await this._inner.run_custom_wgsl(source, dataArr, shapeArr, options.entryPoint, paramsArr, uniformsArr, stateArr, posJson, wgJson, options.posOffset, options.phase, options.step, options.cold));
+    }
+}
+/**
+ * Convenience wrapper for `ctx.runCustomWgsl(...)` using the default (or provided) `MelatoninContext`.
+ */
+export async function runCustomWgsl(source, data, options) {
+    const ctx = options.context ?? defaultContext ?? (await initMelatonin());
+    return ctx.runCustomWgsl(source, data, options);
+}
+function encodeLogitsMode(mode) {
+    if (mode === undefined || mode === "all")
+        return undefined;
+    if (mode === "last" || mode === "none")
+        return mode;
+    return JSON.stringify({ positions: mode.positions });
 }
 function encodePos(pos = "all") {
     if (pos === "all")
@@ -348,6 +387,25 @@ export class PreparedHookProgram {
         this._inner.free();
     }
 }
+export class MelatoninLensMatrix {
+    /** @internal */
+    _inner;
+    constructor(inner) {
+        this._inner = inner;
+    }
+    get dModel() {
+        return this._inner.d_model();
+    }
+    get numLayers() {
+        return this._inner.num_layers();
+    }
+    get byteSize() {
+        return this._inner.byte_size();
+    }
+    free() {
+        this._inner.free();
+    }
+}
 export class MelatoninSae {
     /** @internal */
     _inner;
@@ -395,6 +453,9 @@ export class MelatoninSession {
     }
     reset() {
         this._inner.reset();
+    }
+    truncate(length) {
+        this._inner.truncate(length);
     }
     clearState() {
         this._inner.clear_state();
@@ -487,33 +548,45 @@ export class MelatoninModel {
     async forward(tokens, options = {}) {
         const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
         const batchSize = options.batchSize ?? 1;
+        const logitsMode = encodeLogitsMode(options.logits);
         if (options.hooks instanceof PreparedHookProgram) {
             if (options.session) {
-                return (await this.inner.forward_prepared_with_session(tokArr, batchSize, options.session._inner, options.hooks._inner));
+                return (await this.inner.forward_prepared_with_session(tokArr, batchSize, options.session._inner, options.hooks._inner, logitsMode));
             }
-            return (await this.inner.forward_prepared(tokArr, batchSize, options.hooks._inner));
+            return (await this.inner.forward_prepared(tokArr, batchSize, options.hooks._inner, logitsMode));
         }
         const ser = options.hooks ? options.hooks._serialize() : null;
         if (options.session) {
-            return (await this.inner.forward_with_session(tokArr, batchSize, options.session._inner, ser?.json, ser?.buffers));
+            return (await this.inner.forward_with_session(tokArr, batchSize, options.session._inner, ser?.json, ser?.buffers, logitsMode));
         }
-        return (await this.inner.forward(tokArr, batchSize, ser?.json, ser?.buffers));
+        return (await this.inner.forward(tokArr, batchSize, ser?.json, ser?.buffers, logitsMode));
     }
     async generateGreedy(prompt, maxNewTokens, hooks) {
         const tokArr = prompt instanceof Uint32Array ? prompt : Uint32Array.from(prompt);
         const ser = hooks ? hooks._serialize() : null;
         return this.inner.generate_greedy(tokArr, maxNewTokens, ser?.json, ser?.buffers);
     }
+    /**
+     * Upload a `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens projection matrix
+     * once onto WebGPU for zero-upload reuse in `lensRead` and `sLensFootprint`.
+     */
+    createLensMatrix(data) {
+        return new MelatoninLensMatrix(this.inner.create_lens_matrix(toF32(data)));
+    }
     async lensRead(vectors, opts = {}) {
         const vecArr = toF32(vectors);
         const nRows = opts.nRows ?? Math.floor(vecArr.length / this.info.hidden_size);
-        const mat = opts.lensMatrix ? toF32(opts.lensMatrix) : undefined;
         const probes = opts.probeTokenIds
             ? opts.probeTokenIds instanceof Uint32Array
                 ? opts.probeTokenIds
                 : Uint32Array.from(opts.probeTokenIds)
             : new Uint32Array(0);
-        return (await this.inner.lens_read(vecArr, nRows, mat, opts.topK ?? 10, probes));
+        const topK = opts.topK ?? 10;
+        if (opts.lensMatrix instanceof MelatoninLensMatrix) {
+            return (await this.inner.lens_read_with_matrix(vecArr, nRows, opts.lensMatrix._inner, opts.lensLayer ?? 0, topK, probes));
+        }
+        const mat = opts.lensMatrix ? toF32(opts.lensMatrix) : undefined;
+        return (await this.inner.lens_read(vecArr, nRows, mat, topK, probes));
     }
     async sLensFootprint(vectors, meanE, opts = {}) {
         const vecArr = toF32(vectors);
@@ -528,7 +601,11 @@ export class MelatoninModel {
                 ? opts.probeTokenIds
                 : Uint32Array.from(opts.probeTokenIds)
             : new Uint32Array(0);
-        return (await this.inner.s_lens_footprint(vecArr, nRows, toF32(meanE), opts.kMatrix ? toF32(opts.kMatrix) : undefined, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, opts.topK ?? 10, probes));
+        const topK = opts.topK ?? 10;
+        if (opts.kMatrix instanceof MelatoninLensMatrix) {
+            return (await this.inner.s_lens_footprint_with_matrix(vecArr, nRows, toF32(meanE), opts.kMatrix._inner, opts.kLayer ?? 0, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes));
+        }
+        return (await this.inner.s_lens_footprint(vecArr, nRows, toF32(meanE), opts.kMatrix ? toF32(opts.kMatrix) : undefined, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes));
     }
     createSae(opts) {
         const inner = this.inner.create_sae(opts.dModel, opts.nFeatures, toF32(opts.wEnc), toF32(opts.bEnc), toF32(opts.wDec), opts.bDec ? toF32(opts.bDec) : undefined, opts.threshold ? toF32(opts.threshold) : undefined, opts.maxAct ? toF32(opts.maxAct) : undefined, opts.subtractBDec ?? false);

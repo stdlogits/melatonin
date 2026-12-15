@@ -1,7 +1,7 @@
 /**
  * `@stdlogits/melatonin` — WebGPU interpretability engine for browser & native.
  */
-import { WasmGpuContext, WasmModel, WasmPreparedHookProgram, WasmSae, WasmSession } from "./wasm/melatonin_wasm.js";
+import { WasmGpuContext, WasmLensMatrix, WasmModel, WasmPreparedHookProgram, WasmSae, WasmSession } from "./wasm/melatonin_wasm.js";
 import { HttpRangeWeightSource, InMemoryWeightSource, LoadProgress, WeightSource, streamWeightsToBuilder } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamWeightsToBuilder, };
@@ -70,10 +70,34 @@ export interface LoadModelOptions {
     /** Optional progress callback during streaming weight upload. */
     onProgress?: (progress: LoadProgress) => void;
 }
+export type LogitsMode = "all" | "last" | "none" | {
+    positions: number[];
+};
 export interface ForwardOptions {
     batchSize?: number;
     session?: MelatoninSession;
     hooks?: HookProgram | PreparedHookProgram;
+    /** Which token positions to compute `lm_head` logits for (`"all"` default, `"last"`, `"none"`, or `{ positions }`). */
+    logits?: LogitsMode;
+}
+export interface CustomWgslOptions {
+    /** Shape of `data`: `[rows, dim]` or `[batch, seqLen, dim]`. */
+    shape: [number, number] | [number, number, number];
+    entryPoint?: string;
+    params?: Float32Array | number[];
+    uniforms?: Uint32Array | number[];
+    state?: Float32Array | number[];
+    positions?: PositionSpec;
+    workgroups?: CustomWorkgroups;
+    posOffset?: number;
+    phase?: "prefill" | "decode";
+    step?: number;
+    cold?: boolean;
+}
+export interface CustomWgslResult {
+    data: Float32Array;
+    shape: number[];
+    state: Float32Array | null;
 }
 export interface LensReadResult {
     nRows: number;
@@ -146,7 +170,18 @@ export declare class MelatoninContext {
     get adapterName(): string;
     get maxStorageBufferBindingSize(): number;
     get maxBufferSize(): number;
+    /**
+     * Dispatch a standalone `CustomWgsl` compute shader on a `[rows, dim]` or `[batch, seqLen, dim]`
+     * float32 buffer without loading a model, using the exact same `@group(0)` hook ABI.
+     */
+    runCustomWgsl(source: string, data: Float32Array | number[], options: CustomWgslOptions): Promise<CustomWgslResult>;
 }
+/**
+ * Convenience wrapper for `ctx.runCustomWgsl(...)` using the default (or provided) `MelatoninContext`.
+ */
+export declare function runCustomWgsl(source: string, data: Float32Array | number[], options: CustomWgslOptions & {
+    context?: MelatoninContext;
+}): Promise<CustomWgslResult>;
 /**
  * Runtime hook program defining site reads and in-place GPU write interventions.
  * Installing or swapping a `HookProgram` between forward passes or decode steps never rebuilds the model.
@@ -242,6 +277,15 @@ export declare class PreparedHookProgram {
     get stateSlots(): Record<string, number>;
     free(): void;
 }
+export declare class MelatoninLensMatrix {
+    /** @internal */
+    readonly _inner: WasmLensMatrix;
+    constructor(inner: WasmLensMatrix);
+    get dModel(): number;
+    get numLayers(): number;
+    get byteSize(): number;
+    free(): void;
+}
 export declare class MelatoninSae {
     /** @internal */
     readonly _inner: WasmSae;
@@ -261,6 +305,7 @@ export declare class MelatoninSession {
     get pos(): number;
     get step(): number;
     reset(): void;
+    truncate(length: number): void;
     clearState(): void;
     declareState(slot: string, length: number): void;
     createStateZeros(slot: string, length: number): void;
@@ -295,15 +340,22 @@ export declare class MelatoninModel {
     prepareHooksFromWire(json: string, buffers?: ArrayLike<Float32Array | number[]>): PreparedHookProgram;
     forward(tokens: number[] | Uint32Array, options?: ForwardOptions): Promise<ForwardOutput>;
     generateGreedy(prompt: number[] | Uint32Array, maxNewTokens: number, hooks?: HookProgram): Promise<Uint32Array>;
+    /**
+     * Upload a `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens projection matrix
+     * once onto WebGPU for zero-upload reuse in `lensRead` and `sLensFootprint`.
+     */
+    createLensMatrix(data: Float32Array | number[]): MelatoninLensMatrix;
     lensRead(vectors: Float32Array | number[], opts?: {
         nRows?: number;
-        lensMatrix?: Float32Array | number[];
+        lensMatrix?: MelatoninLensMatrix | Float32Array | number[];
+        lensLayer?: number;
         topK?: number;
         probeTokenIds?: number[] | Uint32Array;
     }): Promise<LensReadResult>;
     sLensFootprint(vectors: Float32Array | number[], meanE: Float32Array | number[], opts?: {
         nRows?: number;
-        kMatrix?: Float32Array | number[];
+        kMatrix?: MelatoninLensMatrix | Float32Array | number[];
+        kLayer?: number;
         neutralMean?: Float32Array | number[];
         covE?: Float32Array | number[];
         varU?: Float32Array | number[];
