@@ -1,4 +1,7 @@
 [toolchain]
-channel = "stable"
+# Pinned, not "stable": the committed dist/ wasm is checked byte for byte
+# (scripts/check_wasm_dist.sh, CI), and a new rustc changes the bytes. Moving
+# to a newer compiler is a deliberate step: change this, rebuild dist/, commit.
+channel = "1.100.1"
 targets = ["wasm32-unknown-unknown"]
 components = ["rustfmt", "clippy"]

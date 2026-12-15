@@ -1,0 +1,61 @@
+name: CI
+
+# The gates that need no real GPU and no model downloads. The GPU tests run on
+# Mesa's lavapipe (software Vulkan); the browser, real-model and parity suites
+# stay local (AGENTS.md), since they need WebGPU in Chromium and model weights.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      # rust-toolchain.toml pins the compiler (and its components and targets).
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Install lavapipe (software Vulkan for wgpu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - run: cargo fmt --all --check
+      - run: PYO3_PYTHON="$(command -v python3)" cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test -p melatonin-core
+        env:
+          WGPU_BACKEND: vulkan
+      - run: cargo check -p melatonin-core --target wasm32-unknown-unknown
+      - run: cargo check -p melatonin-wasm --target wasm32-unknown-unknown
+
+  # The committed dist/ (wasm, JS glue, .d.ts, NOTICE) must equal a fresh build,
+  # byte for byte: build_wasm.sh remaps host paths, so a Linux build reproduces
+  # one made on macOS.
+  dist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the pinned wasm-bindgen CLI
+        run: |
+          if ! wasm-bindgen --version 2>/dev/null | grep -q " 0.2.130$"; then
+            cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          fi
+      - run: npm ci
+      - run: CARGO_HOME="$HOME/.cargo" ./scripts/check_wasm_dist.sh

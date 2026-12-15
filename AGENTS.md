@@ -122,6 +122,8 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
 
 ## Commands
 
+CI (`.github/workflows/ci.yml`) runs the gates that need neither a real GPU nor model weights: format, clippy, `cargo test -p melatonin-core` on Mesa's lavapipe (software Vulkan), the wasm32 checks, and `check_wasm_dist.sh`. The browser smoke, tokenizer parity, real-model and Python parity suites stay local. `rust-toolchain.toml` pins the compiler because the dist check compares the committed wasm byte for byte: to move to a newer rustc, change the pin, rebuild `dist/` and commit both.
+
 When running inside a sandbox where `~/.cargo` or `~/.npm` is read-only, prefix cargo with `export CARGO_HOME=$PWD/.cargo-home` and npm with `export npm_config_cache=$PWD/.npm-cache`.
 
 The commands assume a Python environment with numpy, torch and transformers is active, so that `python3` and `pytest` resolve to it (on a9's machines that's `~/.venv`). The node tests and benchmarks spawn `python3` for native references; set `PYTHON` to use another interpreter. The live parity suite expects a `neuron-lens` checkout beside this one.
