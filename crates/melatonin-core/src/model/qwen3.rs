@@ -764,8 +764,12 @@ impl Qwen3Model {
                             if seq_len == 1 {
                                 norm_final
                             } else {
-                                self.ops
-                                    .gather_token_rows(encoder, uniforms, &norm_final, &last_pos)?
+                                self.ops.gather_token_rows(
+                                    encoder,
+                                    uniforms,
+                                    &norm_final,
+                                    &last_pos,
+                                )?
                             }
                         } else if seq_len == 1 {
                             let normed = self.ops.rms_norm(

@@ -1389,3 +1389,169 @@ def test_v042_top_k_and_forward_top_k_parity():
     assert np.array_equal(tk["logits"].view(np.uint32), exp_f_logits.view(np.uint32))
     assert _max_abs(tk["reads"]["r0"], out_ref.reads["r0"]) == 0.0
     print("\n[v0.4.2 top_k] 262k k=1024 + ties + bias/penalties + forward_top_k exact (bit-for-bit)")
+
+
+def test_v05_lens_read_layers_and_fused_aggregate_parity():
+    """Verify single-submission multi-layer lens_read_layers + fused full-vocab aggregate against
+    both per-layer lens_read and exact host float64 full-vocab math (Qwen3 and Gemma3 softcap)."""
+    rng = np.random.default_rng(5050)
+    for name in ("qwen3_tiny", "gemma3_tiny"):
+        ckpt = FIXTURES / name
+        hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
+        hf.eval()
+        lm = melatonin.Model.load(str(ckpt))
+        d = lm.info["hidden_size"]
+        n_layers = lm.info["num_layers"]
+        v = lm.info["vocab_size"]
+
+        hp = melatonin.HookProgram()
+        for l in range(n_layers):
+            hp.read(f"blocks.{l}.resid_post", tag=f"r.{l}", positions="last")
+        out = lm.forward([2, 7, 13, 29], hooks=hp, logits="last")
+        vecs = np.stack([out.reads[f"r.{l}"][0, 0] for l in range(n_layers)], axis=0).astype(
+            np.float32
+        )
+
+        # Build per-layer resident LensMatrix handles + stacked LensMatrix (with layer 0 as None/identity in list test)
+        j_list = [
+            (np.eye(d, dtype=np.float32) + rng.standard_normal((d, d)).astype(np.float32) * 0.1)
+            for _ in range(n_layers)
+        ]
+        handles = [lm.create_lens_matrix(j) for j in j_list]
+        stacked = lm.create_lens_matrix(np.stack(j_list, axis=0))
+        probes = [0, 3, 17, v // 2, v - 1]
+        top_k = 12
+        agg_w = 16
+
+        # 1. List of per-layer handles with fused aggregate
+        res_list = lm.lens_read_layers(
+            vecs,
+            lens_matrices=handles,
+            top_k=top_k,
+            probe_token_ids=probes,
+            aggregate_top_w=agg_w,
+        )
+        # 2. Stacked LensMatrix must match list-of-handles bit-for-bit
+        res_stacked = lm.lens_read_layers(
+            vecs,
+            lens_matrices=stacked,
+            top_k=top_k,
+            probe_token_ids=probes,
+            aggregate_top_w=agg_w,
+        )
+        assert np.array_equal(res_list["top_ids"], res_stacked["top_ids"])
+        assert np.array_equal(res_list["top_probs"], res_stacked["top_probs"])
+        assert np.array_equal(res_list["probe_probs"], res_stacked["probe_probs"])
+        assert np.array_equal(res_list["aggregate"]["ids"], res_stacked["aggregate"]["ids"])
+        assert np.array_equal(
+            res_list["aggregate"]["strengths"], res_stacked["aggregate"]["strengths"]
+        )
+        assert np.array_equal(
+            res_list["aggregate"]["per_layer_probs"],
+            res_stacked["aggregate"]["per_layer_probs"],
+        )
+
+        # 3. aggregate_top_w=None returns aggregate=None and identical per-layer outputs
+        res_noagg = lm.lens_read_layers(
+            vecs, lens_matrices=handles, top_k=top_k, probe_token_ids=probes
+        )
+        assert res_noagg["aggregate"] is None
+        assert np.array_equal(res_noagg["top_ids"], res_list["top_ids"])
+
+        # 4. Exact comparison against per-layer lens_read AND exact host float64 full-vocab math
+        softcap = getattr(hf.config, "final_logit_softcapping", None)
+        host_probs = []
+        with torch.no_grad():
+            for l in range(n_layers):
+                single = lm.lens_read(
+                    vecs[l : l + 1],
+                    lens_matrix=handles[l],
+                    top_k=top_k,
+                    probe_token_ids=probes,
+                )
+                assert np.array_equal(res_list["top_ids"][l], single["top_ids"][0])
+                assert _max_abs(res_list["top_probs"][l], single["top_probs"][0]) < 1e-5
+                assert _max_abs(res_list["probe_probs"][l], single["probe_probs"][0]) < 1e-5
+                assert abs(float(res_list["logsumexp"][l] - single["logsumexp"][0])) < 1e-4
+
+                h_t = torch.from_numpy(vecs[l : l + 1]) @ torch.from_numpy(j_list[l]).T
+                normed = hf.model.norm(h_t)
+                logits = hf.lm_head(normed).to(torch.float64)
+                if softcap is not None:
+                    logits = float(softcap) * torch.tanh(logits / float(softcap))
+                lse = torch.logsumexp(logits, dim=-1)
+                probs = torch.exp(logits - lse[:, None])[0].numpy()
+                host_probs.append(probs)
+
+        host_probs_arr = np.stack(host_probs, axis=0)  # [L, V]
+        host_strength = host_probs_arr.mean(axis=0)  # [V]
+        ref_agg_ids = np.argsort(-host_strength, kind="stable")[:agg_w].astype(np.uint32)
+        ref_agg_str = host_strength[ref_agg_ids]
+        ref_agg_per_layer = host_probs_arr[:, ref_agg_ids].T  # [w, L]
+
+        agg = res_list["aggregate"]
+        assert np.array_equal(agg["ids"], ref_agg_ids)
+        str_err = _max_abs(agg["strengths"], ref_agg_str)
+        pl_err = _max_abs(agg["per_layer_probs"], ref_agg_per_layer)
+        print(f"\n[v0.5.0 lens_read_layers {name}] agg_str_err={str_err:.2e} per_layer_err={pl_err:.2e}")
+        assert str_err < 1e-5
+        assert pl_err < 1e-5
+
+
+def test_v05_encoder_only_sae_and_packed_reads_parity():
+    """Verify encoder-only SAE (w_dec=None) matches full SAE, rejects decode, honours max_act,
+    and multi-layer packed last-position reads match full reads."""
+    ckpt = FIXTURES / "qwen3_tiny"
+    lm = melatonin.Model.load(str(ckpt))
+    d = lm.info["hidden_size"]
+    n_layers = lm.info["num_layers"]
+    f = 256
+    rng = np.random.default_rng(5051)
+
+    # Packed multi-layer last-position reads + logits="last" vs full logits="all"
+    tokens = [1, 5, 9, 17, 25]
+    hp_last = melatonin.HookProgram()
+    hp_all = melatonin.HookProgram()
+    for l in range(n_layers):
+        hp_last.read(f"blocks.{l}.resid_post", tag=f"r.{l}", positions="last")
+        hp_all.read(f"blocks.{l}.resid_post", tag=f"r.{l}", positions="all")
+    prep_last = lm.prepare_hooks(hp_last)
+    out_last = lm.forward(tokens, hooks=prep_last, logits="last")
+    out_all = lm.forward(tokens, hooks=hp_all, logits="all")
+    assert _max_abs(out_last.logits[:, 0, :], out_all.logits[:, -1, :]) < 1e-6
+    for l in range(n_layers):
+        assert _max_abs(out_last.reads[f"r.{l}"][:, 0, :], out_all.reads[f"r.{l}"][:, -1, :]) == 0.0
+
+    # Encoder-only SAE parity
+    x = out_all.reads["r.0"][0]  # [T, d]
+    w_enc = (rng.standard_normal((f, d)) * 0.25).astype(np.float32)
+    b_enc = (rng.standard_normal(f) * 0.1).astype(np.float32)
+    w_dec = (rng.standard_normal((d, f)) * 0.25).astype(np.float32)
+    b_dec = (rng.standard_normal(d) * 0.1).astype(np.float32)
+    thresh = np.abs(rng.standard_normal(f) * 0.2).astype(np.float32)
+    max_act = (np.abs(rng.standard_normal(f)) + 0.5).astype(np.float32)
+
+    sae_full = lm.create_sae(w_enc, b_enc, w_dec, b_dec=b_dec, threshold=thresh, subtract_b_dec=True)
+    sae_enc = lm.create_sae(w_enc, b_enc, b_dec=b_dec, threshold=thresh, subtract_b_dec=True)
+    sae_norm = lm.create_sae(
+        w_enc, b_enc, b_dec=b_dec, threshold=thresh, max_act=max_act, subtract_b_dec=True
+    )
+
+    assert sae_full.has_decoder is True
+    assert sae_enc.has_decoder is False
+    assert sae_enc.byte_size < sae_full.byte_size * 0.6
+
+    a_full = lm.sae_encode(sae_full, x)
+    a_enc = lm.sae_encode(sae_enc, x)
+    a_norm = lm.sae_encode(sae_norm, x)
+    assert np.array_equal(a_full, a_enc)
+    assert _max_abs(a_norm, a_enc / max_act) < 1e-6
+
+    tk_full = lm.sae_encode_topk(sae_full, x, top_k=16)
+    tk_enc = lm.sae_encode_topk(sae_enc, x, top_k=16)
+    assert np.array_equal(tk_full["ids"], tk_enc["ids"])
+    assert np.array_equal(tk_full["acts"], tk_enc["acts"])
+
+    with pytest.raises(RuntimeError, match="encoder-only"):
+        lm.sae_decode(sae_enc, a_enc)
+    print("\n[v0.5.0 encoder-only SAE + packed reads] exact parity & VRAM halved")

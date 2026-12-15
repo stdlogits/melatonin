@@ -2950,8 +2950,8 @@ fn test_v05_packed_staging_contiguous_reads_and_host_forward() {
     let mut prog = HookProgram::new();
     for l in 0..26 {
         prog.read_full_tagged(
-            &format!("blocks.{l}.resid_post"),
-            &format!("r.{l}"),
+            format!("blocks.{l}.resid_post"),
+            format!("r.{l}"),
             PositionSpec::Last,
             PhaseFilter::Any,
         );
@@ -3268,8 +3268,8 @@ fn test_v05_multi_layer_lens_read_and_fused_aggregate() {
         Some(5),
     ))
     .unwrap();
-    for l in 0..fl_l {
-        assert_eq!(fl_res.top_ids[l], (l + 1) as u32);
+    for (l, &top_id) in fl_res.top_ids.iter().enumerate().take(fl_l) {
+        assert_eq!(top_id, (l + 1) as u32);
     }
     let fl_agg = fl_res.aggregate.expect("fl aggregate");
     assert_eq!(
@@ -3373,7 +3373,10 @@ fn test_v05_encoder_only_sae_and_max_act() {
     let v_full = a_full.to_vec_f32_blocking(&ctx).unwrap();
     let v_only = a_only.to_vec_f32_blocking(&ctx).unwrap();
     let v_norm = a_norm.to_vec_f32_blocking(&ctx).unwrap();
-    assert_eq!(v_full, v_only, "encoder-only SAE must match full SAE encode");
+    assert_eq!(
+        v_full, v_only,
+        "encoder-only SAE must match full SAE encode"
+    );
     for r in 0..n_rows {
         for j in 0..f {
             let expected = v_only[r * f + j] / max_act[j];

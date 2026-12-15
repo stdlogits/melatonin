@@ -315,9 +315,10 @@ impl StagingArena {
         }
 
         for rx in receivers.into_iter().flatten() {
-            let map_res = rx
-                .await
-                .map_err(|_| self.ctx.classify_map_error("map_async channel dropped".into()))?;
+            let map_res = rx.await.map_err(|_| {
+                self.ctx
+                    .classify_map_error("map_async channel dropped".into())
+            })?;
             map_res.map_err(|e| self.ctx.classify_map_error(format!("{e:?}")))?;
         }
 

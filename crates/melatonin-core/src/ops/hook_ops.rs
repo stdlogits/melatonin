@@ -938,13 +938,9 @@ impl<'a> HookRunner<'a> {
                     return Ok(());
                 }
 
-                if let Some((src_off, byte_len)) = contiguous_slice_bytes(
-                    batch,
-                    seq_len,
-                    dim,
-                    &pos,
-                    tensor.dtype().byte_size(),
-                ) {
+                if let Some((src_off, byte_len)) =
+                    contiguous_slice_bytes(batch, seq_len, dim, &pos, tensor.dtype().byte_size())
+                {
                     let slice =
                         self.staging
                             .stage_copy(encoder, tensor.buffer(), src_off, byte_len);
@@ -1172,13 +1168,7 @@ impl<'a> HookRunner<'a> {
                 tensor.dtype(),
             );
             if byte_len > 0 {
-                encoder.copy_buffer_to_buffer(
-                    tensor.buffer(),
-                    src_off,
-                    copy.buffer(),
-                    0,
-                    byte_len,
-                );
+                encoder.copy_buffer_to_buffer(tensor.buffer(), src_off, copy.buffer(), 0, byte_len);
             }
             self.gpu_cache.insert(slot.to_owned(), copy);
             return Ok(());
@@ -2163,7 +2153,11 @@ impl<'a> HookRunner<'a> {
     pub async fn finish_reads_with_logits_async(
         self,
         logits_slice: Option<StagingSlice>,
-    ) -> Result<(Vec<f32>, HashMap<String, ReadResult>, HashMap<String, Tensor>)> {
+    ) -> Result<(
+        Vec<f32>,
+        HashMap<String, ReadResult>,
+        HashMap<String, Tensor>,
+    )> {
         let pending = self.pending_reads;
         let gpu_cache = self.gpu_cache;
         let (logits_vec, reads) = self

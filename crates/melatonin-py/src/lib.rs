@@ -1063,27 +1063,13 @@ impl PyModel {
             None => {
                 let empty = HookProgram::new();
                 self.inner
-                    .forward_to_host_blocking(
-                        &ids,
-                        batch,
-                        sess,
-                        &empty,
-                        &logits_mode,
-                        want_logits,
-                    )
+                    .forward_to_host_blocking(&ids, batch, sess, &empty, &logits_mode, want_logits)
                     .map_err(to_py_err)?
             }
             Some(obj) if obj.is_none() => {
                 let empty = HookProgram::new();
                 self.inner
-                    .forward_to_host_blocking(
-                        &ids,
-                        batch,
-                        sess,
-                        &empty,
-                        &logits_mode,
-                        want_logits,
-                    )
+                    .forward_to_host_blocking(&ids, batch, sess, &empty, &logits_mode, want_logits)
                     .map_err(to_py_err)?
             }
             Some(obj) => {
@@ -1164,7 +1150,10 @@ impl PyModel {
                 want_logits,
             )
             .map_err(to_py_err)?;
-        Ok((self.wrap_host_forward_output(py, out, want_logits)?, uploads))
+        Ok((
+            self.wrap_host_forward_output(py, out, want_logits)?,
+            uploads,
+        ))
     }
 
     fn create_lens_matrix(&self, matrix: &Bound<'_, PyAny>) -> PyResult<PyLensMatrix> {
@@ -1349,8 +1338,7 @@ impl PyModel {
                 }
             }
         }
-        let refs: Vec<Option<&melatonin_core::Matrix>> =
-            owned.iter().map(|m| m.as_ref()).collect();
+        let refs: Vec<Option<&melatonin_core::Matrix>> = owned.iter().map(|m| m.as_ref()).collect();
         let res = self
             .inner
             .lens_read_layers_blocking(&v_data, n_layers, &refs, top_k, &probes, aggregate_top_w)
@@ -1376,10 +1364,7 @@ impl PyModel {
         if let Some(agg) = res.aggregate {
             let agg_dict = PyDict::new(py);
             agg_dict.set_item("ids", vec_u32_to_numpy(py, &[agg.top_w], agg.ids)?)?;
-            agg_dict.set_item(
-                "strengths",
-                vec_to_numpy(py, &[agg.top_w], agg.strengths)?,
-            )?;
+            agg_dict.set_item("strengths", vec_to_numpy(py, &[agg.top_w], agg.strengths)?)?;
             agg_dict.set_item(
                 "per_layer_probs",
                 vec_to_numpy(py, &[agg.top_w, agg.n_layers], agg.per_layer_probs)?,

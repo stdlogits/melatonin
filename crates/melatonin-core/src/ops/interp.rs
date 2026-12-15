@@ -1163,11 +1163,10 @@ impl Ops {
             Some(w) => Some(w.min(vocab_size)),
         };
 
-        let max_binding = self.ctx.limits.max_storage_buffer_binding_size as u64;
+        let max_binding = self.ctx.limits.max_storage_buffer_binding_size;
         for (ci, chunk) in lm_head.chunks.iter().enumerate() {
-            let chunk_bytes = (n_layers as u64)
-                * (chunk.rows as u64)
-                * (std::mem::size_of::<f32>() as u64);
+            let chunk_bytes =
+                (n_layers as u64) * (chunk.rows as u64) * (std::mem::size_of::<f32>() as u64);
             if chunk_bytes > max_binding {
                 return Err(MelatoninError::ShapeMismatch(format!(
                     "lens_read_layers chunk {ci} logits ({n_layers} x {} = {chunk_bytes} bytes) exceeds max_storage_buffer_binding_size ({max_binding} bytes)",
@@ -1207,8 +1206,11 @@ impl Ops {
             None
         };
 
-        let block_stats =
-            self.alloc_tensor("ll-blk-stats", vec![n_layers * total_blocks * 4], DType::F32);
+        let block_stats = self.alloc_tensor(
+            "ll-blk-stats",
+            vec![n_layers * total_blocks * 4],
+            DType::F32,
+        );
         let blk_top_vals = self.alloc_tensor(
             "ll-blk-tvals",
             vec![n_layers * total_blocks * k_eff],
@@ -1267,8 +1269,13 @@ impl Ops {
                     cols: chunk.cols,
                 }],
             };
-            let mut chunk_logits =
-                self.linear(&mut encoder, &mut uniforms, normed_vectors, &shard_mat, None)?;
+            let mut chunk_logits = self.linear(
+                &mut encoder,
+                &mut uniforms,
+                normed_vectors,
+                &shard_mat,
+                None,
+            )?;
             if let Some(cap) = final_softcap {
                 chunk_logits = self.softcap(&mut encoder, &mut uniforms, &chunk_logits, cap)?;
             }

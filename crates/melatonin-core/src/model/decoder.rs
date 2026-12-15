@@ -785,12 +785,15 @@ impl DecoderModel {
                             if seq_len == 1 {
                                 norm_final
                             } else {
-                                self.ops
-                                    .gather_token_rows(encoder, uniforms, &norm_final, &last_pos)?
+                                self.ops.gather_token_rows(
+                                    encoder,
+                                    uniforms,
+                                    &norm_final,
+                                    &last_pos,
+                                )?
                             }
                         } else if seq_len == 1 {
-                            let normed =
-                                self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
+                            let normed = self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
                             drop(x);
                             normed
                         } else {

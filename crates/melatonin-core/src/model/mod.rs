@@ -825,12 +825,8 @@ impl LoadedModel {
                 lens_matrices.len()
             )));
         }
-        let vec_t = Tensor::from_f32_slice(
-            self.ctx(),
-            "lens-layers-vecs",
-            vec![n_layers, d],
-            vectors,
-        )?;
+        let vec_t =
+            Tensor::from_f32_slice(self.ctx(), "lens-layers-vecs", vec![n_layers, d], vectors)?;
         let ops = self.ops();
         let mut uniforms = ops.new_uniform_arena();
         let mut encoder = ops

@@ -678,6 +678,143 @@ async function main() {
           lostErrCode = err?.code ?? null;
         }
 
+        // v0.5.0 M1/M3/M4: lensReadLayers (per-layer handles + stacked + fused aggregate),
+        // encoder-only SAE (no wDec), and packed multi-layer last-position reads + logits="last".
+        const d3 = m3.info.hidden_size;
+        const nL3 = m3.info.num_layers;
+        const hpV5 = new mod.HookProgram();
+        for (let l = 0; l < nL3; l++) {
+          hpV5.read(`blocks.${l}.resid_post`, { tag: `v5.r.${l}`, positions: "last" });
+        }
+        const prepV5 = m3.prepareHooks(hpV5);
+        const outV5 = await m3.forward(q3Tokens, { hooks: prepV5, logits: "last" });
+        prepV5.free();
+        const v5StackedVecs = new Float32Array(nL3 * d3);
+        for (let l = 0; l < nL3; l++) {
+          v5StackedVecs.set(outV5.reads[`v5.r.${l}`].data, l * d3);
+        }
+        const v5Handles = [];
+        const v5StackedMatData = new Float32Array(nL3 * d3 * d3);
+        for (let l = 0; l < nL3; l++) {
+          const mat = new Float32Array(d3 * d3);
+          for (let i = 0; i < d3; i++) {
+            mat[i * d3 + i] = 1.0 + 0.05 * l;
+            mat[i * d3 + ((i + 1) % d3)] = 0.02 * (l + 1);
+          }
+          v5StackedMatData.set(mat, l * d3 * d3);
+          v5Handles.push(m3.createLensMatrix(mat));
+        }
+        const v5StackedHandle = m3.createLensMatrix(v5StackedMatData);
+        const v5Probes = [0, 7, 19, 127];
+        const v5LayersList = await m3.lensReadLayers(v5StackedVecs, {
+          nLayers: nL3,
+          lensMatrices: v5Handles,
+          topK: 8,
+          probeTokenIds: v5Probes,
+          aggregateTopW: 10,
+        });
+        const v5LayersStacked = await m3.lensReadLayers(v5StackedVecs, {
+          nLayers: nL3,
+          lensMatrices: v5StackedHandle,
+          topK: 8,
+          probeTokenIds: v5Probes,
+          aggregateTopW: 10,
+        });
+        const v5Ref0 = await m3.lensRead(v5StackedVecs.subarray(0, d3), {
+          nRows: 1,
+          lensMatrix: v5Handles[0],
+          topK: 8,
+          probeTokenIds: v5Probes,
+        });
+        const v5Ref1 = await m3.lensRead(v5StackedVecs.subarray(d3, 2 * d3), {
+          nRows: 1,
+          lensMatrix: v5Handles[1],
+          topK: 8,
+          probeTokenIds: v5Probes,
+        });
+        let v5LensExact =
+          v5LayersList.aggregate !== null &&
+          v5LayersList.aggregate.topW === 10 &&
+          v5LayersList.aggregate.nLayers === nL3 &&
+          v5LayersList.aggregate.perLayerProbs.length === 10 * nL3 &&
+          JSON.stringify(Array.from(v5LayersList.topIds)) ===
+            JSON.stringify(Array.from(v5LayersStacked.topIds)) &&
+          JSON.stringify(Array.from(v5LayersList.aggregate.ids)) ===
+            JSON.stringify(Array.from(v5LayersStacked.aggregate.ids));
+        for (let i = 0; i < 8 && v5LensExact; i++) {
+          if (
+            v5LayersList.topIds[i] !== v5Ref0.topIds[i] ||
+            Math.abs(v5LayersList.topProbs[i] - v5Ref0.topProbs[i]) > 1e-5 ||
+            v5LayersList.topIds[8 + i] !== v5Ref1.topIds[i] ||
+            Math.abs(v5LayersList.topProbs[8 + i] - v5Ref1.topProbs[i]) > 1e-5
+          ) {
+            v5LensExact = false;
+          }
+        }
+        // Check aggregate strength equals mean of returned perLayerProbs
+        for (let r = 0; r < 10 && v5LensExact; r++) {
+          let sum = 0;
+          for (let l = 0; l < nL3; l++) sum += v5LayersList.aggregate.perLayerProbs[r * nL3 + l];
+          if (Math.abs(v5LayersList.aggregate.strengths[r] - sum / nL3) > 1e-5) {
+            v5LensExact = false;
+          }
+        }
+        for (const h of v5Handles) h.free();
+        v5StackedHandle.free();
+
+        // Encoder-only SAE (omit wDec) vs full SAE
+        const saeF = 128;
+        const saeWEnc = new Float32Array(saeF * d3);
+        const saeBEnc = new Float32Array(saeF);
+        const saeWDec = new Float32Array(d3 * saeF);
+        const saeBDec = new Float32Array(d3);
+        const saeThr = new Float32Array(saeF).fill(0.05);
+        for (let i = 0; i < saeWEnc.length; i++) saeWEnc[i] = Math.sin(i * 0.37) * 0.2;
+        for (let i = 0; i < saeWDec.length; i++) saeWDec[i] = Math.cos(i * 0.23) * 0.2;
+        for (let i = 0; i < d3; i++) saeBDec[i] = 0.01 * i;
+        const saeFull = m3.createSae({
+          dModel: d3,
+          nFeatures: saeF,
+          wEnc: saeWEnc,
+          bEnc: saeBEnc,
+          wDec: saeWDec,
+          bDec: saeBDec,
+          threshold: saeThr,
+          subtractBDec: true,
+        });
+        const saeEncOnly = m3.createSae({
+          dModel: d3,
+          nFeatures: saeF,
+          wEnc: saeWEnc,
+          bEnc: saeBEnc,
+          bDec: saeBDec,
+          threshold: saeThr,
+          subtractBDec: true,
+        });
+        const saeEncRow = v5StackedVecs.subarray(0, d3);
+        const saeFullTop = await saeFull.encodeTopK(saeEncRow, 12, 1);
+        const saeOnlyTop = await saeEncOnly.encodeTopK(saeEncRow, 12, 1);
+        let saeDecodeRejected = false;
+        try {
+          await saeEncOnly.decode(new Float32Array(saeF), 1);
+        } catch (_e) {
+          saeDecodeRejected = true;
+        }
+        const v5SaeChecks = {
+          fullHasDecoder: saeFull.hasDecoder,
+          onlyHasDecoder: saeEncOnly.hasDecoder,
+          byteSizeHalved: saeEncOnly.byteSize < saeFull.byteSize * 0.6,
+          topIdsMatch:
+            JSON.stringify(Array.from(saeFullTop.ids)) ===
+            JSON.stringify(Array.from(saeOnlyTop.ids)),
+          topActsMatch:
+            JSON.stringify(Array.from(saeFullTop.acts)) ===
+            JSON.stringify(Array.from(saeOnlyTop.acts)),
+          decodeRejected: saeDecodeRejected,
+        };
+        saeFull.free();
+        saeEncOnly.free();
+
         m3.free();
 
         // 2. qwen3_tiny in packed f16 weights (browser default!)
@@ -749,6 +886,11 @@ async function main() {
             lostFlag,
             lostErrTyped,
             lostErrCode,
+          },
+          v5Checks: {
+            v5LensExact,
+            v5SaeChecks,
+            v5LastLogits: Array.from(outV5.logits),
           },
           q3Logits: Array.from(out3.logits),
           q3StepLogits: stepLogits3,
@@ -949,6 +1091,19 @@ async function main() {
     ) {
       throw new Error("v0.3.1 browser M1-M4 checks failed");
     }
+    if (
+      !res.v5Checks.v5LensExact ||
+      !res.v5Checks.v5SaeChecks.fullHasDecoder ||
+      res.v5Checks.v5SaeChecks.onlyHasDecoder ||
+      !res.v5Checks.v5SaeChecks.byteSizeHalved ||
+      !res.v5Checks.v5SaeChecks.topIdsMatch ||
+      !res.v5Checks.v5SaeChecks.topActsMatch ||
+      !res.v5Checks.v5SaeChecks.decodeRejected ||
+      maxAbs(res.v5Checks.v5LastLogits, res.v31LastLogits) > 1e-6
+    ) {
+      throw new Error(`v0.5.0 browser read-path checks failed: ${JSON.stringify(res.v5Checks)}`);
+    }
+    console.log(`  v0.5.0 read-path: lensReadLayers (+ fused aggregate), encoder-only SAE, packed last-pos reads=exact`);
     console.log(`  greedy 16 tokens: qwen3(f32)=match, qwen3(f16)=match, qwen3_5(f32)=match; C2 sampleNext token+entropy=exact match`);
 
     if (ref.tok_ref && res.tokOut) {
