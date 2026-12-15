@@ -479,6 +479,7 @@ pub fn decode_mlc_u32_bytes(name: &str, raw: &[u8]) -> Result<Vec<u32>> {
 
 /// Upload an MLC Q4 `(q_weight, q_scale)` pair into GPU `Matrix` handle(s), splitting fused
 /// `c_attn` and `gate_up_proj` matrices along row boundaries without dequantizing.
+#[allow(clippy::too_many_arguments)]
 pub fn upload_mlc_q4_pair(
     ctx: &crate::device::GpuContext,
     meta: &MlcModelMeta,
@@ -495,19 +496,25 @@ pub fn upload_mlc_q4_pair(
             "MLC q4 tensor '{mlc_base}' cols {cols} must be a positive multiple of 32"
         )));
     }
-    let k_words = cols / 8;
+    let row_weight_bytes = (cols / 8) * 4;
     let k_groups = cols / 32;
-    let q_words = decode_mlc_u32_bytes(&format!("{mlc_base}.q_weight"), q_weight_raw)?;
+    if q_weight_raw.len() != total_rows * row_weight_bytes {
+        return Err(MelatoninError::ShapeMismatch(format!(
+            "MLC q4 weight '{mlc_base}' shape [{total_rows}, {cols}] expects {} bytes, got {}",
+            total_rows * row_weight_bytes,
+            q_weight_raw.len()
+        )));
+    }
     let q_scales = decode_mlc_f32_bytes(
         &format!("{mlc_base}.q_scale"),
         scale_dtype,
         scale_format,
         q_scale_raw,
     )?;
-    if q_words.len() != total_rows * k_words || q_scales.len() != total_rows * k_groups {
+    if q_scales.len() != total_rows * k_groups {
         return Err(MelatoninError::ShapeMismatch(format!(
-            "MLC q4 pair '{mlc_base}' shape [{total_rows}, {cols}] mismatch: words={}, scales={}",
-            q_words.len(),
+            "MLC q4 scale '{mlc_base}' shape [{total_rows}, {cols}] expects {} scales, got {}",
+            total_rows * k_groups,
             q_scales.len()
         )));
     }
@@ -515,9 +522,10 @@ pub fn upload_mlc_q4_pair(
     let splits = meta.resolve_q4_splits(mlc_base, total_rows, cols)?;
     let mut out = Vec::with_capacity(splits.len());
     for (target_name, row_start, row_count) in splits {
-        let w_slice = &q_words[row_start * k_words..(row_start + row_count) * k_words];
+        let w_slice =
+            &q_weight_raw[row_start * row_weight_bytes..(row_start + row_count) * row_weight_bytes];
         let s_slice = &q_scales[row_start * k_groups..(row_start + row_count) * k_groups];
-        let mat = Matrix::from_q4_f32(ctx, &target_name, row_count, cols, w_slice, s_slice)?;
+        let mat = Matrix::from_q4_f32_bytes(ctx, &target_name, row_count, cols, w_slice, s_slice)?;
         out.push((target_name, mat));
     }
     Ok(out)

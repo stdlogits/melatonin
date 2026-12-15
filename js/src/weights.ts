@@ -187,6 +187,161 @@ function isUnusedMultimodalTensor(name: string): boolean {
   );
 }
 
+export interface MlcTensorRecord {
+  name: string;
+  dtype: string;
+  shape: number[];
+  format?: string;
+  byteOffset: number;
+  nbytes: number;
+}
+
+export interface MlcShardRecord {
+  dataPath: string;
+  nbytes: number;
+  records: MlcTensorRecord[];
+}
+
+export interface MlcTensorCacheManifest {
+  metadata: {
+    ParamSize: number;
+    ParamBytes?: number;
+    BitsPerParam?: number;
+  };
+  records: MlcShardRecord[];
+}
+
+/**
+ * Stream an MLC `q4f32_1` checkpoint (`tensor-cache.json` + `params_shard_*.bin`) from any
+ * `WeightSource` (HTTP Range, in-memory, or OPFS Blob) straight into a `WasmWeightBuilder`,
+ * fetching one tensor / Q4 pair at a time via `readRange`.
+ */
+export async function streamMlcWeightsToBuilder(
+  source: WeightSource,
+  addDirect: (
+    name: string,
+    dtype: string,
+    format: string,
+    shape: Uint32Array,
+    raw: Uint8Array,
+  ) => void,
+  addQ4Pair: (
+    baseName: string,
+    totalRows: number,
+    cols: number,
+    qWeightRaw: Uint8Array,
+    qScaleRaw: Uint8Array,
+    scaleDtype: string,
+    scaleFormat: string,
+  ) => void,
+  onProgress?: (p: LoadProgress) => void,
+  preloadedCacheJson?: string,
+): Promise<void> {
+  const rawJson = preloadedCacheJson ?? (await source.readText("tensor-cache.json"));
+  const manifest = JSON.parse(rawJson) as MlcTensorCacheManifest;
+
+  interface IndexedRec extends MlcTensorRecord {
+    shardPath: string;
+    formatStr: string;
+  }
+
+  const byName = new Map<string, IndexedRec>();
+  const orderedNames: string[] = [];
+  let totalBytes = 0;
+
+  for (const shard of manifest.records ?? []) {
+    for (const rec of shard.records ?? []) {
+      if (byName.has(rec.name)) {
+        throw new Error(`MLC tensor-cache.json repeats tensor '${rec.name}'`);
+      }
+      if (rec.byteOffset < 0 || rec.byteOffset + rec.nbytes > shard.nbytes) {
+        throw new Error(
+          `MLC tensor '${rec.name}' extent [${rec.byteOffset}, ${rec.byteOffset + rec.nbytes}) exceeds shard '${shard.dataPath}' (${shard.nbytes} bytes)`,
+        );
+      }
+      byName.set(rec.name, {
+        ...rec,
+        shardPath: shard.dataPath,
+        formatStr: rec.format ?? "raw",
+      });
+      orderedNames.push(rec.name);
+      totalBytes += rec.nbytes;
+    }
+  }
+
+  if (
+    manifest.metadata &&
+    typeof manifest.metadata.ParamSize === "number" &&
+    byName.size !== manifest.metadata.ParamSize
+  ) {
+    throw new Error(
+      `MLC tensor-cache.json ParamSize (${manifest.metadata.ParamSize}) != parsed record count (${byName.size})`,
+    );
+  }
+
+  const jobs: Array<
+    | { kind: "direct"; rec: IndexedRec }
+    | { kind: "q4"; baseName: string; wRec: IndexedRec; sRec: IndexedRec }
+  > = [];
+
+  for (const name of orderedNames) {
+    if (name.endsWith(".q_scale")) continue;
+    const rec = byName.get(name)!;
+    if (name.endsWith(".q_weight")) {
+      const baseName = name.slice(0, -".q_weight".length);
+      const sRec = byName.get(`${baseName}.q_scale`);
+      if (!sRec) {
+        throw new Error(`MLC q4 tensor '${name}' missing matching '${baseName}.q_scale'`);
+      }
+      jobs.push({ kind: "q4", baseName, wRec: rec, sRec });
+    } else {
+      jobs.push({ kind: "direct", rec });
+    }
+  }
+
+  let loadedBytes = 0;
+  for (let i = 0; i < jobs.length; i++) {
+    const job = jobs[i];
+    if (job.kind === "direct") {
+      const r = job.rec;
+      const bytes = await source.readRange(r.shardPath, r.byteOffset, r.byteOffset + r.nbytes);
+      addDirect(r.name, r.dtype, r.formatStr, Uint32Array.from(r.shape), bytes);
+      loadedBytes += r.nbytes;
+      if (onProgress) {
+        onProgress({
+          loadedTensors: i + 1,
+          totalTensors: jobs.length,
+          loadedBytes,
+          totalBytes,
+          currentTensor: r.name,
+        });
+      }
+    } else {
+      const { baseName, wRec, sRec } = job;
+      if (wRec.shape.length !== 2 || sRec.shape.length !== 2) {
+        throw new Error(`MLC q4 tensor '${baseName}' expected 2D shapes`);
+      }
+      const totalRows = wRec.shape[0];
+      const cols = wRec.shape[1] * 8;
+      const [wBytes, sBytes] = await Promise.all([
+        source.readRange(wRec.shardPath, wRec.byteOffset, wRec.byteOffset + wRec.nbytes),
+        source.readRange(sRec.shardPath, sRec.byteOffset, sRec.byteOffset + sRec.nbytes),
+      ]);
+      addQ4Pair(baseName, totalRows, cols, wBytes, sBytes, sRec.dtype, sRec.formatStr);
+      loadedBytes += wRec.nbytes + sRec.nbytes;
+      if (onProgress) {
+        onProgress({
+          loadedTensors: i + 1,
+          totalTensors: jobs.length,
+          loadedBytes,
+          totalBytes,
+          currentTensor: baseName,
+        });
+      }
+    }
+  }
+}
+
 /**
  * Stream all text-model tensors from a `WeightSource` into a `WasmWeightBuilder` one tensor
  * at a time so peak wasm linear memory stays bounded by the single largest tensor.

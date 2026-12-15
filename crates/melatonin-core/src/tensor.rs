@@ -499,6 +499,81 @@ impl Matrix {
         })
     }
 
+    /// Create an MLC `q4f32_1` weight matrix directly from little-endian raw `q_weight` bytes
+    /// (`rows * (cols / 8) * 4` bytes) and `f32` `q_scale` values (`rows * (cols / 32)` floats),
+    /// avoiding an intermediate `Vec<u32>` copy on large embedding tables in wasm32.
+    pub fn from_q4_f32_bytes(
+        ctx: &GpuContext,
+        label: &str,
+        rows: usize,
+        cols: usize,
+        q_weight_le: &[u8],
+        q_scale: &[f32],
+    ) -> Result<Self> {
+        if cols == 0 || !cols.is_multiple_of(32) {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "q4f32 matrix {label} cols {cols} must be a positive multiple of 32"
+            )));
+        }
+        let k_words = cols / 8;
+        let k_groups = cols / 32;
+        if rows * k_words * 4 != q_weight_le.len() {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "q4f32 matrix {label} shape [{rows}, {cols}] expects {} weight bytes, got {}",
+                rows * k_words * 4,
+                q_weight_le.len()
+            )));
+        }
+        if rows * k_groups != q_scale.len() {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "q4f32 matrix {label} shape [{rows}, {cols}] expects {} f32 scales, got {}",
+                rows * k_groups,
+                q_scale.len()
+            )));
+        }
+        let max_binding = ctx.limits.max_storage_buffer_binding_size as usize;
+        let row_bytes = k_words * std::mem::size_of::<u32>();
+        let max_rows_per_chunk = (max_binding / row_bytes.max(1)).max(1);
+        let chunk_rows = if max_rows_per_chunk >= rows {
+            rows
+        } else {
+            (max_rows_per_chunk / 32).max(1) * 32
+        };
+
+        let mut chunks = Vec::new();
+        let mut row_start = 0;
+        while row_start < rows {
+            let count = (rows - row_start).min(chunk_rows);
+            let w_slice = &q_weight_le[row_start * row_bytes..(row_start + count) * row_bytes];
+            let s_slice = &q_scale[row_start * k_groups..(row_start + count) * k_groups];
+            let chunk_label = if chunks.is_empty() && count == rows {
+                label.to_owned()
+            } else {
+                format!("{label}#q4chunk{}", chunks.len())
+            };
+            let scale_label = format!("{chunk_label}.scale");
+            let buffer = Arc::new(ctx.create_storage_buffer_init(&chunk_label, w_slice));
+            let scales = Arc::new(
+                ctx.create_storage_buffer_init(&scale_label, bytemuck::cast_slice(s_slice)),
+            );
+            chunks.push(MatrixChunk {
+                buffer,
+                scales: Some(scales),
+                row_start,
+                rows: count,
+                cols,
+            });
+            row_start += count;
+        }
+
+        Ok(Self {
+            rows,
+            cols,
+            dtype: WeightDtype::Q4F32,
+            chunks,
+        })
+    }
+
     /// Convert f32 row-major `[rows, cols]` data into a packed-f16 GPU `Matrix`.
     pub fn from_f32_as_f16(
         ctx: &GpuContext,

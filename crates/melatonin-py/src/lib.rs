@@ -916,20 +916,25 @@ fn parse_input_ids(obj: &Bound<'_, PyAny>) -> PyResult<(usize, Vec<u32>)> {
 #[pymethods]
 impl PyModel {
     #[staticmethod]
-    #[pyo3(signature = (checkpoint_dir, weight_dtype="f32"))]
-    fn load(checkpoint_dir: &str, weight_dtype: &str) -> PyResult<Self> {
-        let dtype = match weight_dtype {
-            "f32" => WeightDtype::F32,
-            "f16" => WeightDtype::F16,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown weight_dtype '{other}' (expected 'f32' or 'f16')"
-                )));
+    #[pyo3(signature = (checkpoint_dir, weight_dtype=None))]
+    fn load(checkpoint_dir: &str, weight_dtype: Option<&str>) -> PyResult<Self> {
+        let ctx = GpuContext::new_blocking().map_err(to_py_err)?;
+        let inner = match weight_dtype {
+            None => LoadedModel::load_dir(ctx, checkpoint_dir).map_err(to_py_err)?,
+            Some(dt) => {
+                let dtype = match dt {
+                    "f32" | "F32" => WeightDtype::F32,
+                    "f16" | "F16" => WeightDtype::F16,
+                    "q4" | "q4f32" | "q4f32_1" | "Q4F32" => WeightDtype::Q4F32,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unknown weight_dtype '{other}' (expected 'f32', 'f16', or 'q4f32')"
+                        )));
+                    }
+                };
+                LoadedModel::load_dir_with_dtype(ctx, checkpoint_dir, dtype).map_err(to_py_err)?
             }
         };
-        let ctx = GpuContext::new_blocking().map_err(to_py_err)?;
-        let inner =
-            LoadedModel::load_dir_with_dtype(ctx, checkpoint_dir, dtype).map_err(to_py_err)?;
         Ok(Self { inner })
     }
 

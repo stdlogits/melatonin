@@ -16,6 +16,7 @@ import {
   InMemoryWeightSource,
   LoadProgress,
   WeightSource,
+  streamMlcWeightsToBuilder,
   streamWeightsToBuilder,
 } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
@@ -24,11 +25,12 @@ export {
   HttpRangeWeightSource,
   InMemoryWeightSource,
   Tokenizer,
+  streamMlcWeightsToBuilder,
   streamWeightsToBuilder,
 };
 export type { LoadProgress, WeightSource };
 
-export type WeightDtype = "f16" | "f32";
+export type WeightDtype = "f16" | "f32" | "q4f32";
 
 /** Current supported `HookProgram` wire format version (matches `melatonin_core::HOOK_PROGRAM_WIRE_VERSION`). */
 export const HOOK_PROGRAM_WIRE_VERSION = 1;
@@ -849,13 +851,61 @@ export class MelatoninModel {
 
   /**
    * Load a model by streaming tensors from any `WeightSource` (HTTP range, OPFS, or in-memory)
-   * directly into WebGPU buffers. Defaults to packed f16 weight storage (`"f16"`).
+   * directly into WebGPU buffers.
+   *
+   * Automatically detects published MLC `q4f32_1` repositories (`tensor-cache.json` +
+   * `mlc-chat-config.json` + `params_shard_*.bin`) vs Hugging Face safetensors checkpoints
+   * (`config.json` + `*.safetensors`). Safetensors checkpoints default to packed f16 (`"f16"`).
    */
   static async load(
     source: WeightSource,
     options: LoadModelOptions = {},
   ): Promise<MelatoninModel> {
     const ctx = options.context ?? defaultContext ?? (await initMelatonin());
+
+    let isMlc = false;
+    let preloadedCacheJson: string | undefined;
+    if (source.hasFile) {
+      isMlc = await source.hasFile("tensor-cache.json");
+    } else {
+      try {
+        preloadedCacheJson = await source.readText("tensor-cache.json");
+        isMlc = true;
+      } catch {
+        isMlc = false;
+      }
+    }
+
+    if (isMlc) {
+      const mlcChatConfigJson = await source.readText("mlc-chat-config.json");
+      const builder = WasmWeightBuilder.from_mlc(ctx._inner, mlcChatConfigJson);
+      try {
+        await streamMlcWeightsToBuilder(
+          source,
+          (name, dtype, format, shape, raw) => {
+            builder.add_mlc_tensor_bytes(name, dtype, format, shape, raw);
+          },
+          (baseName, totalRows, cols, qWeightRaw, qScaleRaw, scaleDtype, scaleFormat) => {
+            builder.add_mlc_q4_pair(
+              baseName,
+              totalRows,
+              cols,
+              qWeightRaw,
+              qScaleRaw,
+              scaleDtype,
+              scaleFormat,
+            );
+          },
+          options.onProgress,
+          preloadedCacheJson,
+        );
+        const model = builder.build();
+        return new MelatoninModel(model);
+      } finally {
+        builder.free();
+      }
+    }
+
     const weightDtype = options.weightDtype ?? "f16";
     const configJson = await source.readText("config.json");
     const builder = new WasmWeightBuilder(ctx._inner, configJson, weightDtype);

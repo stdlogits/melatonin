@@ -4,10 +4,11 @@ use std::sync::Arc;
 use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array, Uint32Array};
 use melatonin_core::{
     CustomWgslCall, CustomWorkgroups, GpuContext, HOOK_PROGRAM_WIRE_VERSION, HookProgram,
-    InMemorySafetensors, LensMatrix, LoadedModel, LogitsMode, Matrix, Ops, Phase, PositionSpec,
-    PreloadedWeightSource, PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor,
-    WeightDtype, WirePositionSpec, WireWorkgroups, decode_hook_program_wire, decode_raw_f16_packed,
-    decode_raw_f32,
+    InMemorySafetensors, LensMatrix, LoadedModel, LogitsMode, Matrix, MlcModelMeta, Ops, Phase,
+    PositionSpec, PreloadedWeightSource, PreparedHookProgram, SaeWeights, SampleParams, Session,
+    Tensor, WeightDtype, WirePositionSpec, WireWorkgroups, decode_hook_program_wire,
+    decode_mlc_f32_bytes, decode_raw_f16_packed, decode_raw_f32, normalize_mlc_config,
+    upload_mlc_q4_pair,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -26,8 +27,9 @@ fn parse_weight_dtype(s: Option<&str>) -> Result<WeightDtype, JsValue> {
     match s.unwrap_or("f16") {
         "f16" | "F16" => Ok(WeightDtype::F16),
         "f32" | "F32" => Ok(WeightDtype::F32),
+        "q4" | "q4f32" | "q4f32_1" | "Q4F32" => Ok(WeightDtype::Q4F32),
         other => Err(js_err(format!(
-            "unsupported weight_dtype '{other}' (expected 'f16' or 'f32')"
+            "unsupported weight_dtype '{other}' (expected 'f16', 'f32', or 'q4f32')"
         ))),
     }
 }
@@ -190,6 +192,7 @@ pub struct WasmWeightBuilder {
     source: Option<PreloadedWeightSource>,
     weight_dtype: WeightDtype,
     is_gpt2: bool,
+    mlc_meta: Option<MlcModelMeta>,
 }
 
 #[wasm_bindgen]
@@ -215,7 +218,93 @@ impl WasmWeightBuilder {
             source: Some(source),
             weight_dtype: dtype,
             is_gpt2,
+            mlc_meta: None,
         })
+    }
+
+    /// Construct a streaming weight builder from an MLC `mlc-chat-config.json` (`q4f32_1`).
+    pub fn from_mlc(
+        ctx: &WasmGpuContext,
+        mlc_chat_config_json: String,
+    ) -> Result<WasmWeightBuilder, JsValue> {
+        let (config_json, meta) = normalize_mlc_config(&mlc_chat_config_json).map_err(js_err)?;
+        let source = PreloadedWeightSource::new(config_json, WeightDtype::Q4F32);
+        Ok(Self {
+            ctx: Arc::clone(&ctx.inner),
+            source: Some(source),
+            weight_dtype: WeightDtype::Q4F32,
+            is_gpt2: false,
+            mlc_meta: Some(meta),
+        })
+    }
+
+    /// Upload a direct (non-quantized) MLC tensor (norms, `conv1d_weight`, `A_log`, `dt_bias`)
+    /// directly onto WebGPU, handling both `"raw"` and `"f32-to-bf16"` encodings.
+    pub fn add_mlc_tensor_bytes(
+        &mut self,
+        mlc_name: &str,
+        dtype: &str,
+        format: &str,
+        shape: &[usize],
+        raw: &[u8],
+    ) -> Result<(), JsValue> {
+        let meta = self
+            .mlc_meta
+            .as_ref()
+            .ok_or_else(|| js_err("add_mlc_tensor_bytes requires WasmWeightBuilder.from_mlc"))?;
+        let source = self
+            .source
+            .as_mut()
+            .ok_or_else(|| js_err("WasmWeightBuilder already consumed"))?;
+        let canonical = meta.map_direct_name(mlc_name);
+        let data = decode_mlc_f32_bytes(mlc_name, dtype, format, raw).map_err(js_err)?;
+        if shape.len() == 1 && shape[0] > 1 {
+            let tensor = Tensor::from_f32_slice(&self.ctx, &canonical, shape.to_vec(), &data)
+                .map_err(js_err)?;
+            source.insert_tensor(canonical, tensor);
+        } else {
+            source.insert_f32(canonical, shape.to_vec(), data);
+        }
+        Ok(())
+    }
+
+    /// Upload an MLC Q4 `(q_weight, q_scale)` pair straight to WebGPU buffers, splitting fused
+    /// `c_attn` and `gate_up_proj` matrices along row boundaries without dequantizing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_mlc_q4_pair(
+        &mut self,
+        mlc_base: &str,
+        total_rows: usize,
+        cols: usize,
+        q_weight_raw: &[u8],
+        q_scale_raw: &[u8],
+        scale_dtype: &str,
+        scale_format: &str,
+    ) -> Result<(), JsValue> {
+        let meta = self
+            .mlc_meta
+            .as_ref()
+            .ok_or_else(|| js_err("add_mlc_q4_pair requires WasmWeightBuilder.from_mlc"))?;
+        let source = self
+            .source
+            .as_mut()
+            .ok_or_else(|| js_err("WasmWeightBuilder already consumed"))?;
+        let uploaded = upload_mlc_q4_pair(
+            &self.ctx,
+            meta,
+            mlc_base,
+            total_rows,
+            cols,
+            q_weight_raw,
+            q_scale_raw,
+            scale_dtype,
+            scale_format,
+        )
+        .map_err(js_err)?;
+        for (name, mat) in uploaded {
+            source.insert_matrix(name, mat);
+        }
+        Ok(())
     }
 
     /// Decode and upload one safetensors tensor straight into GPU memory (2D matrices -> `Matrix`,
@@ -246,7 +335,7 @@ impl WasmWeightBuilder {
                         decode_raw_f16_packed(name, dtype, rows, cols, raw).map_err(js_err)?;
                     Matrix::from_f16_packed(&self.ctx, name, rows, cols, &packed).map_err(js_err)?
                 }
-                WeightDtype::F32 => {
+                WeightDtype::F32 | WeightDtype::Q4F32 => {
                     let data = decode_raw_f32(name, dtype, raw).map_err(js_err)?;
                     Matrix::from_f32(&self.ctx, name, rows, cols, &data).map_err(js_err)?
                 }
@@ -266,7 +355,7 @@ impl WasmWeightBuilder {
                     Matrix::from_f32_as_f16(&self.ctx, name, out_f, in_f, &transposed)
                         .map_err(js_err)?
                 }
-                WeightDtype::F32 => {
+                WeightDtype::F32 | WeightDtype::Q4F32 => {
                     Matrix::from_f32(&self.ctx, name, out_f, in_f, &transposed).map_err(js_err)?
                 }
             };
@@ -528,6 +617,7 @@ impl WasmModel {
             "weight_dtype": match self.weight_dtype {
                 WeightDtype::F16 => "f16",
                 WeightDtype::F32 => "f32",
+                WeightDtype::Q4F32 => "q4f32",
             },
         });
         val.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
