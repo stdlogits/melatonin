@@ -36,4 +36,5 @@ mkdir -p "$ROOT/dist/wasm"
 rm -f "$ROOT/dist/wasm/.gitignore" "$ROOT/dist/wasm/package.json"
 
 "$ROOT/node_modules/.bin/tsc" -p "$ROOT/tsconfig.json"
+"${PYTHON:-python3}" "$ROOT/scripts/gen_third_party_notice.py" "$ROOT/dist/NOTICE"
 echo "Built @stdlogits/melatonin into $ROOT/dist"
