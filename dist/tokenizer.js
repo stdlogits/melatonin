@@ -332,7 +332,7 @@ export class Tokenizer {
     metaspaceChar;
     splitRegex;
     bpeCache = new Map();
-    constructor(json) {
+    constructor(json, tokenizerConfig) {
         this.vocab = new Map();
         this.idToToken = new Map();
         this.specialTokens = new Map();
@@ -346,8 +346,19 @@ export class Tokenizer {
         this.normalizerFn = buildNormalizer(json.normalizer);
         const nonNormPatterns = [];
         const normPatterns = [];
-        if (json.added_tokens) {
-            for (const raw of json.added_tokens) {
+        const mergedAdded = [...(json.added_tokens ?? [])];
+        if (tokenizerConfig?.added_tokens_decoder) {
+            const seenIds = new Set(mergedAdded.map((t) => t.id));
+            const extra = Object.entries(tokenizerConfig.added_tokens_decoder)
+                .map(([k, v]) => ({ id: v.id ?? Number(k), ...v }))
+                .filter((t) => Number.isInteger(t.id) && !seenIds.has(t.id))
+                .sort((a, b) => a.id - b.id);
+            for (const t of extra) {
+                mergedAdded.push(t);
+            }
+        }
+        if (mergedAdded.length > 0) {
+            for (const raw of mergedAdded) {
                 if (!raw.content)
                     continue;
                 const special = raw.special ?? false;
@@ -414,9 +425,19 @@ export class Tokenizer {
                 ?.pattern?.Regex;
         this.splitRegex = compilePreTokenizerRegex(splitPat);
     }
-    static fromJson(json) {
+    /**
+     * Construct a `Tokenizer` from HF `tokenizer.json` and an optional `tokenizer_config.json`
+     * (merging any extra `added_tokens_decoder` entries, matching `AutoTokenizer.from_pretrained`,
+     * e.g. Qwen3.5 base checkpoints whose `<think>`/`</think>` tokens live in `tokenizer_config.json`).
+     */
+    static fromJson(json, tokenizerConfig) {
         const parsed = typeof json === "string" ? JSON.parse(json) : json;
-        return new Tokenizer(parsed);
+        const parsedCfg = tokenizerConfig === undefined
+            ? undefined
+            : typeof tokenizerConfig === "string"
+                ? JSON.parse(tokenizerConfig)
+                : tokenizerConfig;
+        return new Tokenizer(parsed, parsedCfg);
     }
     get vocabSize() {
         return this.vocab.size;

@@ -239,12 +239,25 @@ function buildSyntheticSuites() {
 function computeHfReferences(items) {
   const py = process.env.PYTHON ?? "python3";
   const script = `
-import json, sys
+import json, pathlib, sys
 from tokenizers import Tokenizer as HfTok
+from transformers import AutoTokenizer
 
 req = json.loads(sys.stdin.read())
 out = {}
 for item in req:
+    if item.get("useAuto"):
+        tk = AutoTokenizer.from_pretrained(pathlib.Path(item["path"]).parent, local_files_only=True)
+        cases = []
+        for text in item["texts"]:
+            ids = tk.encode(text, add_special_tokens=False)
+            cases.append({
+                "ids": ids,
+                "decKeep": tk.decode(ids, skip_special_tokens=False),
+                "decSkip": tk.decode(ids, skip_special_tokens=True),
+            })
+        out[item["name"]] = cases
+        continue
     tk = HfTok.from_file(item["path"]) if "path" in item else HfTok.from_str(item["jsonStr"])
     cases = []
     for text in item["texts"]:
@@ -298,6 +311,19 @@ function startServer(tokPaths) {
       fs.createReadStream(fp).pipe(res);
       return;
     }
+    if (urlPath.startsWith("/tokcfg/")) {
+      const key = decodeURIComponent(urlPath.slice(8));
+      const fp = tokPaths.get(key);
+      const cfgPath = fp ? path.join(path.dirname(fp), "tokenizer_config.json") : null;
+      if (!cfgPath || !fs.existsSync(cfgPath)) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      fs.createReadStream(cfgPath).pipe(res);
+      return;
+    }
     res.writeHead(404);
     res.end("not found");
   });
@@ -326,13 +352,43 @@ async function main() {
     const texts = buildAdversarialTexts(parsed);
     tokPaths.set(spec.repoId, tjPath);
     pyItems.push({ name: spec.repoId, path: tjPath, texts });
-    evalSuites.push({ name: spec.repoId, parsed, texts, isReal: true });
+    evalSuites.push({ name: spec.repoId, parsed, tokCfg: undefined, texts, isReal: true, withConfig: false });
+
+    // If tokenizer_config.json defines extra added_tokens_decoder entries not in tokenizer.json
+    // (e.g. Qwen3.5 <think>/</think>/<|audio_start|>), also verify Tokenizer.fromJson(tok, cfg)
+    // against transformers AutoTokenizer.from_pretrained.
+    const cfgPath = path.join(path.dirname(tjPath), "tokenizer_config.json");
+    if (fs.existsSync(cfgPath)) {
+      const parsedCfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      const jsonIds = new Set((parsed.added_tokens ?? []).map((t) => t.id));
+      const extraTokens = Object.entries(parsedCfg.added_tokens_decoder ?? {})
+        .map(([k, v]) => ({ id: Number(k), ...v }))
+        .filter((t) => !jsonIds.has(t.id));
+      if (extraTokens.length > 0) {
+        const autoName = `${spec.repoId}+config`;
+        const autoTexts = [
+          "foo<think>bar</think>baz",
+          " <think> hello </think> <tool_response>ok</tool_response> ",
+          ...extraTokens.flatMap((t) => [`pre${t.content}post`, ` ${t.content} `, `${t.content}${t.content}`]),
+        ];
+        tokPaths.set(autoName, tjPath);
+        pyItems.push({ name: autoName, path: tjPath, texts: autoTexts, useAuto: true });
+        evalSuites.push({
+          name: autoName,
+          parsed,
+          tokCfg: parsedCfg,
+          texts: autoTexts,
+          isReal: true,
+          withConfig: true,
+        });
+      }
+    }
   }
 
   for (const s of buildSyntheticSuites()) {
     const jsonStr = JSON.stringify(s.json);
     pyItems.push({ name: s.name, jsonStr, texts: s.texts });
-    evalSuites.push({ name: s.name, parsed: s.json, texts: s.texts, isReal: false });
+    evalSuites.push({ name: s.name, parsed: s.json, tokCfg: undefined, texts: s.texts, isReal: false, withConfig: false });
   }
 
   const hfRefs = computeHfReferences(pyItems);
@@ -341,7 +397,7 @@ async function main() {
   let nativeCases = 0;
   for (const suite of evalSuites) {
     const t0 = performance.now();
-    const tk = Tokenizer.fromJson(suite.parsed);
+    const tk = Tokenizer.fromJson(suite.parsed, suite.tokCfg);
     const initMs = performance.now() - t0;
     const refs = hfRefs[suite.name];
     for (let i = 0; i < suite.texts.length; i++) {
@@ -387,6 +443,7 @@ async function main() {
     const browserSpecs = evalSuites.map((s) => ({
       name: s.name,
       isReal: s.isReal,
+      withConfig: s.withConfig,
       inlineJson: s.isReal ? null : s.parsed,
       texts: s.texts,
       refs: hfRefs[s.name],
@@ -400,8 +457,11 @@ async function main() {
           const raw = s.isReal
             ? await (await fetch(`${baseUrl}/tok/${encodeURIComponent(s.name)}`)).text()
             : s.inlineJson;
+          const rawCfg = s.withConfig
+            ? await (await fetch(`${baseUrl}/tokcfg/${encodeURIComponent(s.name)}`)).text()
+            : undefined;
           const t0 = performance.now();
-          const tk = mod.Tokenizer.fromJson(raw);
+          const tk = mod.Tokenizer.fromJson(raw, rawCfg);
           const initMs = performance.now() - t0;
           for (let i = 0; i < s.texts.length; i++) {
             const text = s.texts[i];

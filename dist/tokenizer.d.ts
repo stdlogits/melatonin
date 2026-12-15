@@ -15,6 +15,11 @@ export interface HfAddedToken {
     normalized?: boolean;
     special?: boolean;
 }
+export interface HfTokenizerConfigJson {
+    added_tokens_decoder?: Record<string, Omit<HfAddedToken, "id"> & {
+        id?: number;
+    }>;
+}
 export interface HfNormalizerSpec {
     type?: string;
     normalizers?: HfNormalizerSpec[];
@@ -79,7 +84,12 @@ export declare class Tokenizer {
     private readonly splitRegex;
     private readonly bpeCache;
     private constructor();
-    static fromJson(json: string | HfTokenizerJson): Tokenizer;
+    /**
+     * Construct a `Tokenizer` from HF `tokenizer.json` and an optional `tokenizer_config.json`
+     * (merging any extra `added_tokens_decoder` entries, matching `AutoTokenizer.from_pretrained`,
+     * e.g. Qwen3.5 base checkpoints whose `<think>`/`</think>` tokens live in `tokenizer_config.json`).
+     */
+    static fromJson(json: string | HfTokenizerJson, tokenizerConfig?: string | HfTokenizerConfigJson): Tokenizer;
     get vocabSize(): number;
     /**
      * Match `AddedVocabulary::find_matches` from HF `tokenizers`: runs `LeftmostLongest`

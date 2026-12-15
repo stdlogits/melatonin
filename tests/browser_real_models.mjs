@@ -561,7 +561,9 @@ async function main() {
 
           // 1. Tokenizer check (round-trip + exact HF ID parity)
           const tokJson = await (await fetch(`${baseUrl}/hf/${spec.slug}/tokenizer.json`)).text();
-          const tk = mod.Tokenizer.fromJson(tokJson);
+          const tokCfgResp = await fetch(`${baseUrl}/hf/${spec.slug}/tokenizer_config.json`);
+          const tokCfgJson = tokCfgResp.ok ? await tokCfgResp.text() : undefined;
+          const tk = mod.Tokenizer.fromJson(tokJson, tokCfgJson);
           const tokChecks = [];
           for (let i = 0; i < tokTests.length; i++) {
             const text = tokTests[i];
@@ -812,7 +814,9 @@ async function main() {
 
           // 1. Tokenizer check
           const tokJson = await (await fetch(`${baseUrl}/hf/${spec.slug}/tokenizer.json`)).text();
-          const tk = mod.Tokenizer.fromJson(tokJson);
+          const tokCfgResp = await fetch(`${baseUrl}/hf/${spec.slug}/tokenizer_config.json`);
+          const tokCfgJson = tokCfgResp.ok ? await tokCfgResp.text() : undefined;
+          const tk = mod.Tokenizer.fromJson(tokJson, tokCfgJson);
           const tokChecks = [];
           for (let i = 0; i < tokTests.length; i++) {
             const text = tokTests[i];

@@ -17,6 +17,10 @@ export interface HfAddedToken {
   special?: boolean;
 }
 
+export interface HfTokenizerConfigJson {
+  added_tokens_decoder?: Record<string, Omit<HfAddedToken, "id"> & { id?: number }>;
+}
+
 export interface HfNormalizerSpec {
   type?: string;
   normalizers?: HfNormalizerSpec[];
@@ -411,7 +415,7 @@ export class Tokenizer {
   private readonly splitRegex: RegExp;
   private readonly bpeCache = new Map<string, string[]>();
 
-  private constructor(json: HfTokenizerJson) {
+  private constructor(json: HfTokenizerJson, tokenizerConfig?: HfTokenizerConfigJson) {
     this.vocab = new Map<string, number>();
     this.idToToken = new Map<number, string>();
     this.specialTokens = new Map<string, number>();
@@ -429,8 +433,20 @@ export class Tokenizer {
     const nonNormPatterns: Array<[string, number]> = [];
     const normPatterns: Array<[string, number]> = [];
 
-    if (json.added_tokens) {
-      for (const raw of json.added_tokens) {
+    const mergedAdded: HfAddedToken[] = [...(json.added_tokens ?? [])];
+    if (tokenizerConfig?.added_tokens_decoder) {
+      const seenIds = new Set(mergedAdded.map((t) => t.id));
+      const extra = Object.entries(tokenizerConfig.added_tokens_decoder)
+        .map(([k, v]) => ({ id: v.id ?? Number(k), ...v }))
+        .filter((t) => Number.isInteger(t.id) && !seenIds.has(t.id))
+        .sort((a, b) => a.id - b.id);
+      for (const t of extra) {
+        mergedAdded.push(t);
+      }
+    }
+
+    if (mergedAdded.length > 0) {
+      for (const raw of mergedAdded) {
         if (!raw.content) continue;
         const special = raw.special ?? false;
         const entry: AddedTokenEntry = {
@@ -502,9 +518,23 @@ export class Tokenizer {
     this.splitRegex = compilePreTokenizerRegex(splitPat);
   }
 
-  static fromJson(json: string | HfTokenizerJson): Tokenizer {
+  /**
+   * Construct a `Tokenizer` from HF `tokenizer.json` and an optional `tokenizer_config.json`
+   * (merging any extra `added_tokens_decoder` entries, matching `AutoTokenizer.from_pretrained`,
+   * e.g. Qwen3.5 base checkpoints whose `<think>`/`</think>` tokens live in `tokenizer_config.json`).
+   */
+  static fromJson(
+    json: string | HfTokenizerJson,
+    tokenizerConfig?: string | HfTokenizerConfigJson,
+  ): Tokenizer {
     const parsed = typeof json === "string" ? (JSON.parse(json) as HfTokenizerJson) : json;
-    return new Tokenizer(parsed);
+    const parsedCfg =
+      tokenizerConfig === undefined
+        ? undefined
+        : typeof tokenizerConfig === "string"
+          ? (JSON.parse(tokenizerConfig) as HfTokenizerConfigJson)
+          : tokenizerConfig;
+    return new Tokenizer(parsed, parsedCfg);
   }
 
   get vocabSize(): number {
