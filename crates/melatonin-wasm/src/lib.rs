@@ -4,9 +4,10 @@ use std::sync::Arc;
 use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array, Uint32Array};
 use melatonin_core::{
     CustomWgslCall, CustomWorkgroups, GpuContext, HOOK_PROGRAM_WIRE_VERSION, HookProgram,
-    InMemorySafetensors, LensMatrix, LoadedModel, LogitsMode, Matrix, MlcModelMeta, Ops, Phase,
-    PositionSpec, PreloadedWeightSource, PreparedHookProgram, SaeWeights, SampleParams, Session,
-    Tensor, WeightDtype, WirePositionSpec, WireWorkgroups, decode_hook_program_wire,
+    InMemorySafetensors, LensMatrix, LoadedModel, LogitPenalties, LogitsMode, Matrix,
+    MelatoninError, MlcModelMeta, Ops, Phase, PositionSpec, PreloadedWeightSource,
+    PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, TopKLogitsOptions,
+    TopKLogitsResult, WeightDtype, WirePositionSpec, WireWorkgroups, decode_hook_program_wire,
     decode_mlc_f32_bytes, decode_raw_f16_packed, decode_raw_f32, normalize_mlc_config,
     upload_mlc_q4_pair,
 };
@@ -21,6 +22,129 @@ pub fn hook_program_wire_version() -> u32 {
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
+}
+
+fn core_err(e: MelatoninError) -> JsValue {
+    match &e {
+        MelatoninError::DeviceLost { reason, .. } => {
+            let err = js_sys::Error::new(&e.to_string());
+            let _ = Reflect::set(
+                &err,
+                &JsValue::from_str("name"),
+                &JsValue::from_str("MelatoninGpuError"),
+            );
+            let _ = Reflect::set(
+                &err,
+                &JsValue::from_str("code"),
+                &JsValue::from_str("DEVICE_LOST"),
+            );
+            let _ = Reflect::set(
+                &err,
+                &JsValue::from_str("reason"),
+                &JsValue::from_str(reason),
+            );
+            err.into()
+        }
+        MelatoninError::OutOfMemory(_) => {
+            let err = js_sys::Error::new(&e.to_string());
+            let _ = Reflect::set(
+                &err,
+                &JsValue::from_str("name"),
+                &JsValue::from_str("MelatoninGpuError"),
+            );
+            let _ = Reflect::set(
+                &err,
+                &JsValue::from_str("code"),
+                &JsValue::from_str("OUT_OF_MEMORY"),
+            );
+            err.into()
+        }
+        MelatoninError::GpuInit(_) | MelatoninError::BufferMap(_) => {
+            let err = js_sys::Error::new(&e.to_string());
+            let _ = Reflect::set(
+                &err,
+                &JsValue::from_str("name"),
+                &JsValue::from_str("MelatoninGpuError"),
+            );
+            let _ = Reflect::set(
+                &err,
+                &JsValue::from_str("code"),
+                &JsValue::from_str("GPU_ERROR"),
+            );
+            err.into()
+        }
+        _ => JsValue::from_str(&e.to_string()),
+    }
+}
+
+fn build_top_k_options(
+    bias_ids: Option<Uint32Array>,
+    bias_vals: Option<Float32Array>,
+    presence: f32,
+    frequency: f32,
+    pen_ids: Option<Uint32Array>,
+    pen_counts: Option<Uint32Array>,
+) -> Result<TopKLogitsOptions, JsValue> {
+    let bias = match (bias_ids, bias_vals) {
+        (Some(ids), Some(vals)) => {
+            let iv = ids.to_vec();
+            let vv = vals.to_vec();
+            if iv.len() != vv.len() {
+                return Err(js_err(format!(
+                    "topK bias ids len ({}) != values len ({})",
+                    iv.len(),
+                    vv.len()
+                )));
+            }
+            iv.into_iter().zip(vv).collect()
+        }
+        (None, None) => Vec::new(),
+        _ => {
+            return Err(js_err(
+                "topK bias requires both ids and values when provided",
+            ));
+        }
+    };
+    let penalties = match (pen_ids, pen_counts) {
+        (Some(ids), Some(counts)) => {
+            let iv = ids.to_vec();
+            let cv = counts.to_vec();
+            if iv.len() != cv.len() {
+                return Err(js_err(format!(
+                    "topK penalty ids len ({}) != counts len ({})",
+                    iv.len(),
+                    cv.len()
+                )));
+            }
+            Some(LogitPenalties {
+                presence,
+                frequency,
+                counts: iv.into_iter().zip(cv).collect(),
+            })
+        }
+        (None, None) => None,
+        _ => {
+            return Err(js_err(
+                "topK penalties requires both ids and counts when provided",
+            ));
+        }
+    };
+    Ok(TopKLogitsOptions { bias, penalties })
+}
+
+fn top_k_result_to_js(res: TopKLogitsResult) -> Result<JsValue, JsValue> {
+    let obj = Object::new();
+    Reflect::set(
+        &obj,
+        &JsValue::from_str("ids"),
+        &Uint32Array::from(res.ids.as_slice()),
+    )?;
+    Reflect::set(
+        &obj,
+        &JsValue::from_str("logits"),
+        &Float32Array::from(res.logits.as_slice()),
+    )?;
+    Ok(obj.into())
 }
 
 fn parse_weight_dtype(s: Option<&str>) -> Result<WeightDtype, JsValue> {
@@ -70,7 +194,7 @@ pub struct WasmGpuContext {
 impl WasmGpuContext {
     /// Request a WebGPU adapter and device (`navigator.gpu`).
     pub async fn init() -> Result<WasmGpuContext, JsValue> {
-        let inner = GpuContext::new_async().await.map_err(js_err)?;
+        let inner = GpuContext::new_async().await.map_err(core_err)?;
         let ops = Ops::new(Arc::clone(&inner));
         Ok(Self { inner, ops })
     }
@@ -85,6 +209,89 @@ impl WasmGpuContext {
 
     pub fn max_buffer_size(&self) -> f64 {
         self.inner.limits.max_buffer_size as f64
+    }
+
+    pub fn is_device_lost(&self) -> bool {
+        self.inner.is_device_lost()
+    }
+
+    pub fn device_lost_info(&self) -> Result<JsValue, JsValue> {
+        match self.inner.device_lost_info() {
+            None => Ok(JsValue::NULL),
+            Some(info) => {
+                let obj = Object::new();
+                Reflect::set(
+                    &obj,
+                    &JsValue::from_str("reason"),
+                    &JsValue::from_str(&info.reason),
+                )?;
+                Reflect::set(
+                    &obj,
+                    &JsValue::from_str("message"),
+                    &JsValue::from_str(&info.message),
+                )?;
+                Ok(obj.into())
+            }
+        }
+    }
+
+    pub fn last_oom_error(&self) -> Option<String> {
+        self.inner.last_oom_error()
+    }
+
+    /// Resolves with `{ reason, message }` when the underlying WebGPU device is lost.
+    pub async fn wait_device_lost(&self) -> Result<JsValue, JsValue> {
+        let info = self.inner.wait_device_lost_async().await;
+        let obj = Object::new();
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("reason"),
+            &JsValue::from_str(&info.reason),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("message"),
+            &JsValue::from_str(&info.message),
+        )?;
+        Ok(obj.into())
+    }
+
+    /// Resolves with the next uncaptured WebGPU out-of-memory error message, or `undefined` if lost.
+    pub async fn wait_next_oom(&self) -> Option<String> {
+        self.inner.wait_next_oom_async().await
+    }
+
+    /// Explicitly destroy the underlying WebGPU device (triggers `wait_device_lost`).
+    pub fn destroy(&self) {
+        self.inner.destroy();
+    }
+
+    /// Exact device-side top-K selection over a `[V]` float32 logits row, with optional sparse
+    /// presence/frequency penalties and additive logit bias.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn top_k_logits(
+        &self,
+        logits: &[f32],
+        k: usize,
+        bias_ids: Option<Uint32Array>,
+        bias_vals: Option<Float32Array>,
+        presence: f32,
+        frequency: f32,
+        pen_ids: Option<Uint32Array>,
+        pen_counts: Option<Uint32Array>,
+    ) -> Result<JsValue, JsValue> {
+        self.inner.check_not_lost().map_err(core_err)?;
+        let opts = build_top_k_options(
+            bias_ids, bias_vals, presence, frequency, pen_ids, pen_counts,
+        )?;
+        let t = Tensor::from_f32_slice(&self.inner, "topk-row-in", vec![logits.len()], logits)
+            .map_err(core_err)?;
+        let res = self
+            .ops
+            .top_k_logits_async(&t, k, &opts)
+            .await
+            .map_err(core_err)?;
+        top_k_result_to_js(res)
     }
 
     /// Dispatch a standalone `CustomWgsl` compute shader on a `[rows, dim]` or `[batch, seq_len, dim]`
@@ -162,7 +369,7 @@ impl WasmGpuContext {
                 cold,
             })
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
 
         let result = Object::new();
         Reflect::set(
@@ -308,7 +515,9 @@ impl WasmWeightBuilder {
     }
 
     /// Decode and upload one safetensors tensor straight into GPU memory (2D matrices -> `Matrix`,
-    /// 1D non-scalar vectors -> `Tensor`, scalars & >=3D tensors -> compact CPU f32).
+    /// 1D non-scalar vectors & 2D positional embeddings -> `Tensor`, scalars & >=3D tensors ->
+    /// compact CPU f32). Non-float buffers (e.g. GPT-NeoX `U8` causal masks) and unused static
+    /// causal-mask buffers (`*.attn.bias` / `*.attention.bias` >= 2D, `*.masked_bias`) are skipped.
     pub fn add_tensor_bytes(
         &mut self,
         name: &str,
@@ -321,13 +530,40 @@ impl WasmWeightBuilder {
             .as_mut()
             .ok_or_else(|| js_err("WasmWeightBuilder already consumed"))?;
 
+        // Skip non-float buffers (e.g. Pythia `U8` causal attention masks) and unused static
+        // attention mask tensors (`*.attn.bias` / `*.attention.bias` of rank >= 2, `*.masked_bias`).
+        if !matches!(dtype, "F32" | "F16" | "BF16")
+            || name.ends_with(".attention.masked_bias")
+            || name.ends_with(".attn.masked_bias")
+            || (shape.len() >= 2
+                && (name.ends_with(".attention.bias") || name.ends_with(".attn.bias")))
+        {
+            return Ok(());
+        }
+
         let is_gpt2_conv1d = self.is_gpt2
             && shape.len() == 2
             && (name.ends_with(".c_attn.weight")
                 || name.ends_with(".c_proj.weight")
                 || name.ends_with(".c_fc.weight"));
+        let is_pos_embed =
+            shape.len() == 2 && (name == "wpe.weight" || name.ends_with(".wpe.weight"));
+        let is_cpu_f32_2d = shape.len() == 2
+            && (name.ends_with(".conv1d.weight")
+                || name.ends_with(".q_conv1d.weight")
+                || name.ends_with(".k_conv1d.weight")
+                || name.ends_with(".v_conv1d.weight")
+                || name.contains(".experts."));
 
-        if shape.len() == 2 && !is_gpt2_conv1d {
+        if is_pos_embed {
+            let data = decode_raw_f32(name, dtype, raw).map_err(js_err)?;
+            let tensor =
+                Tensor::from_f32_slice(&self.ctx, name, shape.to_vec(), &data).map_err(js_err)?;
+            source.insert_tensor(name.to_owned(), tensor);
+        } else if is_cpu_f32_2d {
+            let data = decode_raw_f32(name, dtype, raw).map_err(js_err)?;
+            source.insert_f32(name.to_owned(), shape.to_vec(), data);
+        } else if shape.len() == 2 && !is_gpt2_conv1d {
             let (rows, cols) = (shape[0], shape[1]);
             let mat = match self.weight_dtype {
                 WeightDtype::F16 => {
@@ -465,7 +701,7 @@ impl WasmSession {
             .state_bank
             .get(slot)
             .ok_or_else(|| js_err(format!("state slot '{slot}' not found")))?;
-        let data = tensor.to_vec_f32_async(&self.ctx).await.map_err(js_err)?;
+        let data = tensor.to_vec_f32_async(&self.ctx).await.map_err(core_err)?;
         Ok(Float32Array::from(data.as_slice()))
     }
 }
@@ -697,7 +933,7 @@ impl WasmModel {
                 .logits
                 .to_vec_f32_async(&self.ctx)
                 .await
-                .map_err(js_err)?;
+                .map_err(core_err)?;
             Float32Array::from(logits_vec.as_slice())
         };
         let result = Object::new();
@@ -740,7 +976,7 @@ impl WasmModel {
             .model
             .forward_with_logits_async(tokens, batch_size, None, &prog, &mode)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         self.build_forward_js(out).await
     }
 
@@ -760,7 +996,7 @@ impl WasmModel {
             .model
             .forward_with_logits_async(tokens, batch_size, Some(&mut session.inner), &prog, &mode)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         for (slot, tensor) in &out.gpu_cache {
             session.gpu_cache.insert(slot.clone(), tensor.clone());
         }
@@ -780,7 +1016,7 @@ impl WasmModel {
             .model
             .generate_greedy_async(prompt, max_new_tokens, &prog)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         Ok(Uint32Array::from(generated.as_slice()))
     }
 
@@ -810,7 +1046,7 @@ impl WasmModel {
             .model
             .forward_prepared_with_logits_async(tokens, batch_size, None, &prepared.inner, &mode)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         self.build_forward_js(out).await
     }
 
@@ -833,7 +1069,7 @@ impl WasmModel {
                 &mode,
             )
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         for (slot, tensor) in &out.gpu_cache {
             session.gpu_cache.insert(slot.clone(), tensor.clone());
         }
@@ -1371,7 +1607,7 @@ impl WasmModel {
             .model
             .sample_next_async(tokens, None, &prog, None, params)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         self.build_sample_js(sample, out).await
     }
 
@@ -1400,7 +1636,7 @@ impl WasmModel {
             .model
             .sample_next_async(tokens, Some(&mut session.inner), &prog, None, params)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         for (slot, tensor) in &out.gpu_cache {
             session.gpu_cache.insert(slot.clone(), tensor.clone());
         }
@@ -1437,10 +1673,201 @@ impl WasmModel {
                 params,
             )
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         for (slot, tensor) in &out.gpu_cache {
             session.gpu_cache.insert(slot.clone(), tensor.clone());
         }
         self.build_sample_js(sample, out).await
+    }
+
+    /// List canonical norm site names available on this model for `norm_weights`.
+    pub fn norm_sites(&self) -> Result<JsValue, JsValue> {
+        serde_wasm_bindgen::to_value(&self.model.norm_sites()).map_err(js_err)
+    }
+
+    /// Read effective f32 norm gain (and optional LayerNorm bias) for `site` exactly as applied in forward.
+    pub async fn norm_weights(&self, site: &str) -> Result<JsValue, JsValue> {
+        let nw = self
+            .model
+            .norm_weights_async(site)
+            .await
+            .map_err(core_err)?;
+        let obj = Object::new();
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("kind"),
+            &JsValue::from_str(nw.kind.as_str()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("weight"),
+            &Float32Array::from(nw.weight.as_slice()),
+        )?;
+        let bias_val = match nw.bias {
+            Some(b) => Float32Array::from(b.as_slice()).into(),
+            None => JsValue::NULL,
+        };
+        Reflect::set(&obj, &JsValue::from_str("bias"), &bias_val)?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("eps"),
+            &JsValue::from_f64(nw.eps as f64),
+        )?;
+        Ok(obj.into())
+    }
+
+    /// Exact device-side top-K selection over a `[V]` float32 logits row, with optional sparse
+    /// presence/frequency penalties and additive logit bias.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn top_k_logits(
+        &self,
+        logits: &[f32],
+        k: usize,
+        bias_ids: Option<Uint32Array>,
+        bias_vals: Option<Float32Array>,
+        presence: f32,
+        frequency: f32,
+        pen_ids: Option<Uint32Array>,
+        pen_counts: Option<Uint32Array>,
+    ) -> Result<JsValue, JsValue> {
+        self.ctx.check_not_lost().map_err(core_err)?;
+        let opts = build_top_k_options(
+            bias_ids, bias_vals, presence, frequency, pen_ids, pen_counts,
+        )?;
+        let t = Tensor::from_f32_slice(&self.ctx, "topk-row-in", vec![logits.len()], logits)
+            .map_err(core_err)?;
+        let res = self
+            .model
+            .top_k_logits_async(&t, k, &opts)
+            .await
+            .map_err(core_err)?;
+        top_k_result_to_js(res)
+    }
+
+    async fn build_forward_top_k_js(
+        &self,
+        topk: TopKLogitsResult,
+        out: melatonin_core::ForwardOutput,
+    ) -> Result<JsValue, JsValue> {
+        let obj = Object::new();
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("ids"),
+            &Uint32Array::from(topk.ids.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("logits"),
+            &Float32Array::from(topk.logits.as_slice()),
+        )?;
+        let reads_obj = Object::new();
+        for (name, r) in out.reads {
+            let entry = Object::new();
+            let shape = Array::new();
+            for &d in &r.shape {
+                shape.push(&JsValue::from_f64(d as f64));
+            }
+            Reflect::set(
+                &entry,
+                &JsValue::from_str("data"),
+                &Float32Array::from(r.data.as_slice()),
+            )?;
+            Reflect::set(&entry, &JsValue::from_str("shape"), &shape)?;
+            Reflect::set(&reads_obj, &JsValue::from_str(&name), &entry)?;
+        }
+        Reflect::set(&obj, &JsValue::from_str("reads"), &reads_obj)?;
+        Ok(obj.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_top_k(
+        &self,
+        tokens: &[u32],
+        k: usize,
+        bias_ids: Option<Uint32Array>,
+        bias_vals: Option<Float32Array>,
+        presence: f32,
+        frequency: f32,
+        pen_ids: Option<Uint32Array>,
+        pen_counts: Option<Uint32Array>,
+        hooks_json: Option<String>,
+        hook_buffers: Option<Array>,
+    ) -> Result<JsValue, JsValue> {
+        let prog = decode_hook_program(hooks_json, hook_buffers, None)?;
+        let opts = build_top_k_options(
+            bias_ids, bias_vals, presence, frequency, pen_ids, pen_counts,
+        )?;
+        let (topk, out) = self
+            .model
+            .forward_top_k_async(tokens, None, &prog, None, k, &opts)
+            .await
+            .map_err(core_err)?;
+        self.build_forward_top_k_js(topk, out).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_top_k_with_session(
+        &self,
+        tokens: &[u32],
+        session: &mut WasmSession,
+        k: usize,
+        bias_ids: Option<Uint32Array>,
+        bias_vals: Option<Float32Array>,
+        presence: f32,
+        frequency: f32,
+        pen_ids: Option<Uint32Array>,
+        pen_counts: Option<Uint32Array>,
+        hooks_json: Option<String>,
+        hook_buffers: Option<Array>,
+    ) -> Result<JsValue, JsValue> {
+        let prog = decode_hook_program(hooks_json, hook_buffers, Some(&session.gpu_cache))?;
+        let opts = build_top_k_options(
+            bias_ids, bias_vals, presence, frequency, pen_ids, pen_counts,
+        )?;
+        let (topk, out) = self
+            .model
+            .forward_top_k_async(tokens, Some(&mut session.inner), &prog, None, k, &opts)
+            .await
+            .map_err(core_err)?;
+        for (slot, tensor) in &out.gpu_cache {
+            session.gpu_cache.insert(slot.clone(), tensor.clone());
+        }
+        self.build_forward_top_k_js(topk, out).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_top_k_prepared_with_session(
+        &self,
+        tokens: &[u32],
+        session: &mut WasmSession,
+        prepared: &WasmPreparedHookProgram,
+        k: usize,
+        bias_ids: Option<Uint32Array>,
+        bias_vals: Option<Float32Array>,
+        presence: f32,
+        frequency: f32,
+        pen_ids: Option<Uint32Array>,
+        pen_counts: Option<Uint32Array>,
+    ) -> Result<JsValue, JsValue> {
+        let empty = HookProgram::new();
+        let opts = build_top_k_options(
+            bias_ids, bias_vals, presence, frequency, pen_ids, pen_counts,
+        )?;
+        let (topk, out) = self
+            .model
+            .forward_top_k_async(
+                tokens,
+                Some(&mut session.inner),
+                &empty,
+                Some(&prepared.inner),
+                k,
+                &opts,
+            )
+            .await
+            .map_err(core_err)?;
+        for (slot, tensor) in &out.gpu_cache {
+            session.gpu_cache.insert(slot.clone(), tensor.clone());
+        }
+        self.build_forward_top_k_js(topk, out).await
     }
 }

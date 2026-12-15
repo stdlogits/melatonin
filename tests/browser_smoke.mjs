@@ -252,6 +252,18 @@ hp35.read("blocks.2.attn.z")
 out35 = m35.forward(q35_tokens, hooks=hp35)
 g35 = list(m35.generate_greedy(q35_tokens[:4], max_new_tokens=16))
 
+# v0.4.2 norm_weights & forward_top_k references on qwen3_tiny
+v42_ln1 = m3.norm_weights("blocks.0.ln1")["weight"].tolist()
+v42_norm_final = m3.norm_weights("norm_final")["weight"].tolist()
+v42_fwd_topk = m3.forward_top_k(
+    q3_tokens,
+    32,
+    bias={3: 4.0, 17: -2.5},
+    penalties={"presence": 0.5, "frequency": 0.2, "counts": {3: 2, 11: 3}},
+)
+v42_fwd_topk_ids = v42_fwd_topk["ids"].tolist()
+v42_fwd_topk_logits = v42_fwd_topk["logits"].tolist()
+
 # Optional tokenizer reference from cached Qwen/Qwen3-0.6B
 tok_ref = None
 snaps = sorted((pathlib.Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots").glob("*"))
@@ -308,6 +320,10 @@ print(json.dumps({
     "q35_query_read": np.asarray(out35.reads["blocks.0.attn.query_read"]).ravel().tolist(),
     "q35_attn_z": np.asarray(out35.reads["blocks.2.attn.z"]).ravel().tolist(),
     "q35_greedy": g35,
+    "v42_ln1": v42_ln1,
+    "v42_norm_final": v42_norm_final,
+    "v42_fwd_topk_ids": v42_fwd_topk_ids,
+    "v42_fwd_topk_logits": v42_fwd_topk_logits,
     "tok_ref": {
         "tokenizer_path": str(snaps[-1] / "tokenizer.json"),
         "text": text,
@@ -600,6 +616,68 @@ async function main() {
         const out3Trunc = await m3.forward([25, 29], { session: sessTrunc });
         sessTrunc.free();
 
+        // v0.4.2: normSites / normWeights + exact device-side topK (262k k=1024 + ties) + forwardTopK
+        const v42NormSites = m3.normSites();
+        const v42Ln1 = await m3.normWeights("blocks.0.ln1");
+        const v42NormFinal = await m3.normWeights("norm_final");
+        const v42FwdTopK = await m3.forwardTopK(q3Tokens, 32, {
+          bias: { 3: 4.0, 17: -2.5 },
+          penalties: { presence: 0.5, frequency: 0.2, counts: { 3: 2, 11: 3 } },
+        });
+
+        // Standalone 262k exact top-1024 with ties, bias, and penalties + all-equal -0.0/+0.0 row
+        const bigV = 262144;
+        const bigRow = new Float32Array(bigV);
+        let st = 0x12345678;
+        for (let i = 0; i < bigV; i++) {
+          st = (Math.imul(st, 1664525) + 1013904223) >>> 0;
+          bigRow[i] = ((st >>> 8) / 16777216 - 0.5) * 20.0;
+        }
+        for (let i = 500; i < 1200; i += 3) bigRow[i] = 9.75;
+        const bigBias = new Map([[7, 15.0], [262140, 18.0], [500, -3.0]]);
+        const bigPen = { presence: 0.6, frequency: 0.25, counts: new Map([[7, 3], [262140, 1]]) };
+        const bigTopK = await ctx.topK(bigRow, 1024, { bias: bigBias, penalties: bigPen });
+        // Verify exact match against JS host sort
+        const adj = new Float32Array(bigRow);
+        adj[7] = Math.fround(adj[7] - Math.fround(Math.fround(0.25 * 3) + 0.6));
+        adj[262140] = Math.fround(adj[262140] - Math.fround(Math.fround(0.25 * 1) + 0.6));
+        adj[7] = Math.fround(adj[7] + 15.0);
+        adj[262140] = Math.fround(adj[262140] + 18.0);
+        adj[500] = Math.fround(adj[500] - 3.0);
+        const hostIdx = Array.from({ length: bigV }, (_, i) => i);
+        hostIdx.sort((a, b) => (adj[b] !== adj[a] ? adj[b] - adj[a] : a - b));
+        let bigTopKExact = bigTopK.ids.length === 1024;
+        for (let i = 0; i < 1024 && bigTopKExact; i++) {
+          const eid = hostIdx[i];
+          if (bigTopK.ids[i] !== eid || bigTopK.logits[i] !== adj[eid]) bigTopKExact = false;
+        }
+        // All-equal 262k row mixing +0.0 and -0.0 -> lowest 1024 ids
+        const allEq = new Float32Array(bigV);
+        for (let i = 0; i < bigV; i++) allEq[i] = i % 2 === 0 ? 0.0 : -0.0;
+        const eqTopK = await ctx.topK(allEq, 1024);
+        let eqTopKExact = eqTopK.ids.length === 1024;
+        for (let i = 0; i < 1024 && eqTopKExact; i++) {
+          if (eqTopK.ids[i] !== i) eqTopKExact = false;
+        }
+
+        // v0.4.2: typed device loss + deviceLost promise + onDeviceLost callback on a separate context
+        const ctx2 = await mod.initMelatonin(`${baseUrl}/dist/wasm/melatonin_wasm_bg.wasm`);
+        let lostCbReason = null;
+        ctx2.onDeviceLost((info) => {
+          lostCbReason = info.reason;
+        });
+        ctx2.destroy();
+        const lostInfo = await ctx2.deviceLost;
+        const lostFlag = ctx2.isDeviceLost;
+        let lostErrTyped = false;
+        let lostErrCode = null;
+        try {
+          await ctx2.runCustomWgsl(v31Wgsl, new Float32Array(v31In), { shape: [6, 12] });
+        } catch (err) {
+          lostErrTyped = err instanceof mod.MelatoninGpuError && mod.MelatoninGpuError.isDeviceLost(err);
+          lostErrCode = err?.code ?? null;
+        }
+
         m3.free();
 
         // 2. qwen3_tiny in packed f16 weights (browser default!)
@@ -653,7 +731,25 @@ async function main() {
 
         return {
           adapter: ctx.adapterName,
+          adapterInfo: ctx.adapterInfo,
           maxBinding: ctx.maxStorageBufferBindingSize,
+          v42Checks: {
+            hasLn1Site: v42NormSites.includes("blocks.0.ln1"),
+            hasNormFinalSite: v42NormSites.includes("norm_final"),
+            ln1Kind: v42Ln1.kind,
+            ln1BiasIsNull: v42Ln1.bias === null,
+            ln1Weight: Array.from(v42Ln1.weight),
+            normFinalWeight: Array.from(v42NormFinal.weight),
+            fwdTopKIds: Array.from(v42FwdTopK.ids),
+            fwdTopKLogits: Array.from(v42FwdTopK.logits),
+            bigTopKExact,
+            eqTopKExact,
+            lostReason: lostInfo.reason,
+            lostCbReason,
+            lostFlag,
+            lostErrTyped,
+            lostErrCode,
+          },
           q3Logits: Array.from(out3.logits),
           q3StepLogits: stepLogits3,
           q3MlpAct: Array.from(out3.reads["blocks.0.mlp.act"].data),
@@ -766,7 +862,31 @@ async function main() {
       ["qwen3_5_tiny f32 attn.z", maxAbs(res.q35AttnZ, ref.q35_attn_z), cosSim(res.q35AttnZ, ref.q35_attn_z), 1e-5],
     ];
 
-    console.log(`[browser WebGPU] adapter=${res.adapter || "(browser)"} maxBinding=${res.maxBinding} http206RangeRequests=${getRangeRequests()}`);
+    console.log(`[browser WebGPU] adapter="${res.adapter}" info=${JSON.stringify(res.adapterInfo)} maxBinding=${res.maxBinding} http206RangeRequests=${getRangeRequests()}`);
+    if (!res.adapter || res.adapter.trim().length === 0) {
+      throw new Error(`Expected non-empty adapterName in headless Chromium, got ${JSON.stringify(res.adapterInfo)}`);
+    }
+    const v42 = res.v42Checks;
+    if (
+      !v42.hasLn1Site ||
+      !v42.hasNormFinalSite ||
+      v42.ln1Kind !== "rms_norm" ||
+      !v42.ln1BiasIsNull ||
+      maxAbs(v42.ln1Weight, ref.v42_ln1) !== 0 ||
+      maxAbs(v42.normFinalWeight, ref.v42_norm_final) !== 0 ||
+      JSON.stringify(v42.fwdTopKIds) !== JSON.stringify(ref.v42_fwd_topk_ids) ||
+      maxAbs(v42.fwdTopKLogits, ref.v42_fwd_topk_logits) > 1e-5 ||
+      !v42.bigTopKExact ||
+      !v42.eqTopKExact ||
+      v42.lostReason !== "destroyed" ||
+      v42.lostCbReason !== "destroyed" ||
+      !v42.lostFlag ||
+      !v42.lostErrTyped ||
+      v42.lostErrCode !== "DEVICE_LOST"
+    ) {
+      throw new Error(`v0.4.2 browser checks failed: ${JSON.stringify(v42)}`);
+    }
+    console.log(`  v0.4.2 adapterName + deviceLost/MelatoninGpuError + normWeights + 262k exact topK(1024): OK`);
     for (const [name, diff, cs, tol] of checks) {
       console.log(`  ${name.padEnd(40)} max_abs=${diff.toExponential(3)}  cos=${cs.toFixed(8)}`);
       if (diff > tol) throw new Error(`FAILED ${name}: diff=${diff} > tol=${tol}`);

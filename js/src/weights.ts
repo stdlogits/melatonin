@@ -187,6 +187,27 @@ function isUnusedMultimodalTensor(name: string): boolean {
   );
 }
 
+/**
+ * Skip safetensors entries that the engine never uses so they are never fetched over HTTP Range
+ * or decoded into memory:
+ * - multimodal vision/audio weights;
+ * - non-float buffers (e.g. Pythia / GPT-NeoX `U8` causal attention masks);
+ * - static causal attention mask buffers (`*.attention.bias` / `*.attn.bias` of rank >= 2,
+ *   and `*.attention.masked_bias` / `*.attn.masked_bias`).
+ */
+function isSkippedSafetensorsEntry(name: string, entry: SafetensorsEntry): boolean {
+  if (isUnusedMultimodalTensor(name)) return true;
+  if (entry.dtype !== "F32" && entry.dtype !== "F16" && entry.dtype !== "BF16") return true;
+  if (name.endsWith(".attention.masked_bias") || name.endsWith(".attn.masked_bias")) return true;
+  if (
+    entry.shape.length >= 2 &&
+    (name.endsWith(".attention.bias") || name.endsWith(".attn.bias"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface MlcTensorRecord {
   name: string;
   dtype: string;
@@ -396,7 +417,7 @@ export async function streamWeightsToBuilder(
   let totalBytes = 0;
   for (const shard of parsedShards) {
     for (const [name, entry] of Object.entries(shard.tensors)) {
-      if (isUnusedMultimodalTensor(name)) continue;
+      if (isSkippedSafetensorsEntry(name, entry)) continue;
       const [relStart, relEnd] = entry.data_offsets;
       const absStart = shard.dataStart + relStart;
       const absEnd = shard.dataStart + relEnd;
