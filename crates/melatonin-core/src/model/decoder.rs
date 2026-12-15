@@ -10,9 +10,9 @@ use crate::device::{GpuContext, UniformArena};
 use crate::error::{MelatoninError, Result};
 use crate::hooks::{ForwardOutput, HookProgram, Phase, PreparedHookProgram, RunContext};
 use crate::model::ModelInfo;
+use crate::ops::Ops;
 use crate::ops::hook_ops::HookRunner;
 use crate::ops::norm::RmsNormMode;
-use crate::ops::Ops;
 use crate::site::{SiteDescriptor, SiteKind};
 use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
 use crate::weights::WeightSource;
@@ -386,10 +386,8 @@ impl DecoderModel {
                     out_bias,
                     ..
                 } => {
-                    total += mat_bytes(fc_proj)
-                        + opt_t(fc_bias)
-                        + mat_bytes(out_proj)
-                        + opt_t(out_bias);
+                    total +=
+                        mat_bytes(fc_proj) + opt_t(fc_bias) + mat_bytes(out_proj) + opt_t(out_bias);
                 }
                 MlpLayer::SparseMoe(moe) => {
                     total += mat_bytes(&moe.router_weight)
@@ -404,9 +402,8 @@ impl DecoderModel {
                 }
             }
             if let Some(p) = &blk.ple {
-                total += mat_bytes(&p.gate_proj)
-                    + mat_bytes(&p.out_proj)
-                    + norm_bytes(&p.post_norm);
+                total +=
+                    mat_bytes(&p.gate_proj) + mat_bytes(&p.out_proj) + norm_bytes(&p.post_norm);
             }
         }
         total
@@ -468,6 +465,10 @@ impl DecoderModel {
             Some(s) => s,
             None => ephemeral_session.as_mut().unwrap(),
         };
+        let declared_slots = prepared
+            .map(|p| p.state_slots())
+            .unwrap_or_else(|| hooks.state_slots());
+        active_session.ensure_state_slots(&self.ops.ctx, declared_slots)?;
 
         let token_tensor = Tensor::from_u32_slice(
             &self.ops.ctx,
@@ -484,7 +485,12 @@ impl DecoderModel {
 
         let (logits, pending_reads, gpu_cache, payload_uploads) = {
             let mut local_runner = if let Some(prep) = prepared {
-                HookRunner::with_prepared(&self.ops, prep, run_ctx, Some(&active_session.state_bank))
+                HookRunner::with_prepared(
+                    &self.ops,
+                    prep,
+                    run_ctx,
+                    Some(&active_session.state_bank),
+                )
             } else {
                 HookRunner::new(&self.ops, hooks, run_ctx, Some(&active_session.state_bank))
             };
@@ -527,13 +533,22 @@ impl DecoderModel {
                 let proj_raw =
                     self.ops
                         .linear(encoder, uniforms, &x, &ple.model_projection, None)?;
-                let proj_scaled = self.ops.scale(encoder, uniforms, &proj_raw, ple.proj_scale)?;
+                let proj_scaled = self
+                    .ops
+                    .scale(encoder, uniforms, &proj_raw, ple.proj_scale)?;
                 let n_layers = self.blocks.len();
-                let proj_4d = proj_scaled.reshape(vec![batch_size, seq_len, n_layers, ple.ple_dim])?;
-                let proj_norm = ple.projection_norm.apply(&self.ops, encoder, uniforms, &proj_4d)?;
-                let proj_flat = proj_norm.reshape(vec![batch_size, seq_len, n_layers * ple.ple_dim])?;
+                let proj_4d =
+                    proj_scaled.reshape(vec![batch_size, seq_len, n_layers, ple.ple_dim])?;
+                let proj_norm = ple
+                    .projection_norm
+                    .apply(&self.ops, encoder, uniforms, &proj_4d)?;
+                let proj_flat =
+                    proj_norm.reshape(vec![batch_size, seq_len, n_layers * ple.ple_dim])?;
                 let combined = self.ops.add(encoder, uniforms, &proj_flat, &tok_ple)?;
-                Some(self.ops.scale(encoder, uniforms, &combined, ple.input_scale)?)
+                Some(
+                    self.ops
+                        .scale(encoder, uniforms, &combined, ple.input_scale)?,
+                )
             } else {
                 None
             };
@@ -657,12 +672,7 @@ impl DecoderModel {
                     )?;
                     mlp_out = post2.apply(&self.ops, encoder, uniforms, &mlp_out)?;
                 }
-                local_runner.visit(
-                    &format!("blocks.{l}.mlp.out"),
-                    &mlp_out,
-                    encoder,
-                    uniforms,
-                )?;
+                local_runner.visit(&format!("blocks.{l}.mlp.out"), &mlp_out, encoder, uniforms)?;
 
                 x = self.ops.add(encoder, uniforms, &mlp_base_resid, &mlp_out)?;
                 drop(mlp_base_resid);
@@ -677,11 +687,17 @@ impl DecoderModel {
                         l * l_ple.ple_dim,
                         l_ple.ple_dim,
                     )?;
-                    let p_gate = self.ops.linear(encoder, uniforms, &x, &l_ple.gate_proj, None)?;
+                    let p_gate = self
+                        .ops
+                        .linear(encoder, uniforms, &x, &l_ple.gate_proj, None)?;
                     // Gemma 4 uses gelu_pytorch_tanh for per_layer_input_gate
                     let p_act = self.ops.gelu_mul(encoder, uniforms, &p_gate, &ple_l, 1)?;
-                    let p_proj = self.ops.linear(encoder, uniforms, &p_act, &l_ple.out_proj, None)?;
-                    let p_out = l_ple.post_norm.apply(&self.ops, encoder, uniforms, &p_proj)?;
+                    let p_proj =
+                        self.ops
+                            .linear(encoder, uniforms, &p_act, &l_ple.out_proj, None)?;
+                    let p_out = l_ple
+                        .post_norm
+                        .apply(&self.ops, encoder, uniforms, &p_proj)?;
                     local_runner.visit(
                         &format!("blocks.{l}.ple.out"),
                         &p_out,
@@ -702,9 +718,9 @@ impl DecoderModel {
             drop(x);
             local_runner.visit("norm_final", &norm_final, encoder, uniforms)?;
 
-            let mut logits = self
-                .ops
-                .linear(encoder, uniforms, &norm_final, &self.lm_head, None)?;
+            let mut logits =
+                self.ops
+                    .linear(encoder, uniforms, &norm_final, &self.lm_head, None)?;
             drop(norm_final);
             if let Some(cap) = self.final_logit_softcapping {
                 logits = self.ops.softcap(encoder, uniforms, &logits, cap)?;
@@ -959,13 +975,13 @@ impl DecoderModel {
             }
         };
 
-        let rc = session
-            .recurrent_layer(l)
-            .ok_or_else(|| MelatoninError::Config(format!("missing DeltaNet cache for layer {l}")))?;
+        let rc = session.recurrent_layer(l).ok_or_else(|| {
+            MelatoninError::Config(format!("missing DeltaNet cache for layer {l}"))
+        })?;
 
-        let conv_out = self
-            .ops
-            .causal_conv1d(encoder, uniforms, &mixed_qkv, &dn.conv_weight, rc)?;
+        let conv_out =
+            self.ops
+                .causal_conv1d(encoder, uniforms, &mixed_qkv, &dn.conv_weight, rc)?;
         runner.visit(
             &format!("blocks.{l}.attn.conv_out"),
             &conv_out,
@@ -974,9 +990,9 @@ impl DecoderModel {
         )?;
 
         let act = self.ops.unary_act(encoder, uniforms, &conv_out, 0)?; // SiLU
-        let (q_raw, k_raw, v_raw) =
-            self.ops
-                .split_3(encoder, uniforms, &act, key_dim, key_dim, val_dim)?;
+        let (q_raw, k_raw, v_raw) = self
+            .ops
+            .split_3(encoder, uniforms, &act, key_dim, key_dim, val_dim)?;
         let q_4d = q_raw.reshape(vec![batch, seq_len, dn.n_k_heads, dn.d_k])?;
         let k_4d = k_raw.reshape(vec![batch, seq_len, dn.n_k_heads, dn.d_k])?;
         let v = v_raw.reshape(vec![batch, seq_len, dn.n_v_heads, dn.d_v])?;
@@ -1028,9 +1044,9 @@ impl DecoderModel {
             None
         };
 
-        let (o, query_read_opt) = self.ops.deltanet_rule(
-            encoder, uniforms, &q, &k, &v, &beta, &decay, rc, qr_params,
-        )?;
+        let (o, query_read_opt) = self
+            .ops
+            .deltanet_rule(encoder, uniforms, &q, &k, &v, &beta, &decay, rc, qr_params)?;
         runner.visit(&format!("blocks.{l}.attn.o"), &o, encoder, uniforms)?;
         if let Some(qr) = query_read_opt {
             runner.visit(&qr_site, &qr, encoder, uniforms)?;
@@ -1039,7 +1055,14 @@ impl DecoderModel {
         let gate_4d = gate.reshape(vec![batch, seq_len, dn.n_v_heads, dn.d_v])?;
         let z = self
             .ops
-            .rms_norm_gated(encoder, uniforms, &o, &gate_4d, &dn.o_norm_weight, dn.o_norm_eps)?
+            .rms_norm_gated(
+                encoder,
+                uniforms,
+                &o,
+                &gate_4d,
+                &dn.o_norm_weight,
+                dn.o_norm_eps,
+            )?
             .reshape(vec![batch, seq_len, val_dim])?;
         runner.visit(&format!("blocks.{l}.attn.z"), &z, encoder, uniforms)?;
 
@@ -1159,28 +1182,37 @@ impl DecoderModel {
                     None
                 };
 
-                // Expose logical MoE neuron space [B, T, E*I + I_sh] when hooked
+                // Expose logical MoE neuron space [B, T, E*I + I_sh] when hooked.
+                // When only read/cache actions are active on a strict subset of positions
+                // (e.g. `Last` in prefill), materialize only those selected positions.
                 let act_site = format!("blocks.{l}.mlp.act");
                 if runner.has_site(&act_site) {
-                    let shared_dim = moe.shared_expert.as_ref().map(|s| s.inter_dim).unwrap_or(0);
-                    let dense_width = moe.num_experts * moe.inter_dim + shared_dim;
-                    let dense_act = self.ops.alloc_tensor(
-                        "moe-dense-act",
-                        vec![batch, seq_len, dense_width],
-                        DType::F32,
-                    );
-                    self.ops.moe_dense_act_sync(
-                        encoder,
-                        uniforms,
-                        &dense_act,
-                        &active_act,
-                        shared_act_opt.as_ref(),
-                        &router_indices,
-                        moe.num_experts,
-                        false,
-                    )?;
-                    runner.visit(&act_site, &dense_act, encoder, uniforms)?;
-                    if runner.has_write(&act_site) {
+                    if let Some(sel_pos) = runner.read_only_positions(&act_site) {
+                        let compact_act = self.ops.moe_dense_act_scatter_positions(
+                            encoder,
+                            uniforms,
+                            &active_act,
+                            shared_act_opt.as_ref(),
+                            &router_indices,
+                            moe.num_experts,
+                            &sel_pos,
+                        )?;
+                        runner.visit_remapped_positions(
+                            &act_site,
+                            &compact_act,
+                            &sel_pos,
+                            encoder,
+                            uniforms,
+                        )?;
+                    } else {
+                        let shared_dim =
+                            moe.shared_expert.as_ref().map(|s| s.inter_dim).unwrap_or(0);
+                        let dense_width = moe.num_experts * moe.inter_dim + shared_dim;
+                        let dense_act = self.ops.alloc_tensor(
+                            "moe-dense-act",
+                            vec![batch, seq_len, dense_width],
+                            DType::F32,
+                        );
                         self.ops.moe_dense_act_sync(
                             encoder,
                             uniforms,
@@ -1189,8 +1221,21 @@ impl DecoderModel {
                             shared_act_opt.as_ref(),
                             &router_indices,
                             moe.num_experts,
-                            true,
+                            false,
                         )?;
+                        runner.visit(&act_site, &dense_act, encoder, uniforms)?;
+                        if runner.has_write(&act_site) {
+                            self.ops.moe_dense_act_sync(
+                                encoder,
+                                uniforms,
+                                &dense_act,
+                                &active_act,
+                                shared_act_opt.as_ref(),
+                                &router_indices,
+                                moe.num_experts,
+                                true,
+                            )?;
+                        }
                     }
                 }
 
@@ -1251,7 +1296,10 @@ impl DecoderModel {
 
                 let shared_out = if let (Some(sh), Some(sa)) = (&moe.shared_expert, &shared_act_opt)
                 {
-                    Some(self.ops.linear(encoder, uniforms, sa, &sh.down_proj, None)?)
+                    Some(
+                        self.ops
+                            .linear(encoder, uniforms, sa, &sh.down_proj, None)?,
+                    )
                 } else {
                     None
                 };
@@ -1347,7 +1395,9 @@ impl DecoderModel {
         hooks: &HookProgram,
     ) -> Result<Vec<u32>> {
         if prompt_ids.is_empty() {
-            return Err(MelatoninError::ShapeMismatch("prompt_ids cannot be empty".into()));
+            return Err(MelatoninError::ShapeMismatch(
+                "prompt_ids cannot be empty".into(),
+            ));
         }
         if max_new_tokens == 0 {
             return Ok(Vec::new());
@@ -1379,7 +1429,10 @@ impl DecoderModel {
                 &mut uniforms,
             )?;
             let argmax_t = self.ops.argmax_last(&mut encoder, &mut uniforms, &logits)?;
-            let staging = self.ops.ctx.create_staging_read_buffer("argmax-readback", 4);
+            let staging = self
+                .ops
+                .ctx
+                .create_staging_read_buffer("argmax-readback", 4);
             encoder.copy_buffer_to_buffer(argmax_t.buffer(), 0, &staging, 0, 4);
 
             uniforms.upload();
@@ -1917,7 +1970,13 @@ pub fn load_scalar_f32(source: &dyn WeightSource, name: &str) -> Result<f32> {
 
 /// Detect the decoder stack prefix (`"model.language_model."`, `"model."`, `"transformer."`, `"gpt_neox."`, `""`).
 pub fn detect_prefix(source: &dyn WeightSource, suffix: &str) -> Result<String> {
-    for candidate in ["model.language_model.", "model.", "transformer.", "gpt_neox.", ""] {
+    for candidate in [
+        "model.language_model.",
+        "model.",
+        "transformer.",
+        "gpt_neox.",
+        "",
+    ] {
         let key = format!("{candidate}{suffix}");
         if source.contains(&key) {
             return Ok(candidate.to_owned());
@@ -1941,7 +2000,7 @@ pub fn load_conv1d_weight(
         other => {
             return Err(MelatoninError::WeightLoad(format!(
                 "unexpected conv1d shape {other:?} for {name}"
-            )))
+            )));
         }
     };
     Tensor::from_f32_slice(ctx, name, vec![c, k], &data)

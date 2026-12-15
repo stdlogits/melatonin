@@ -23,8 +23,12 @@ fn test_matmul_gemv_and_tiled_and_hooks_on_metal() {
     for m in [1usize, 2, 7, 19] {
         let k = 37;
         let n = 53;
-        let x_data: Vec<f32> = (0..m * k).map(|i| ((i * 17) % 29) as f32 * 0.1 - 1.4).collect();
-        let w_data: Vec<f32> = (0..n * k).map(|i| ((i * 13) % 23) as f32 * 0.1 - 1.1).collect();
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 17) % 29) as f32 * 0.1 - 1.4)
+            .collect();
+        let w_data: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 13) % 23) as f32 * 0.1 - 1.1)
+            .collect();
 
         let mut expected = vec![0.0f32; m * n];
         for mi in 0..m {
@@ -63,7 +67,14 @@ fn test_matmul_gemv_and_tiled_and_hooks_on_metal() {
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     let normed = ops
-        .rms_norm(&mut enc, &mut uniforms, &x, Some(&w), 1e-6, RmsNormMode::Standard)
+        .rms_norm(
+            &mut enc,
+            &mut uniforms,
+            &x,
+            Some(&w),
+            1e-6,
+            RmsNormMode::Standard,
+        )
         .unwrap();
     let roted = ops
         .rope(&mut enc, &mut uniforms, &normed, &inv_freq, 8, 3, 1.0)
@@ -77,7 +88,11 @@ fn test_matmul_gemv_and_tiled_and_hooks_on_metal() {
     let row0 = &x_data[0..8];
     let mean_sq = row0.iter().map(|v| v * v).sum::<f32>() / 8.0;
     let inv_rms = 1.0 / (mean_sq + 1e-6f32).sqrt();
-    let exp_row0: Vec<f32> = row0.iter().zip(&w_data).map(|(v, g)| v * inv_rms * g).collect();
+    let exp_row0: Vec<f32> = row0
+        .iter()
+        .zip(&w_data)
+        .map(|(v, g)| v * inv_rms * g)
+        .collect();
     assert!(max_abs_diff(&got_norm[0..8], &exp_row0) < 1e-5);
     // Check RoPE preserves L2 norm
     let norm_before: f32 = got_norm[0..8].iter().map(|v| v * v).sum();
@@ -140,20 +155,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         PositionSpec::All,
         PhaseFilter::Any,
     );
-    prog.read_full_tagged("test.site", "after_proj", PositionSpec::All, PhaseFilter::Any);
+    prog.read_full_tagged(
+        "test.site",
+        "after_proj",
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
     prog.write(
         "test.site",
         WriteOp::CustomWgsl {
             source: custom_wgsl.to_owned(),
             entry_point: "main".to_owned(),
             params: vec![0.25],
+            uniforms: [0; 8],
             state_slot: Some("gate".to_owned()),
             workgroups: CustomWorkgroups::Auto,
         },
         PositionSpec::All,
         PhaseFilter::Any,
     );
-    prog.read_full_tagged("test.site", "after_custom", PositionSpec::All, PhaseFilter::Any);
+    prog.read_full_tagged(
+        "test.site",
+        "after_custom",
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
 
     let run_ctx = RunContext {
         batch: 1,
@@ -179,7 +205,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for pos in 0..2 {
         let row = &after_proj[pos * dim..(pos + 1) * dim];
         let dot0: f32 = row.iter().zip(&r_rows[0..dim]).map(|(a, b)| a * b).sum();
-        let dot1: f32 = row.iter().zip(&r_rows[dim..2 * dim]).map(|(a, b)| a * b).sum();
+        let dot1: f32 = row
+            .iter()
+            .zip(&r_rows[dim..2 * dim])
+            .map(|(a, b)| a * b)
+            .sum();
         assert!(dot0.abs() < 1e-5, "dot0={dot0}");
         assert!(dot1.abs() < 1e-5, "dot1={dot1}");
     }
@@ -189,7 +219,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (a, b) in after_proj.iter().zip(after_custom) {
         assert!(((b - a) - 2.5).abs() < 1e-5);
     }
-    let st = state_bank.get("gate").unwrap().to_vec_f32_blocking(&ctx).unwrap();
+    let st = state_bank
+        .get("gate")
+        .unwrap()
+        .to_vec_f32_blocking(&ctx)
+        .unwrap();
     assert!((st[0] - 15.0).abs() < 1e-5);
 }
 
@@ -225,7 +259,11 @@ fn test_oversized_dispatch_exceeding_65535_workgroups() {
     for &r in &probe_rows {
         let expected: f32 = (0..k).map(|ki| x_data[ki] * w_data[r * k + ki]).sum();
         let diff = (got[r] - expected).abs();
-        assert!(diff < 1e-4, "row {r}: got={} expected={expected} diff={diff}", got[r]);
+        assert!(
+            diff < 1e-4,
+            "row {r}: got={} expected={expected} diff={diff}",
+            got[r]
+        );
     }
 }
 
@@ -236,7 +274,9 @@ fn test_packed_f16_matmul_and_embed_parity() {
 
     // Test both even K and odd K, GEMV (M=1,2) and tiled GEMM (M=7), plus packed-f16 embed.
     for (m, n, k) in [(1usize, 33, 37), (2, 48, 32), (7, 53, 37), (6, 40, 64)] {
-        let x_data: Vec<f32> = (0..m * k).map(|i| ((i * 11) % 19) as f32 * 0.1 - 0.9).collect();
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 11) % 19) as f32 * 0.1 - 0.9)
+            .collect();
         // Use exact representable binary fractions so f16 storage introduces 0 rounding error.
         let w_data: Vec<f32> = (0..n * k)
             .map(|i| (((i * 7) % 15) as f32 - 7.0) * 0.125)
@@ -253,8 +293,12 @@ fn test_packed_f16_matmul_and_embed_parity() {
         let mut enc = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let y32 = ops.linear(&mut enc, &mut uniforms, &x, &w_f32, Some(&bias)).unwrap();
-        let y16 = ops.linear(&mut enc, &mut uniforms, &x, &w_f16, Some(&bias)).unwrap();
+        let y32 = ops
+            .linear(&mut enc, &mut uniforms, &x, &w_f32, Some(&bias))
+            .unwrap();
+        let y16 = ops
+            .linear(&mut enc, &mut uniforms, &x, &w_f16, Some(&bias))
+            .unwrap();
         uniforms.upload();
         ctx.queue.submit([enc.finish()]);
         let g32 = y32.to_vec_f32_blocking(&ctx).unwrap();
@@ -273,8 +317,12 @@ fn test_packed_f16_matmul_and_embed_parity() {
     let mut enc = ctx
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    let o32 = ops.embed(&mut enc, &mut uniforms, &ids, &e32, 1, 4).unwrap();
-    let o16 = ops.embed(&mut enc, &mut uniforms, &ids, &e16, 1, 4).unwrap();
+    let o32 = ops
+        .embed(&mut enc, &mut uniforms, &ids, &e32, 1, 4)
+        .unwrap();
+    let o16 = ops
+        .embed(&mut enc, &mut uniforms, &ids, &e16, 1, 4)
+        .unwrap();
     uniforms.upload();
     ctx.queue.submit([enc.finish()]);
     let err = max_abs_diff(
@@ -287,7 +335,9 @@ fn test_packed_f16_matmul_and_embed_parity() {
 #[test]
 fn test_c2_prepared_hook_zero_uploads_and_exact_parity() {
     use melatonin_core::ops::hook_ops::HookRunner;
-    use melatonin_core::{HookProgram, Phase, PhaseFilter, PositionSpec, PreparedHookProgram, RunContext, WriteOp};
+    use melatonin_core::{
+        HookProgram, Phase, PhaseFilter, PositionSpec, PreparedHookProgram, RunContext, WriteOp,
+    };
 
     let ctx = GpuContext::new_blocking().expect("GPU context");
     let ops = Ops::new(ctx.clone());
@@ -314,7 +364,14 @@ fn test_c2_prepared_hook_zero_uploads_and_exact_parity() {
         PositionSpec::All,
         PhaseFilter::Any,
     );
-    prog.read_units("s", "u", vec![0, 1, 5, 12, 31], 1, PositionSpec::Last, PhaseFilter::Any);
+    prog.read_units(
+        "s",
+        "u",
+        vec![0, 1, 5, 12, 31],
+        1,
+        PositionSpec::Last,
+        PhaseFilter::Any,
+    );
 
     let prepared = PreparedHookProgram::prepare(&ops, &prog).unwrap();
     assert_eq!(prepared.num_preloaded_buffers(), 4);
@@ -348,13 +405,19 @@ fn test_c2_prepared_hook_zero_uploads_and_exact_parity() {
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     let mut r1 = HookRunner::with_prepared(&ops, &prepared, run_ctx, None);
     r1.visit("s", &t_prep, &mut enc1, &mut u1).unwrap();
-    assert_eq!(r1.payload_uploads, 0, "prepared decode step should upload 0 payload buffers");
+    assert_eq!(
+        r1.payload_uploads, 0,
+        "prepared decode step should upload 0 payload buffers"
+    );
     u1.upload();
     ctx.queue.submit([enc1.finish()]);
     let (reads1, _) = pollster::block_on(r1.finish_reads_async()).unwrap();
 
     assert_eq!(
-        max_abs_diff(&t_unprep.to_vec_f32_blocking(&ctx).unwrap(), &t_prep.to_vec_f32_blocking(&ctx).unwrap()),
+        max_abs_diff(
+            &t_unprep.to_vec_f32_blocking(&ctx).unwrap(),
+            &t_prep.to_vec_f32_blocking(&ctx).unwrap()
+        ),
         0.0
     );
     assert_eq!(max_abs_diff(&reads0["u"].data, &reads1["u"].data), 0.0);
@@ -531,7 +594,10 @@ fn test_prepared_active_mask_and_phase_gating() {
         ctx.queue.submit([enc.finish()]);
         let (reads, _) = pollster::block_on(r.finish_reads_async()).unwrap();
         assert!(reads.is_empty());
-        assert_eq!(max_abs_diff(&t.to_vec_f32_blocking(&ctx).unwrap(), &init), 0.0);
+        assert_eq!(
+            max_abs_diff(&t.to_vec_f32_blocking(&ctx).unwrap(), &init),
+            0.0
+        );
     }
 
     // Enable only id=1 (DecodeOnly) during Prefill -> has_site / has_write MUST be false!
@@ -843,7 +909,7 @@ fn test_scale_shift_units_gpu_and_prepared() {
         "u4",
         WriteOp::ScaleShiftUnits {
             indices: vec![1, 3],
-            scale: vec![0.25], // scalar
+            scale: vec![0.25],             // scalar
             shift: per_elem_shift.clone(), // per-element (2 * 4 = 8)
             unit_width: uw as u32,
         },
@@ -895,7 +961,9 @@ fn test_scale_shift_units_gpu_and_prepared() {
     let mut enc_dec = ctx
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    runner_dec.visit("u4", &t_dec, &mut enc_dec, &mut u_dec).unwrap();
+    runner_dec
+        .visit("u4", &t_dec, &mut enc_dec, &mut u_dec)
+        .unwrap();
     assert_eq!(runner_dec.payload_uploads, 0);
     u_dec.upload();
     ctx.queue.submit([enc_dec.finish()]);
@@ -967,6 +1035,7 @@ fn main(
             source: per_row_wgsl.to_owned(),
             entry_point: "main".to_owned(),
             params: vec![1.0],
+            uniforms: [0; 8],
             state_slot: None,
             workgroups: CustomWorkgroups::Auto,
         },
@@ -985,7 +1054,11 @@ fn main(
     let got_auto = t_auto.to_vec_f32_blocking(&ctx).unwrap();
     // Prove Auto dropped row 4 (16*64/256 = 4 groups -> rows 0..3 only):
     assert_eq!(got_auto[3 * dim], 4.0);
-    assert_eq!(got_auto[4 * dim], 0.0, "Auto was expected to drop row 4 at d=64");
+    assert_eq!(
+        got_auto[4 * dim],
+        0.0,
+        "Auto was expected to drop row 4 at d=64"
+    );
 
     // Now run the exact same kernel with CustomWorkgroups::PerRow
     let mut prog_per_row = HookProgram::new();
@@ -995,6 +1068,7 @@ fn main(
             source: per_row_wgsl.to_owned(),
             entry_point: "main".to_owned(),
             params: vec![1.0],
+            uniforms: [0; 8],
             state_slot: None,
             workgroups: CustomWorkgroups::PerRow,
         },
@@ -1026,6 +1100,7 @@ fn main(
             source: per_row_wgsl.to_owned(),
             entry_point: "main".to_owned(),
             params: vec![10.0],
+            uniforms: [0; 8],
             state_slot: None,
             workgroups: CustomWorkgroups::PerRow,
         },
@@ -1080,7 +1155,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>) {
 }
 "#;
     let (big_b, big_t) = (100usize, 700usize);
-    let t_big = Tensor::from_f32_slice(&ctx, "t_big", vec![big_b, big_t, 1], &vec![0.0; big_b * big_t]).unwrap();
+    let t_big = Tensor::from_f32_slice(
+        &ctx,
+        "t_big",
+        vec![big_b, big_t, 1],
+        &vec![0.0; big_b * big_t],
+    )
+    .unwrap();
     let mut prog_big = HookProgram::new();
     prog_big.write(
         "s",
@@ -1088,6 +1169,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>) {
             source: big_wgsl.to_owned(),
             entry_point: "main".to_owned(),
             params: vec![],
+            uniforms: [0; 8],
             state_slot: None,
             workgroups: CustomWorkgroups::PerRow,
         },
@@ -1210,11 +1292,16 @@ fn test_session_reset_and_inplace_state_bank() {
 #[test]
 fn test_hook_program_wire_v1_roundtrip_and_validation() {
     use melatonin_core::{
-        decode_hook_program_wire, encode_hook_program_wire, PatchSource, HOOK_PROGRAM_WIRE_VERSION,
+        HOOK_PROGRAM_WIRE_VERSION, PatchSource, decode_hook_program_wire, encode_hook_program_wire,
     };
 
     let mut prog = HookProgram::new();
-    prog.read_full_tagged("blocks.0.resid_pre", "r0", PositionSpec::All, PhaseFilter::Any);
+    prog.read_full_tagged(
+        "blocks.0.resid_pre",
+        "r0",
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
     prog.read_units(
         "blocks.0.mlp.act",
         "u0",
@@ -1298,6 +1385,7 @@ fn test_hook_program_wire_v1_roundtrip_and_validation() {
             source: "@compute @workgroup_size(1) fn main() {}".to_owned(),
             entry_point: "main".to_owned(),
             params: vec![0.75, 1.25],
+            uniforms: [0; 8],
             state_slot: Some("foot".to_owned()),
             workgroups: CustomWorkgroups::PerRow,
         },
@@ -1326,18 +1414,22 @@ fn test_hook_program_wire_v1_roundtrip_and_validation() {
         decode_hook_program_wire(r#"{"format": 1, "actions": [], "extra": true}"#, &[], None)
             .is_err()
     );
-    assert!(decode_hook_program_wire(
-        r#"{"format": 1, "actions": [{"op": "add", "site": "s", "buf_idx": 0}]}"#,
-        &[],
-        None
-    )
-    .is_err());
-    assert!(decode_hook_program_wire(
-        r#"{"format": 1, "actions": [{"op": "patch", "site": "s"}]}"#,
-        &[],
-        None
-    )
-    .is_err());
+    assert!(
+        decode_hook_program_wire(
+            r#"{"format": 1, "actions": [{"op": "add", "site": "s", "buf_idx": 0}]}"#,
+            &[],
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        decode_hook_program_wire(
+            r#"{"format": 1, "actions": [{"op": "patch", "site": "s"}]}"#,
+            &[],
+            None
+        )
+        .is_err()
+    );
     assert!(decode_hook_program_wire(
         r#"{"format": 1, "actions": [{"op": "patch", "site": "s", "buf_idx": 0, "cache_slot": "c"}]}"#,
         &[&[1.0f32]],

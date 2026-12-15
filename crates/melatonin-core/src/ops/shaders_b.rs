@@ -1327,3 +1327,63 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 "#;
+
+/// Scatter sparse `(active_act, shared_act)` into compact dense `[B, n_pos, E*I + I_sh]`
+/// for read-only hooks that select a strict subset of sequence positions (e.g. `Last` in prefill).
+pub const MOE_DENSE_ACT_SCATTER_POS_WGSL: &str = r#"
+struct Uniforms {
+    batch: u32,
+    seq_len: u32,
+    n_pos: u32,
+    single_pos: u32,
+    num_experts: u32,
+    top_k: u32,
+    inter_dim: u32,
+    shared_dim: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read_write> dense_act: array<f32>;
+@group(0) @binding(2) var<storage, read> active_act: array<f32>;
+@group(0) @binding(3) var<storage, read> shared_act: array<f32>;
+@group(0) @binding(4) var<storage, read> top_indices: array<u32>;
+@group(0) @binding(5) var<storage, read> positions: array<u32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * 65535u * 256u;
+    let width = u.num_experts * u.inter_dim + u.shared_dim;
+    let total = u.batch * u.n_pos * width;
+    if (idx >= total) { return; }
+
+    let col = idx % width;
+    let out_row = idx / width;
+    let b = out_row / u.n_pos;
+    let pi = out_row - b * u.n_pos;
+    let t = select(positions[pi], u.single_pos, u.n_pos == 1u);
+    let src_row = b * u.seq_len + t;
+
+    let routed_width = u.num_experts * u.inter_dim;
+    if (col >= routed_width) {
+        let sh_i = col - routed_width;
+        dense_act[idx] = shared_act[src_row * u.shared_dim + sh_i];
+        return;
+    }
+
+    let e = col / u.inter_dim;
+    let i = col % u.inter_dim;
+    let idx_base = src_row * u.top_k;
+    var found: i32 = -1;
+    for (var s = 0u; s < u.top_k; s++) {
+        if (top_indices[idx_base + s] == e) {
+            found = i32(s);
+            break;
+        }
+    }
+    if (found >= 0) {
+        dense_act[idx] = active_act[(src_row * u.top_k + u32(found)) * u.inter_dim + i];
+    } else {
+        dense_act[idx] = 0.0;
+    }
+}
+"#;

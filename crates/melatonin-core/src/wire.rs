@@ -4,7 +4,7 @@
 //! without linking `melatonin-core` or `wgpu`. Both `melatonin-py` and `melatonin-wasm` decode
 //! through this single validator and decoder.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -31,14 +31,23 @@ fn default_main() -> String {
     "main".to_owned()
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Top-level versioned wire envelope for a `HookProgram`.
 ///
 /// Each entry in `actions` receives sequential `action_id = 0..actions.len()`, which directly
 /// indexes `PreparedHookProgram::set_active(&[bool])`.
+///
+/// Optional `state_slots` declares persistent `StateBank` slots (`slot_name -> element_count`)
+/// that are auto-allocated zeroed on first use and zeroed in place across `Session::reset`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookProgramWire {
     pub format: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub state_slots: BTreeMap<String, usize>,
     pub actions: Vec<WireAction>,
 }
 
@@ -49,10 +58,19 @@ pub enum WirePositionSpec {
     #[default]
     All,
     Last,
-    Range { start: usize, end: usize },
-    Indices { indices: Vec<u32> },
-    Absolute { indices: Vec<u32> },
-    FromAbs { start: usize },
+    Range {
+        start: usize,
+        end: usize,
+    },
+    Indices {
+        indices: Vec<u32>,
+    },
+    Absolute {
+        indices: Vec<u32>,
+    },
+    FromAbs {
+        start: usize,
+    },
 }
 
 impl From<WirePositionSpec> for PositionSpec {
@@ -96,7 +114,10 @@ pub enum WirePhaseFilter {
     Any,
     Prefill,
     Decode,
-    StepRange { start: usize, end: usize },
+    StepRange {
+        start: usize,
+        end: usize,
+    },
 }
 
 impl From<WirePhaseFilter> for PhaseFilter {
@@ -128,7 +149,9 @@ pub enum WireWorkgroups {
     #[default]
     Auto,
     PerRow,
-    Explicit { dims: [u32; 3] },
+    Explicit {
+        dims: [u32; 3],
+    },
 }
 
 impl From<WireWorkgroups> for CustomWorkgroups {
@@ -163,6 +186,8 @@ pub enum WireAction {
         positions: WirePositionSpec,
         #[serde(default)]
         phase: WirePhaseFilter,
+        #[serde(default, skip_serializing_if = "is_false")]
+        before_writes: bool,
     },
     ReadUnits {
         site: String,
@@ -175,6 +200,8 @@ pub enum WireAction {
         positions: WirePositionSpec,
         #[serde(default)]
         phase: WirePhaseFilter,
+        #[serde(default, skip_serializing_if = "is_false")]
+        before_writes: bool,
     },
     Cache {
         site: String,
@@ -183,6 +210,8 @@ pub enum WireAction {
         positions: WirePositionSpec,
         #[serde(default)]
         phase: WirePhaseFilter,
+        #[serde(default, skip_serializing_if = "is_false")]
+        before_writes: bool,
     },
     Add {
         site: String,
@@ -262,6 +291,8 @@ pub enum WireAction {
         entry_point: String,
         #[serde(default)]
         params_buf_idx: Option<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        uniforms: Vec<u32>,
         #[serde(default)]
         state_slot: Option<String>,
         #[serde(default)]
@@ -301,6 +332,14 @@ pub fn decode_hook_program_wire(
     };
 
     let mut prog = HookProgram::new();
+    for (slot_name, slot_len) in wire.state_slots {
+        if slot_len == 0 {
+            return Err(MelatoninError::InvalidHook(format!(
+                "wire state_slots['{slot_name}'] length must be >= 1"
+            )));
+        }
+        prog.declare_state(slot_name, slot_len);
+    }
     for entry in wire.actions {
         match entry {
             WireAction::Read {
@@ -308,9 +347,14 @@ pub fn decode_hook_program_wire(
                 tag,
                 positions,
                 phase,
+                before_writes,
             } => {
                 let tag_str = tag.unwrap_or_else(|| site.clone());
-                prog.read_full_tagged(site, tag_str, positions.into(), phase.into());
+                if before_writes {
+                    prog.read_full_before_writes(site, tag_str, positions.into(), phase.into());
+                } else {
+                    prog.read_full_tagged(site, tag_str, positions.into(), phase.into());
+                }
             }
             WireAction::ReadUnits {
                 site,
@@ -319,24 +363,41 @@ pub fn decode_hook_program_wire(
                 unit_width,
                 positions,
                 phase,
+                before_writes,
             } => {
                 let tag_str = tag.unwrap_or_else(|| site.clone());
-                prog.read_units(
-                    site,
-                    tag_str,
-                    indices,
-                    unit_width,
-                    positions.into(),
-                    phase.into(),
-                );
+                if before_writes {
+                    prog.read_units_before_writes(
+                        site,
+                        tag_str,
+                        indices,
+                        unit_width,
+                        positions.into(),
+                        phase.into(),
+                    );
+                } else {
+                    prog.read_units(
+                        site,
+                        tag_str,
+                        indices,
+                        unit_width,
+                        positions.into(),
+                        phase.into(),
+                    );
+                }
             }
             WireAction::Cache {
                 site,
                 slot,
                 positions,
                 phase,
+                before_writes,
             } => {
-                prog.cache_to_gpu(site, slot, positions.into(), phase.into());
+                if before_writes {
+                    prog.cache_to_gpu_before_writes(site, slot, positions.into(), phase.into());
+                } else {
+                    prog.cache_to_gpu(site, slot, positions.into(), phase.into());
+                }
             }
             WireAction::Add {
                 site,
@@ -496,11 +557,20 @@ pub fn decode_hook_program_wire(
                 source,
                 entry_point,
                 params_buf_idx,
+                uniforms,
                 state_slot,
                 workgroups,
                 positions,
                 phase,
             } => {
+                if uniforms.len() > 8 {
+                    return Err(MelatoninError::InvalidHook(format!(
+                        "custom_wgsl on '{site}' accepts at most 8 u32 uniforms, got {}",
+                        uniforms.len()
+                    )));
+                }
+                let mut u_arr = [0u32; 8];
+                u_arr[..uniforms.len()].copy_from_slice(&uniforms);
                 let params = match params_buf_idx {
                     Some(idx) => get_buf(idx, "custom_wgsl.params")?,
                     None => Vec::new(),
@@ -511,6 +581,7 @@ pub fn decode_hook_program_wire(
                         source,
                         entry_point,
                         params,
+                        uniforms: u_arr,
                         state_slot,
                         workgroups: workgroups.into(),
                     },
@@ -544,6 +615,7 @@ pub fn encode_hook_program_wire(program: &HookProgram) -> Result<(String, Vec<Ve
                 spec: ReadSpec::Full,
                 positions,
                 phase,
+                before_writes,
             } => WireAction::Read {
                 site: site.clone(),
                 tag: if *tag == site {
@@ -553,15 +625,18 @@ pub fn encode_hook_program_wire(program: &HookProgram) -> Result<(String, Vec<Ve
                 },
                 positions: positions.into(),
                 phase: (*phase).into(),
+                before_writes: *before_writes,
             },
             HookAction::Read {
                 tag,
-                spec: ReadSpec::Units {
-                    indices,
-                    unit_width,
-                },
+                spec:
+                    ReadSpec::Units {
+                        indices,
+                        unit_width,
+                    },
                 positions,
                 phase,
+                before_writes,
             } => WireAction::ReadUnits {
                 site: site.clone(),
                 tag: if *tag == site {
@@ -573,16 +648,19 @@ pub fn encode_hook_program_wire(program: &HookProgram) -> Result<(String, Vec<Ve
                 unit_width: *unit_width,
                 positions: positions.into(),
                 phase: (*phase).into(),
+                before_writes: *before_writes,
             },
             HookAction::CacheToGpu {
                 slot,
                 positions,
                 phase,
+                before_writes,
             } => WireAction::Cache {
                 site,
                 slot: slot.clone(),
                 positions: positions.into(),
                 phase: (*phase).into(),
+                before_writes: *before_writes,
             },
             HookAction::Write {
                 op,
@@ -668,6 +746,7 @@ pub fn encode_hook_program_wire(program: &HookProgram) -> Result<(String, Vec<Ve
                     source,
                     entry_point,
                     params,
+                    uniforms,
                     state_slot,
                     workgroups,
                 } => WireAction::CustomWgsl {
@@ -678,6 +757,11 @@ pub fn encode_hook_program_wire(program: &HookProgram) -> Result<(String, Vec<Ve
                         None
                     } else {
                         Some(push_buf(params))
+                    },
+                    uniforms: if uniforms == &[0u32; 8] {
+                        Vec::new()
+                    } else {
+                        uniforms.to_vec()
                     },
                     state_slot: state_slot.clone(),
                     workgroups: (*workgroups).into(),
@@ -691,9 +775,11 @@ pub fn encode_hook_program_wire(program: &HookProgram) -> Result<(String, Vec<Ve
 
     let wire = HookProgramWire {
         format: HOOK_PROGRAM_WIRE_VERSION,
+        state_slots: program.state_slots.clone(),
         actions,
     };
-    let json = serde_json::to_string(&wire)
-        .map_err(|e| MelatoninError::InvalidHook(format!("failed to encode hook wire JSON: {e}")))?;
+    let json = serde_json::to_string(&wire).map_err(|e| {
+        MelatoninError::InvalidHook(format!("failed to encode hook wire JSON: {e}"))
+    })?;
     Ok((json, buffers))
 }

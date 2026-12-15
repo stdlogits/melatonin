@@ -6,16 +6,16 @@ use crate::cache::StateBank;
 use crate::device::UniformArena;
 use crate::error::{MelatoninError, Result};
 use crate::hooks::{
-    CustomWorkgroups, HookAction, HookProgram, PatchSource, PositionSpec, PreparedHookProgram,
-    ReadResult, ReadSpec, RunContext, SiteAction, WriteOp,
+    CustomWorkgroups, HOOK_FLAG_COLD, HookAction, HookProgram, PatchSource, Phase, PhaseFilter,
+    PositionSpec, PreparedHookProgram, ReadResult, ReadSpec, RunContext, SiteAction, WriteOp,
 };
-use crate::kernel::{bgl_storage, bgl_uniform_dynamic, LayoutKind};
+use crate::kernel::{LayoutKind, bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders::{
     HOOK_ADD_WGSL, HOOK_GATHER_ROWS_WGSL, HOOK_GATHER_UNITS_WGSL, HOOK_PATCH_WGSL,
     HOOK_PROJECT_APPLY_WGSL, HOOK_PROJECT_DOTS_WGSL, HOOK_SCALE_SHIFT_UNITS_WGSL,
     HOOK_SET_UNITS_WGSL, HOOK_UNIT_MEANS_WGSL,
 };
-use crate::ops::{dispatch_2d, dispatch_rows, Ops};
+use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Tensor};
 
 #[repr(C)]
@@ -145,7 +145,11 @@ pub struct HookContextUniform {
     pub n_pos: u32,
     pub n_rows: u32,
     pub grid_x: u32,
-    pub _pad: u32,
+    /// Bitmask of `HOOK_FLAG_*` constants (`bit 0` = `HOOK_FLAG_COLD`, cold sequence start).
+    pub flags: u32,
+    /// Eight user-defined uniform `u32` scalars (bytes 48..80), guaranteed uniform across
+    /// invocations in WGSL uniformity analysis.
+    pub uniforms: [u32; 8],
 }
 
 /// Pending asynchronous staging readback scheduled during a forward pass.
@@ -369,6 +373,7 @@ pub struct HookRunner<'a> {
     program: &'a HookProgram,
     prepared: Option<&'a PreparedHookProgram>,
     run_ctx: RunContext,
+    cold: bool,
     state_bank: Option<&'a StateBank>,
     pub pending_reads: Vec<PendingRead>,
     pub gpu_cache: HashMap<String, Tensor>,
@@ -387,6 +392,7 @@ impl<'a> HookRunner<'a> {
             ops,
             program,
             prepared: None,
+            cold: run_ctx.is_cold(),
             run_ctx,
             state_bank,
             pending_reads: Vec::new(),
@@ -405,12 +411,19 @@ impl<'a> HookRunner<'a> {
             ops,
             program: &prepared.program,
             prepared: Some(prepared),
+            cold: run_ctx.is_cold(),
             run_ctx,
             state_bank,
             pending_reads: Vec::new(),
             gpu_cache: HashMap::new(),
             payload_uploads: 0,
         }
+    }
+
+    /// Explicitly override the `HOOK_FLAG_COLD` hint exposed in `HookContext::flags`.
+    pub fn with_cold(mut self, cold: bool) -> Self {
+        self.cold = cold;
+        self
     }
 
     fn get_or_upload_pos(&mut self, pos: &[u32]) -> Result<Tensor> {
@@ -432,7 +445,10 @@ impl<'a> HookRunner<'a> {
         shape: Vec<usize>,
         data: &[f32],
     ) -> Result<Tensor> {
-        if let Some(t) = self.prepared.and_then(|p| p.get_buf(site, action_idx, sub_id)) {
+        if let Some(t) = self
+            .prepared
+            .and_then(|p| p.get_buf(site, action_idx, sub_id))
+        {
             return Ok(t.clone());
         }
         self.payload_uploads += 1;
@@ -448,7 +464,10 @@ impl<'a> HookRunner<'a> {
         shape: Vec<usize>,
         data: &[u32],
     ) -> Result<Tensor> {
-        if let Some(t) = self.prepared.and_then(|p| p.get_buf(site, action_idx, sub_id)) {
+        if let Some(t) = self
+            .prepared
+            .and_then(|p| p.get_buf(site, action_idx, sub_id))
+        {
             return Ok(t.clone());
         }
         self.payload_uploads += 1;
@@ -487,7 +506,45 @@ impl<'a> HookRunner<'a> {
         })
     }
 
+    /// If `site` has active read/cache actions, NO active write actions, and the union of their
+    /// selected positions is a strict subset of `0..seq_len`, return those sorted deduplicated
+    /// relative positions so derived sites (such as MoE `mlp.act`) can materialize only those rows.
+    ///
+    /// Returns `None` if `site` has no active actions, has an active write, or covers all `seq_len`
+    /// positions.
+    pub fn read_only_positions(&self, site: &str) -> Option<Vec<u32>> {
+        let actions = self.program.actions(site)?;
+        let mut selected: Vec<u32> = Vec::new();
+        let mut any_active = false;
+        for sa in actions {
+            if !self.action_fires(sa) {
+                continue;
+            }
+            if matches!(sa.action, HookAction::Write { .. }) {
+                return None;
+            }
+            any_active = true;
+            selected.extend(
+                sa.action
+                    .positions()
+                    .resolve(self.run_ctx.seq_len, self.run_ctx.pos_offset),
+            );
+        }
+        if !any_active {
+            return None;
+        }
+        selected.sort_unstable();
+        selected.dedup();
+        if selected.is_empty() || selected.len() >= self.run_ctx.seq_len {
+            return None;
+        }
+        Some(selected)
+    }
+
     /// Visit a token-indexed site tensor of shape `[batch, seq_len, ...]` (or general tensor for `ReadFull` + `All`).
+    ///
+    /// Actions with `before_writes == true` run first (in registration order), followed by all
+    /// remaining actions (in registration order).
     pub fn visit(
         &mut self,
         site: &str,
@@ -498,28 +555,253 @@ impl<'a> HookRunner<'a> {
         let Some(actions) = self.program.actions(site) else {
             return Ok(());
         };
+        let has_pre = actions
+            .iter()
+            .any(|sa| sa.action.is_before_writes() && self.action_is_enabled(sa));
+        if has_pre {
+            for (action_idx, sa) in actions.iter().enumerate() {
+                if !sa.action.is_before_writes() || !self.action_is_enabled(sa) {
+                    continue;
+                }
+                self.exec_action(site, action_idx, sa, tensor, encoder, uniforms)?;
+            }
+        }
+        for (action_idx, sa) in actions.iter().enumerate() {
+            if sa.action.is_before_writes() || !self.action_is_enabled(sa) {
+                continue;
+            }
+            self.exec_action(site, action_idx, sa, tensor, encoder, uniforms)?;
+        }
+        Ok(())
+    }
+
+    fn exec_action(
+        &mut self,
+        site: &str,
+        action_idx: usize,
+        sa: &SiteAction,
+        tensor: &Tensor,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+    ) -> Result<()> {
+        match &sa.action {
+            HookAction::Read {
+                tag,
+                spec,
+                positions,
+                ..
+            } => self.exec_read(
+                site, action_idx, tag, tensor, spec, positions, encoder, uniforms,
+            ),
+            HookAction::CacheToGpu {
+                slot, positions, ..
+            } => self.exec_cache_to_gpu(site, slot, tensor, positions, encoder, uniforms),
+            HookAction::Write { op, positions, .. } => {
+                self.exec_write(site, action_idx, tensor, op, positions, encoder, uniforms)
+            }
+        }
+    }
+
+    /// Visit a read-only compact tensor `[batch, sel_pos.len(), ...]` whose row `i` holds sequence
+    /// position `sel_pos[i]` (sorted ascending, as returned by `read_only_positions`).
+    pub fn visit_remapped_positions(
+        &mut self,
+        site: &str,
+        tensor: &Tensor,
+        sel_pos: &[u32],
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+    ) -> Result<()> {
+        let Some(actions) = self.program.actions(site) else {
+            return Ok(());
+        };
+        let s = tensor.shape();
+        if s.len() < 3 || s[0] != self.run_ctx.batch || s[1] != sel_pos.len() {
+            return Err(MelatoninError::InvalidHook(format!(
+                "remapped site '{site}' shape {s:?} does not match [{}, {}, ...]",
+                self.run_ctx.batch,
+                sel_pos.len()
+            )));
+        }
+        let batch = s[0];
+        let compact_seq = s[1];
+        let trailing = s[2..].to_vec();
+        let dim: usize = trailing.iter().product();
+
         for (action_idx, sa) in actions.iter().enumerate() {
             if !self.action_is_enabled(sa) {
                 continue;
             }
+            let orig_pos = sa
+                .action
+                .positions()
+                .resolve(self.run_ctx.seq_len, self.run_ctx.pos_offset);
+            let mut local_pos = Vec::with_capacity(orig_pos.len());
+            for p in orig_pos {
+                let idx = sel_pos.binary_search(&p).map_err(|_| {
+                    MelatoninError::InvalidHook(format!(
+                        "remapped site '{site}' missing position {p}"
+                    ))
+                })?;
+                local_pos.push(idx as u32);
+            }
+            let is_identity = local_pos.len() == compact_seq
+                && local_pos.iter().enumerate().all(|(i, &p)| p as usize == i);
+
             match &sa.action {
-                HookAction::Read {
-                    tag,
-                    spec,
-                    positions,
-                    ..
-                } => {
-                    self.exec_read(
-                        site, action_idx, tag, tensor, spec, positions, encoder, uniforms,
-                    )?;
+                HookAction::Read { tag, spec, .. } => match spec {
+                    ReadSpec::Full => {
+                        if is_identity {
+                            let byte_len = tensor.byte_size();
+                            let staging = self
+                                .ops
+                                .ctx
+                                .create_staging_read_buffer(&format!("read:{tag}"), byte_len);
+                            if byte_len > 0 {
+                                encoder.copy_buffer_to_buffer(
+                                    tensor.buffer(),
+                                    0,
+                                    &staging,
+                                    0,
+                                    byte_len,
+                                );
+                            }
+                            self.pending_reads.push(PendingRead {
+                                tag: tag.to_owned(),
+                                shape: tensor.shape().to_vec(),
+                                staging,
+                                numel: tensor.numel(),
+                                dtype: tensor.dtype(),
+                            });
+                        } else {
+                            let mut out_shape = vec![batch, local_pos.len()];
+                            out_shape.extend_from_slice(&trailing);
+                            let numel: usize = out_shape.iter().product();
+                            if local_pos.is_empty() {
+                                let staging = self
+                                    .ops
+                                    .ctx
+                                    .create_staging_read_buffer(&format!("read:{tag}"), 4);
+                                self.pending_reads.push(PendingRead {
+                                    tag: tag.to_owned(),
+                                    shape: out_shape,
+                                    staging,
+                                    numel: 0,
+                                    dtype: DType::F32,
+                                });
+                            } else {
+                                let gathered = self.gather_rows(
+                                    tensor,
+                                    batch,
+                                    compact_seq,
+                                    dim,
+                                    &local_pos,
+                                    encoder,
+                                    uniforms,
+                                )?;
+                                let byte_len = gathered.byte_size();
+                                let staging = self
+                                    .ops
+                                    .ctx
+                                    .create_staging_read_buffer(&format!("read:{tag}"), byte_len);
+                                encoder.copy_buffer_to_buffer(
+                                    gathered.buffer(),
+                                    0,
+                                    &staging,
+                                    0,
+                                    byte_len,
+                                );
+                                self.pending_reads.push(PendingRead {
+                                    tag: tag.to_owned(),
+                                    shape: out_shape,
+                                    staging,
+                                    numel,
+                                    dtype: DType::F32,
+                                });
+                            }
+                        }
+                    }
+                    ReadSpec::Units {
+                        indices,
+                        unit_width,
+                    } => {
+                        self.exec_read_units_resolved(
+                            site,
+                            action_idx,
+                            tag,
+                            tensor,
+                            batch,
+                            compact_seq,
+                            dim,
+                            &local_pos,
+                            indices,
+                            *unit_width,
+                            encoder,
+                            uniforms,
+                        )?;
+                    }
+                },
+                HookAction::CacheToGpu { slot, .. } => {
+                    if is_identity {
+                        let copy = Tensor::unpooled(
+                            &self.ops.ctx,
+                            &format!("cache:{slot}"),
+                            tensor.shape().to_vec(),
+                            tensor.dtype(),
+                        );
+                        let byte_len = tensor.byte_size();
+                        if byte_len > 0 {
+                            encoder.copy_buffer_to_buffer(
+                                tensor.buffer(),
+                                0,
+                                copy.buffer(),
+                                0,
+                                byte_len,
+                            );
+                        }
+                        self.gpu_cache.insert(slot.to_owned(), copy);
+                    } else {
+                        let mut out_shape = vec![batch, local_pos.len()];
+                        out_shape.extend_from_slice(&trailing);
+                        if local_pos.is_empty() {
+                            let empty = Tensor::unpooled(
+                                &self.ops.ctx,
+                                &format!("cache:{slot}"),
+                                out_shape,
+                                DType::F32,
+                            );
+                            self.gpu_cache.insert(slot.to_owned(), empty);
+                        } else {
+                            let gathered = self.gather_rows(
+                                tensor,
+                                batch,
+                                compact_seq,
+                                dim,
+                                &local_pos,
+                                encoder,
+                                uniforms,
+                            )?;
+                            let copy = Tensor::unpooled(
+                                &self.ops.ctx,
+                                &format!("cache:{slot}"),
+                                out_shape,
+                                DType::F32,
+                            );
+                            encoder.copy_buffer_to_buffer(
+                                gathered.buffer(),
+                                0,
+                                copy.buffer(),
+                                0,
+                                gathered.byte_size(),
+                            );
+                            self.gpu_cache.insert(slot.to_owned(), copy);
+                        }
+                    }
                 }
-                HookAction::CacheToGpu {
-                    slot, positions, ..
-                } => {
-                    self.exec_cache_to_gpu(site, slot, tensor, positions, encoder, uniforms)?;
-                }
-                HookAction::Write { op, positions, .. } => {
-                    self.exec_write(site, action_idx, tensor, op, positions, encoder, uniforms)?;
+                HookAction::Write { .. } => {
+                    return Err(MelatoninError::InvalidHook(format!(
+                        "visit_remapped_positions called on site '{site}' with an active write"
+                    )));
                 }
             }
         }
@@ -527,7 +809,11 @@ impl<'a> HookRunner<'a> {
     }
 
     /// Resolve `(batch, seq_len, flat_dim, trailing_shape)` for a token-indexed site `[B, T, ...]`.
-    fn token_layout(&self, site: &str, tensor: &Tensor) -> Result<(usize, usize, usize, Vec<usize>)> {
+    fn token_layout(
+        &self,
+        site: &str,
+        tensor: &Tensor,
+    ) -> Result<(usize, usize, usize, Vec<usize>)> {
         let s = tensor.shape();
         if s.len() < 3 || s[0] != self.run_ctx.batch || s[1] != self.run_ctx.seq_len {
             return Err(MelatoninError::InvalidHook(format!(
@@ -593,7 +879,8 @@ impl<'a> HookRunner<'a> {
                     return Ok(());
                 }
 
-                let gathered = self.gather_rows(tensor, batch, seq_len, dim, &pos, encoder, uniforms)?;
+                let gathered =
+                    self.gather_rows(tensor, batch, seq_len, dim, &pos, encoder, uniforms)?;
                 let byte_len = gathered.byte_size();
                 let staging = self
                     .ops
@@ -614,121 +901,159 @@ impl<'a> HookRunner<'a> {
                 unit_width,
             } => {
                 let (batch, seq_len, dim, _) = self.token_layout(site, tensor)?;
-                let uw = (*unit_width).max(1) as usize;
-                for &u in indices {
-                    if (u as usize + 1) * uw > dim {
-                        return Err(MelatoninError::InvalidHook(format!(
-                            "site '{site}': unit index {u} with width {uw} exceeds dim {dim}"
-                        )));
-                    }
-                }
                 let pos = positions.resolve(seq_len, self.run_ctx.pos_offset);
-                let out_shape = if uw == 1 {
-                    vec![batch, pos.len(), indices.len()]
-                } else {
-                    vec![batch, pos.len(), indices.len(), uw]
-                };
-                let numel: usize = out_shape.iter().product();
-                if numel == 0 {
-                    let staging = self
-                        .ops
-                        .ctx
-                        .create_staging_read_buffer(&format!("read:{tag}"), 4);
-                    self.pending_reads.push(PendingRead {
-                        tag: tag.to_owned(),
-                        shape: out_shape,
-                        staging,
-                        numel: 0,
-                        dtype: DType::F32,
-                    });
-                    return Ok(());
-                }
-
-                let gathered = self.ops.alloc_tensor("hook-gather-units", out_shape.clone(), DType::F32);
-                let pos_buf = self.get_or_upload_pos(&pos)?;
-                let unit_buf = self.get_or_upload_u32(
+                self.exec_read_units_resolved(
                     site,
                     action_idx,
-                    0,
-                    "hook-units",
-                    vec![indices.len()],
+                    tag,
+                    tensor,
+                    batch,
+                    seq_len,
+                    dim,
+                    &pos,
                     indices,
-                )?;
-
-                let entries = [
-                    bgl_uniform_dynamic(0),
-                    bgl_storage(1, true),
-                    bgl_storage(2, true),
-                    bgl_storage(3, true),
-                    bgl_storage(4, false),
-                ];
-                let cached = self.ops.kernels.get_or_compile_with_layout(
-                    "hook-gather-units",
-                    HOOK_GATHER_UNITS_WGSL,
-                    "main",
-                    &entries,
-                );
-                let u = GatherUnitsUniforms {
-                    batch: batch as u32,
-                    seq_len: seq_len as u32,
-                    dim: dim as u32,
-                    n_pos: pos.len() as u32,
-                    n_units: indices.len() as u32,
-                    unit_width: uw as u32,
-                    _pad0: 0,
-                    _pad1: 0,
-                };
-                let (u_chunk, u_off) = uniforms.push(&u);
-                let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("hook-gather-units"),
-                    layout: &cached.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniforms.binding(u_chunk),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: tensor.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: pos_buf.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: unit_buf.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: gathered.buffer().as_entire_binding(),
-                        },
-                    ],
-                });
-                let (wg_x, wg_y) = dispatch_2d(numel, 256);
-                {
-                    let mut pass = self.ops.begin_pass(encoder, "hook-gather-units");
-                    pass.set_pipeline(&cached.pipeline);
-                    pass.set_bind_group(0, &bg, &[u_off]);
-                    pass.dispatch_workgroups(wg_x, wg_y, 1);
-                }
-
-                let byte_len = gathered.byte_size();
-                let staging = self
-                    .ops
-                    .ctx
-                    .create_staging_read_buffer(&format!("read:{tag}"), byte_len);
-                encoder.copy_buffer_to_buffer(gathered.buffer(), 0, &staging, 0, byte_len);
-                self.pending_reads.push(PendingRead {
-                    tag: tag.to_owned(),
-                    shape: out_shape,
-                    staging,
-                    numel,
-                    dtype: DType::F32,
-                });
-                Ok(())
+                    *unit_width,
+                    encoder,
+                    uniforms,
+                )
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_read_units_resolved(
+        &mut self,
+        site: &str,
+        action_idx: usize,
+        tag: &str,
+        tensor: &Tensor,
+        batch: usize,
+        seq_len: usize,
+        dim: usize,
+        pos: &[u32],
+        indices: &[u32],
+        unit_width: u32,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+    ) -> Result<()> {
+        let uw = unit_width.max(1) as usize;
+        for &u in indices {
+            if (u as usize + 1) * uw > dim {
+                return Err(MelatoninError::InvalidHook(format!(
+                    "site '{site}': unit index {u} with width {uw} exceeds dim {dim}"
+                )));
+            }
+        }
+        let out_shape = if uw == 1 {
+            vec![batch, pos.len(), indices.len()]
+        } else {
+            vec![batch, pos.len(), indices.len(), uw]
+        };
+        let numel: usize = out_shape.iter().product();
+        if numel == 0 {
+            let staging = self
+                .ops
+                .ctx
+                .create_staging_read_buffer(&format!("read:{tag}"), 4);
+            self.pending_reads.push(PendingRead {
+                tag: tag.to_owned(),
+                shape: out_shape,
+                staging,
+                numel: 0,
+                dtype: DType::F32,
+            });
+            return Ok(());
+        }
+
+        let gathered = self
+            .ops
+            .alloc_tensor("hook-gather-units", out_shape.clone(), DType::F32);
+        let pos_buf = self.get_or_upload_pos(pos)?;
+        let unit_buf = self.get_or_upload_u32(
+            site,
+            action_idx,
+            0,
+            "hook-units",
+            vec![indices.len()],
+            indices,
+        )?;
+
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, true),
+            bgl_storage(4, false),
+        ];
+        let cached = self.ops.kernels.get_or_compile_with_layout(
+            "hook-gather-units",
+            HOOK_GATHER_UNITS_WGSL,
+            "main",
+            &entries,
+        );
+        let u = GatherUnitsUniforms {
+            batch: batch as u32,
+            seq_len: seq_len as u32,
+            dim: dim as u32,
+            n_pos: pos.len() as u32,
+            n_units: indices.len() as u32,
+            unit_width: uw as u32,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let (u_chunk, u_off) = uniforms.push(&u);
+        let bg = self
+            .ops
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hook-gather-units"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: tensor.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: pos_buf.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: unit_buf.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: gathered.buffer().as_entire_binding(),
+                    },
+                ],
+            });
+        let (wg_x, wg_y) = dispatch_2d(numel, 256);
+        {
+            let mut pass = self.ops.begin_pass(encoder, "hook-gather-units");
+            pass.set_pipeline(&cached.pipeline);
+            pass.set_bind_group(0, &bg, &[u_off]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        let byte_len = gathered.byte_size();
+        let staging = self
+            .ops
+            .ctx
+            .create_staging_read_buffer(&format!("read:{tag}"), byte_len);
+        encoder.copy_buffer_to_buffer(gathered.buffer(), 0, &staging, 0, byte_len);
+        self.pending_reads.push(PendingRead {
+            tag: tag.to_owned(),
+            shape: out_shape,
+            staging,
+            numel,
+            dtype: DType::F32,
+        });
+        Ok(())
     }
 
     fn exec_cache_to_gpu(
@@ -759,12 +1084,22 @@ impl<'a> HookRunner<'a> {
         let mut out_shape = vec![batch, pos.len()];
         out_shape.extend_from_slice(&trailing);
         if pos.is_empty() {
-            let empty = Tensor::unpooled(&self.ops.ctx, &format!("cache:{slot}"), out_shape, DType::F32);
+            let empty = Tensor::unpooled(
+                &self.ops.ctx,
+                &format!("cache:{slot}"),
+                out_shape,
+                DType::F32,
+            );
             self.gpu_cache.insert(slot.to_owned(), empty);
             return Ok(());
         }
         let gathered = self.gather_rows(tensor, batch, seq_len, dim, &pos, encoder, uniforms)?;
-        let copy = Tensor::unpooled(&self.ops.ctx, &format!("cache:{slot}"), out_shape, DType::F32);
+        let copy = Tensor::unpooled(
+            &self.ops.ctx,
+            &format!("cache:{slot}"),
+            out_shape,
+            DType::F32,
+        );
         encoder.copy_buffer_to_buffer(gathered.buffer(), 0, copy.buffer(), 0, gathered.byte_size());
         self.gpu_cache.insert(slot.to_owned(), copy);
         Ok(())
@@ -781,9 +1116,9 @@ impl<'a> HookRunner<'a> {
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformArena,
     ) -> Result<Tensor> {
-        let out = self
-            .ops
-            .alloc_tensor("hook-gather-rows", vec![batch, pos.len(), dim], DType::F32);
+        let out =
+            self.ops
+                .alloc_tensor("hook-gather-rows", vec![batch, pos.len(), dim], DType::F32);
         let pos_buf = self.get_or_upload_pos(pos)?;
         let entries = [
             bgl_uniform_dynamic(0),
@@ -804,28 +1139,32 @@ impl<'a> HookRunner<'a> {
             n_pos: pos.len() as u32,
         };
         let (u_chunk, u_off) = uniforms.push(&u);
-        let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hook-gather-rows"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(u_chunk),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: tensor.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: pos_buf.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ops
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hook-gather-rows"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: tensor.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: pos_buf.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
         let mut pass = self.ops.begin_pass(encoder, "hook-gather-rows");
         pass.set_pipeline(&cached.pipeline);
@@ -899,28 +1238,32 @@ impl<'a> HookRunner<'a> {
                     _pad1: 0,
                 };
                 let (u_chunk, u_off) = uniforms.push(&u);
-                let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("hook-add"),
-                    layout: &cached.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniforms.binding(u_chunk),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: tensor.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: pos_buf.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: vec_buf.buffer().as_entire_binding(),
-                        },
-                    ],
-                });
+                let bg = self
+                    .ops
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("hook-add"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(u_chunk),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: tensor.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: pos_buf.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: vec_buf.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
                 let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
                 let mut pass = self.ops.begin_pass(encoder, "hook-add");
                 pass.set_pipeline(&cached.pipeline);
@@ -936,7 +1279,8 @@ impl<'a> HookRunner<'a> {
                 scale,
             } => {
                 let (batch, seq_len, dim, _) = self.token_layout(site, tensor)?;
-                if *op_dim != dim || read_rows.len() != rank * dim || write_rows.len() != rank * dim {
+                if *op_dim != dim || read_rows.len() != rank * dim || write_rows.len() != rank * dim
+                {
                     return Err(MelatoninError::InvalidHook(format!(
                         "site '{site}' ProjectOut expects rank*dim ({rank}*{dim}), got read={} write={}",
                         read_rows.len(),
@@ -965,9 +1309,11 @@ impl<'a> HookRunner<'a> {
                     vec![*rank, dim],
                     write_rows,
                 )?;
-                let coeffs = self
-                    .ops
-                    .alloc_tensor("hook-proj-coeffs", vec![batch * pos.len(), *rank], DType::F32);
+                let coeffs = self.ops.alloc_tensor(
+                    "hook-proj-coeffs",
+                    vec![batch * pos.len(), *rank],
+                    DType::F32,
+                );
 
                 // Pass 1: coeffs = X_sel @ R^T
                 {
@@ -997,32 +1343,36 @@ impl<'a> HookRunner<'a> {
                         _pad1: 0,
                     };
                     let (u_chunk, u_off) = uniforms.push(&u);
-                    let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("hook-project-dots"),
-                        layout: &cached.bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: uniforms.binding(u_chunk),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: tensor.buffer().as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: pos_buf.buffer().as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: r_buf.buffer().as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: coeffs.buffer().as_entire_binding(),
-                            },
-                        ],
-                    });
+                    let bg = self
+                        .ops
+                        .ctx
+                        .device
+                        .create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hook-project-dots"),
+                            layout: &cached.bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: uniforms.binding(u_chunk),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: tensor.buffer().as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: pos_buf.buffer().as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: r_buf.buffer().as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: coeffs.buffer().as_entire_binding(),
+                                },
+                            ],
+                        });
                     let mut pass = self.ops.begin_pass(encoder, "hook-project-dots");
                     pass.set_pipeline(&cached.pipeline);
                     pass.set_bind_group(0, &bg, &[u_off]);
@@ -1055,32 +1405,36 @@ impl<'a> HookRunner<'a> {
                         _pad1: 0,
                     };
                     let (u_chunk, u_off) = uniforms.push(&u);
-                    let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("hook-project-apply"),
-                        layout: &cached.bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: uniforms.binding(u_chunk),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: tensor.buffer().as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: pos_buf.buffer().as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: coeffs.buffer().as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: w_buf.buffer().as_entire_binding(),
-                            },
-                        ],
-                    });
+                    let bg = self
+                        .ops
+                        .ctx
+                        .device
+                        .create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hook-project-apply"),
+                            layout: &cached.bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: uniforms.binding(u_chunk),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: tensor.buffer().as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: pos_buf.buffer().as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: coeffs.buffer().as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: w_buf.buffer().as_entire_binding(),
+                                },
+                            ],
+                        });
                     let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
                     let mut pass = self.ops.begin_pass(encoder, "hook-project-apply");
                     pass.set_pipeline(&cached.pipeline);
@@ -1253,36 +1607,40 @@ impl<'a> HookRunner<'a> {
                     shift_mode,
                 };
                 let (u_chunk, u_off) = uniforms.push(&u);
-                let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("hook-scale-shift-units"),
-                    layout: &cached.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniforms.binding(u_chunk),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: tensor.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: pos_buf.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: unit_buf.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: scale_buf.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: shift_buf.buffer().as_entire_binding(),
-                        },
-                    ],
-                });
+                let bg = self
+                    .ops
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("hook-scale-shift-units"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(u_chunk),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: tensor.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: pos_buf.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: unit_buf.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: scale_buf.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: shift_buf.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
                 let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * indices.len() * uw, 256);
                 let mut pass = self.ops.begin_pass(encoder, "hook-scale-shift-units");
                 pass.set_pipeline(&cached.pipeline);
@@ -1317,9 +1675,9 @@ impl<'a> HookRunner<'a> {
                     vec![indices.len()],
                     indices,
                 )?;
-                let means = self
-                    .ops
-                    .alloc_tensor("hook-unit-means", vec![indices.len() * uw], DType::F32);
+                let means =
+                    self.ops
+                        .alloc_tensor("hook-unit-means", vec![indices.len() * uw], DType::F32);
 
                 // Pass 1: compute means across (batch, seq_len)
                 {
@@ -1346,28 +1704,32 @@ impl<'a> HookRunner<'a> {
                         _pad2: 0,
                     };
                     let (u_chunk, u_off) = uniforms.push(&u);
-                    let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("hook-unit-means"),
-                        layout: &cached.bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: uniforms.binding(u_chunk),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: tensor.buffer().as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: unit_buf.buffer().as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: means.buffer().as_entire_binding(),
-                            },
-                        ],
-                    });
+                    let bg = self
+                        .ops
+                        .ctx
+                        .device
+                        .create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hook-unit-means"),
+                            layout: &cached.bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: uniforms.binding(u_chunk),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: tensor.buffer().as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: unit_buf.buffer().as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: means.buffer().as_entire_binding(),
+                                },
+                            ],
+                        });
                     let (wg_x, wg_y) = dispatch_2d(indices.len() * uw, 256);
                     let mut pass = self.ops.begin_pass(encoder, "hook-unit-means");
                     pass.set_pipeline(&cached.pipeline);
@@ -1448,28 +1810,32 @@ impl<'a> HookRunner<'a> {
                     _pad1: 0,
                 };
                 let (u_chunk, u_off) = uniforms.push(&u);
-                let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("hook-patch"),
-                    layout: &cached.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniforms.binding(u_chunk),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: tensor.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: pos_buf.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: src_tensor.buffer().as_entire_binding(),
-                        },
-                    ],
-                });
+                let bg = self
+                    .ops
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("hook-patch"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(u_chunk),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: tensor.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: pos_buf.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: src_tensor.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
                 let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
                 let mut pass = self.ops.begin_pass(encoder, "hook-patch");
                 pass.set_pipeline(&cached.pipeline);
@@ -1481,18 +1847,17 @@ impl<'a> HookRunner<'a> {
                 source,
                 entry_point,
                 params,
+                uniforms: user_uniforms,
                 state_slot,
                 workgroups,
             } => {
                 let s = tensor.shape();
-                let (batch, seq_len, dim) = if s.len() >= 3
-                    && s[0] == self.run_ctx.batch
-                    && s[1] == self.run_ctx.seq_len
-                {
-                    (s[0], s[1], s[2..].iter().product())
-                } else {
-                    (1, 1, tensor.numel())
-                };
+                let (batch, seq_len, dim) =
+                    if s.len() >= 3 && s[0] == self.run_ctx.batch && s[1] == self.run_ctx.seq_len {
+                        (s[0], s[1], s[2..].iter().product())
+                    } else {
+                        (1, 1, tensor.numel())
+                    };
                 let pos = positions.resolve(seq_len, self.run_ctx.pos_offset);
                 if pos.is_empty() {
                     return Ok(());
@@ -1539,7 +1904,8 @@ impl<'a> HookRunner<'a> {
                     n_pos: n_pos as u32,
                     n_rows: n_rows as u32,
                     grid_x,
-                    _pad: 0,
+                    flags: if self.cold { HOOK_FLAG_COLD } else { 0 },
+                    uniforms: *user_uniforms,
                 };
                 let (u_chunk, u_off) = uniforms.push(&u);
                 let pos_tensor = self.get_or_upload_pos(&pos)?;
@@ -1572,32 +1938,36 @@ impl<'a> HookRunner<'a> {
                     &self.ops.ctx.dummy_storage_rw
                 };
 
-                let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("custom-hook"),
-                    layout: &cached.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: tensor.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: uniforms.binding(u_chunk),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: state_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: pos_tensor.buffer().as_entire_binding(),
-                        },
-                    ],
-                });
+                let bg = self
+                    .ops
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("custom-hook"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: tensor.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: uniforms.binding(u_chunk),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: params_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: state_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: pos_tensor.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
 
                 if wg[0] > 0 && wg[1] > 0 && wg[2] > 0 {
                     let mut pass = self.ops.begin_pass(encoder, "custom-hook");
@@ -1651,32 +2021,36 @@ impl<'a> HookRunner<'a> {
             _pad: 0,
         };
         let (u_chunk, u_off) = uniforms.push(&u);
-        let bg = self.ops.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hook-set-units"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(u_chunk),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: tensor.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: pos_buf.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: unit_buf.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: val_buf.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ops
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hook-set-units"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: tensor.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: pos_buf.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: unit_buf.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: val_buf.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let (wg_x, wg_y) = dispatch_2d(batch * n_pos * n_units * unit_width, 256);
         let mut pass = self.ops.begin_pass(encoder, "hook-set-units");
         pass.set_pipeline(&cached.pipeline);
@@ -1706,7 +2080,11 @@ impl<'a> HookRunner<'a> {
 
         #[cfg(not(target_arch = "wasm32"))]
         if !self.pending_reads.is_empty() {
-            let _ = self.ops.ctx.device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = self
+                .ops
+                .ctx
+                .device
+                .poll(wgpu::PollType::wait_indefinitely());
         }
 
         let mut reads = HashMap::with_capacity(self.pending_reads.len());
@@ -1742,5 +2120,127 @@ impl<'a> HookRunner<'a> {
             );
         }
         Ok((reads, self.gpu_cache))
+    }
+}
+
+/// Parameters for dispatching a standalone `CustomWgsl` kernel without loading a model.
+pub struct CustomWgslCall<'a> {
+    pub source: &'a str,
+    pub entry_point: &'a str,
+    pub data: &'a [f32],
+    /// `[rows, dim]` (treated as `batch = 1, seq_len = rows`) or `[batch, seq_len, dim]`.
+    pub shape: &'a [usize],
+    pub params: &'a [f32],
+    pub uniforms: [u32; 8],
+    pub state: Option<&'a [f32]>,
+    pub positions: PositionSpec,
+    pub workgroups: CustomWorkgroups,
+    pub pos_offset: usize,
+    pub phase: Phase,
+    pub step: usize,
+    /// Optional explicit override for `HOOK_FLAG_COLD`. Defaults to `phase == Phase::Prefill && pos_offset == 0`.
+    pub cold: Option<bool>,
+}
+
+/// Output returned by `Ops::run_custom_wgsl_async` / `Ops::run_custom_wgsl_blocking`.
+#[derive(Debug, Clone)]
+pub struct CustomWgslOutput {
+    pub data: Vec<f32>,
+    pub shape: Vec<usize>,
+    pub state: Option<Vec<f32>>,
+}
+
+impl Ops {
+    /// Dispatch a `CustomWgsl` kernel directly on a host-provided `[rows, d]` or `[B, T, d]`
+    /// tensor using the exact same `@group(0)` ABI, `HookContext`, `positions` binding, and
+    /// `PerRow` 2D flattening as live model execution — without loading a model.
+    pub async fn run_custom_wgsl_async(
+        &self,
+        call: CustomWgslCall<'_>,
+    ) -> Result<CustomWgslOutput> {
+        let (batch, seq_len, dim, out_shape) = match call.shape {
+            [rows, d] => (1usize, *rows, *d, vec![*rows, *d]),
+            [b, t, d] => (*b, *t, *d, vec![*b, *t, *d]),
+            other => {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "run_custom_wgsl expects 2D [rows, dim] or 3D [batch, seq_len, dim], got {other:?}"
+                )));
+            }
+        };
+        let expected = batch * seq_len * dim;
+        if call.data.len() != expected {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "run_custom_wgsl data length {} != product of shape {:?}",
+                call.data.len(),
+                call.shape
+            )));
+        }
+
+        let tensor = Tensor::from_f32_slice(
+            &self.ctx,
+            "standalone-custom-wgsl-data",
+            vec![batch, seq_len, dim],
+            call.data,
+        )?;
+        let mut state_bank = StateBank::new();
+        let state_slot = if let Some(st) = call.state {
+            state_bank.set_f32(&self.ctx, "state", st)?;
+            Some("state".to_owned())
+        } else {
+            None
+        };
+
+        let mut prog = HookProgram::new();
+        prog.write(
+            "standalone",
+            WriteOp::CustomWgsl {
+                source: call.source.to_owned(),
+                entry_point: call.entry_point.to_owned(),
+                params: call.params.to_vec(),
+                uniforms: call.uniforms,
+                state_slot: state_slot.clone(),
+                workgroups: call.workgroups,
+            },
+            call.positions,
+            PhaseFilter::Any,
+        );
+
+        let run_ctx = RunContext {
+            batch,
+            seq_len,
+            pos_offset: call.pos_offset,
+            phase: call.phase,
+            step: call.step,
+        };
+        let cold = call.cold.unwrap_or_else(|| run_ctx.is_cold());
+        let mut runner = HookRunner::new(self, &prog, run_ctx, Some(&state_bank)).with_cold(cold);
+        let mut uniforms = self.new_uniform_arena();
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("standalone-custom-wgsl"),
+            });
+        runner.visit("standalone", &tensor, &mut encoder, &mut uniforms)?;
+        uniforms.upload();
+        self.ctx.queue.submit([encoder.finish()]);
+
+        let data = tensor.to_vec_f32_async(&self.ctx).await?;
+        let state = if let Some(slot) = &state_slot {
+            let t = state_bank.get(slot).expect("state slot exists");
+            Some(t.to_vec_f32_async(&self.ctx).await?)
+        } else {
+            None
+        };
+        Ok(CustomWgslOutput {
+            data,
+            shape: out_shape,
+            state,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn run_custom_wgsl_blocking(&self, call: CustomWgslCall<'_>) -> Result<CustomWgslOutput> {
+        pollster::block_on(self.run_custom_wgsl_async(call))
     }
 }

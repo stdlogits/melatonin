@@ -1,7 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::{MelatoninError, Result};
 use crate::tensor::Tensor;
+
+/// Bitmask flag in `HookContext::flags` indicating a cold sequence start
+/// (`phase == Phase::Prefill && pos_offset == 0`, or explicit `cold = true`).
+pub const HOOK_FLAG_COLD: u32 = 1 << 0;
 
 /// Execution phase of a forward pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +21,10 @@ pub enum PhaseFilter {
     Any,
     PrefillOnly,
     DecodeOnly,
-    StepRange { start: usize, end: usize },
+    StepRange {
+        start: usize,
+        end: usize,
+    },
 }
 
 impl PhaseFilter {
@@ -184,6 +191,9 @@ pub enum WriteOp {
         source: String,
         entry_point: String,
         params: Vec<f32>,
+        /// Up to 8 user-defined `u32` uniform scalars passed in `HookContext` (bytes 48..80) so
+        /// shaders can branch or loop around `workgroupBarrier()` in WGSL uniform control flow.
+        uniforms: [u32; 8],
         state_slot: Option<String>,
         workgroups: CustomWorkgroups,
     },
@@ -197,11 +207,18 @@ pub enum HookAction {
         spec: ReadSpec,
         positions: PositionSpec,
         phase: PhaseFilter,
+        /// When `true`, runs in a pre-write pass before any write on the same site even if
+        /// registered (or appended in wire format) after writes. When `false` (default), executes
+        /// in exact registration order.
+        before_writes: bool,
     },
     CacheToGpu {
         slot: String,
         positions: PositionSpec,
         phase: PhaseFilter,
+        /// When `true`, captures the site before any write on the same site even if registered
+        /// after writes. When `false` (default), executes in exact registration order.
+        before_writes: bool,
     },
     Write {
         op: WriteOp,
@@ -226,6 +243,14 @@ impl HookAction {
             | HookAction::Write { phase, .. } => *phase,
         }
     }
+
+    pub fn is_before_writes(&self) -> bool {
+        match self {
+            HookAction::Read { before_writes, .. }
+            | HookAction::CacheToGpu { before_writes, .. } => *before_writes,
+            HookAction::Write { .. } => false,
+        }
+    }
 }
 
 /// One registered action on a site, carrying its deterministic global `id` (`0..num_actions`)
@@ -244,6 +269,9 @@ pub struct SiteAction {
 #[derive(Clone, Default)]
 pub struct HookProgram {
     pub sites: HashMap<String, Vec<SiteAction>>,
+    /// Declared persistent `StateBank` slots `(slot_name -> element_count)` auto-allocated zeroed
+    /// on first use and zeroed in place across `Session::reset`.
+    pub state_slots: BTreeMap<String, usize>,
     next_id: usize,
 }
 
@@ -253,7 +281,20 @@ impl HookProgram {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.next_id == 0
+        self.next_id == 0 && self.state_slots.is_empty()
+    }
+
+    /// Declare a persistent `StateBank` slot of `len` `f32` elements required by this program.
+    ///
+    /// Declared slots are automatically zero-allocated on a `Session` on first use and zeroed in
+    /// place across `Session::reset` without host bookkeeping or GPU buffer reallocation.
+    pub fn declare_state(&mut self, name: impl Into<String>, len: usize) -> &mut Self {
+        self.state_slots.insert(name.into(), len);
+        self
+    }
+
+    pub fn state_slots(&self) -> &BTreeMap<String, usize> {
+        &self.state_slots
     }
 
     /// Total number of registered actions across all sites.
@@ -305,6 +346,7 @@ impl HookProgram {
                 spec: ReadSpec::Full,
                 positions: PositionSpec::All,
                 phase: PhaseFilter::Any,
+                before_writes: false,
             },
         )
     }
@@ -323,6 +365,26 @@ impl HookProgram {
                 spec: ReadSpec::Full,
                 positions,
                 phase,
+                before_writes: false,
+            },
+        )
+    }
+
+    pub fn read_full_before_writes(
+        &mut self,
+        site: impl Into<String>,
+        tag: impl Into<String>,
+        positions: PositionSpec,
+        phase: PhaseFilter,
+    ) -> &mut Self {
+        self.push(
+            site,
+            HookAction::Read {
+                tag: tag.into(),
+                spec: ReadSpec::Full,
+                positions,
+                phase,
+                before_writes: true,
             },
         )
     }
@@ -346,6 +408,31 @@ impl HookProgram {
                 },
                 positions,
                 phase,
+                before_writes: false,
+            },
+        )
+    }
+
+    pub fn read_units_before_writes(
+        &mut self,
+        site: impl Into<String>,
+        tag: impl Into<String>,
+        indices: Vec<u32>,
+        unit_width: u32,
+        positions: PositionSpec,
+        phase: PhaseFilter,
+    ) -> &mut Self {
+        self.push(
+            site,
+            HookAction::Read {
+                tag: tag.into(),
+                spec: ReadSpec::Units {
+                    indices,
+                    unit_width,
+                },
+                positions,
+                phase,
+                before_writes: true,
             },
         )
     }
@@ -363,6 +450,25 @@ impl HookProgram {
                 slot: slot.into(),
                 positions,
                 phase,
+                before_writes: false,
+            },
+        )
+    }
+
+    pub fn cache_to_gpu_before_writes(
+        &mut self,
+        site: impl Into<String>,
+        slot: impl Into<String>,
+        positions: PositionSpec,
+        phase: PhaseFilter,
+    ) -> &mut Self {
+        self.push(
+            site,
+            HookAction::CacheToGpu {
+                slot: slot.into(),
+                positions,
+                phase,
+                before_writes: true,
             },
         )
     }
@@ -402,6 +508,13 @@ pub struct RunContext {
     pub step: usize,
 }
 
+impl RunContext {
+    /// Returns `true` when this forward starts a new sequence (`Prefill` at `pos_offset == 0`).
+    pub fn is_cold(&self) -> bool {
+        self.phase == Phase::Prefill && self.pos_offset == 0
+    }
+}
+
 /// Output of one forward pass.
 pub struct ForwardOutput {
     pub logits: Tensor,
@@ -431,6 +544,10 @@ pub struct PreparedHookProgram {
 impl PreparedHookProgram {
     pub fn program(&self) -> &HookProgram {
         &self.program
+    }
+
+    pub fn state_slots(&self) -> &BTreeMap<String, usize> {
+        &self.program.state_slots
     }
 
     pub fn num_actions(&self) -> usize {

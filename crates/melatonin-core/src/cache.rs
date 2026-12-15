@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::device::GpuContext;
 use crate::error::{MelatoninError, Result};
@@ -110,15 +110,24 @@ pub enum LayerCache {
 
 /// Named GPU-resident buffers persisting across decode steps for stateful hooks
 /// (e.g. drowse gating token `t`'s steering on token `t - 1`'s probe readings without host round trips).
+///
+/// Slots fall into two lifecycles:
+/// - **Declared (persistent) slots** — registered via `HookProgram::declare_state` (or wire
+///   `"state_slots"`) or `StateBank::declare_zeros`. `Session::reset` zeroes them in place
+///   without reallocating their GPU buffers; `Session::clear_state` / `StateBank::clear` drops them.
+/// - **Ad-hoc slots** — created directly via `create_zeros` / `set_f32` without being declared.
+///   `Session::reset` drops them.
 #[derive(Default)]
 pub struct StateBank {
     slots: HashMap<String, Tensor>,
+    persistent: HashSet<String>,
 }
 
 impl StateBank {
     pub fn new() -> Self {
         Self {
             slots: HashMap::new(),
+            persistent: HashSet::new(),
         }
     }
 
@@ -128,6 +137,88 @@ impl StateBank {
         let tensor = Tensor::from_f32_slice(ctx, &format!("state:{name}"), vec![len.max(1)], &data)
             .expect("valid 1d tensor");
         self.slots.insert(name, tensor);
+    }
+
+    /// Declare a persistent zeroed slot that survives `Session::reset` (zeroed in place).
+    ///
+    /// If the slot already exists with the same length, it is zeroed in place without reallocating
+    /// and marked persistent. If it exists with a different length, returns `ShapeMismatch`.
+    pub fn declare_zeros(
+        &mut self,
+        ctx: &GpuContext,
+        name: impl Into<String>,
+        len: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Err(MelatoninError::InvalidHook(
+                "declared state slot length must be >= 1".to_owned(),
+            ));
+        }
+        let name = name.into();
+        if let Some(existing) = self.slots.get(&name) {
+            if existing.numel() != len {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "state slot '{name}' already exists with {} elements, cannot declare length {len}",
+                    existing.numel()
+                )));
+            }
+            self.zero_slot(ctx, &name)?;
+        } else {
+            let data = vec![0.0f32; len];
+            let tensor = Tensor::from_f32_slice(ctx, &format!("state:{name}"), vec![len], &data)?;
+            self.slots.insert(name.clone(), tensor);
+        }
+        self.persistent.insert(name);
+        Ok(())
+    }
+
+    /// Ensure every declared `(name, len)` slot exists on GPU (allocating missing ones zeroed)
+    /// and mark each as persistent so `Session::reset` zeroes them in place without dropping them.
+    /// Existing slots with matching length keep their current contents untouched.
+    pub fn ensure_declared(
+        &mut self,
+        ctx: &GpuContext,
+        declared: &BTreeMap<String, usize>,
+    ) -> Result<()> {
+        for (name, &len) in declared {
+            if len == 0 {
+                return Err(MelatoninError::InvalidHook(format!(
+                    "declared state slot '{name}' length must be >= 1"
+                )));
+            }
+            if let Some(existing) = self.slots.get(name) {
+                if existing.numel() != len {
+                    return Err(MelatoninError::ShapeMismatch(format!(
+                        "state slot '{name}' has {} elements, but program declares length {len}",
+                        existing.numel()
+                    )));
+                }
+            } else {
+                let data = vec![0.0f32; len];
+                let tensor =
+                    Tensor::from_f32_slice(ctx, &format!("state:{name}"), vec![len], &data)?;
+                self.slots.insert(name.clone(), tensor);
+            }
+            self.persistent.insert(name.clone());
+        }
+        Ok(())
+    }
+
+    /// Drop ad-hoc (non-declared) slots and zero all declared (persistent) slots in place
+    /// without reallocating their GPU buffers.
+    pub fn reset_declared(&mut self, ctx: &GpuContext) {
+        self.slots.retain(|k, _| self.persistent.contains(k));
+        for tensor in self.slots.values() {
+            let byte_len = tensor.byte_size() as usize;
+            if byte_len > 0 {
+                let zeros = vec![0u8; byte_len];
+                ctx.queue.write_buffer(tensor.buffer(), 0, &zeros);
+            }
+        }
+    }
+
+    pub fn is_persistent(&self, name: &str) -> bool {
+        self.persistent.contains(name)
     }
 
     pub fn set_f32(
@@ -144,9 +235,10 @@ impl StateBank {
 
     /// Overwrite an existing state slot in place without reallocating its GPU buffer.
     pub fn write_f32(&self, ctx: &GpuContext, name: &str, data: &[f32]) -> Result<()> {
-        let tensor = self.slots.get(name).ok_or_else(|| {
-            MelatoninError::InvalidHook(format!("state slot '{name}' not found"))
-        })?;
+        let tensor = self
+            .slots
+            .get(name)
+            .ok_or_else(|| MelatoninError::InvalidHook(format!("state slot '{name}' not found")))?;
         if tensor.numel() != data.len() {
             return Err(MelatoninError::ShapeMismatch(format!(
                 "state slot '{name}' has {} elements, got {}",
@@ -163,9 +255,10 @@ impl StateBank {
 
     /// Zero an existing state slot in place without reallocating its GPU buffer.
     pub fn zero_slot(&self, ctx: &GpuContext, name: &str) -> Result<()> {
-        let tensor = self.slots.get(name).ok_or_else(|| {
-            MelatoninError::InvalidHook(format!("state slot '{name}' not found"))
-        })?;
+        let tensor = self
+            .slots
+            .get(name)
+            .ok_or_else(|| MelatoninError::InvalidHook(format!("state slot '{name}' not found")))?;
         let byte_len = tensor.byte_size() as usize;
         if byte_len > 0 {
             let zeros = vec![0u8; byte_len];
@@ -201,8 +294,10 @@ impl StateBank {
         self.slots.is_empty()
     }
 
+    /// Drop every state slot (both ad-hoc and declared/persistent).
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.persistent.clear();
     }
 }
 
@@ -231,6 +326,11 @@ impl Session {
         }
     }
 
+    /// Reset sequence position, decode step, recurrent caches, and `StateBank`.
+    ///
+    /// Declared (persistent) state slots survive reset and are zeroed in place without
+    /// reallocating GPU buffers; ad-hoc slots are dropped. Call `clear_state` to drop
+    /// every slot including declared ones.
     pub fn reset(&mut self, ctx: &GpuContext) {
         self.pos = 0;
         self.step = 0;
@@ -239,7 +339,31 @@ impl Session {
                 rc.zero(ctx);
             }
         }
+        self.state_bank.reset_declared(ctx);
+    }
+
+    /// Explicitly drop all `StateBank` slots (including declared/persistent ones).
+    pub fn clear_state(&mut self) {
         self.state_bank.clear();
+    }
+
+    /// Declare a persistent zeroed `StateBank` slot that survives `Session::reset` (zeroed in place).
+    pub fn declare_state(
+        &mut self,
+        ctx: &GpuContext,
+        name: impl Into<String>,
+        len: usize,
+    ) -> Result<()> {
+        self.state_bank.declare_zeros(ctx, name, len)
+    }
+
+    /// Ensure all declared `(name, len)` state slots exist on GPU and are marked persistent.
+    pub fn ensure_state_slots(
+        &mut self,
+        ctx: &GpuContext,
+        declared: &BTreeMap<String, usize>,
+    ) -> Result<()> {
+        self.state_bank.ensure_declared(ctx, declared)
     }
 
     /// Overwrite an existing `StateBank` slot in place without reallocating its GPU buffer.

@@ -4,10 +4,10 @@ use crate::device::UniformArena;
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders_b::{
-    MOE_COMBINE_WGSL, MOE_DENSE_ACT_SYNC_WGSL, MOE_EXPERT_ACT_WGSL, MOE_EXPERT_DOWN_WGSL,
-    MOE_EXPERT_NORM_WGSL, MOE_EXPERT_RESCALE_WGSL, MOE_ROUTER_TOPK_WGSL,
+    MOE_COMBINE_WGSL, MOE_DENSE_ACT_SCATTER_POS_WGSL, MOE_DENSE_ACT_SYNC_WGSL, MOE_EXPERT_ACT_WGSL,
+    MOE_EXPERT_DOWN_WGSL, MOE_EXPERT_NORM_WGSL, MOE_EXPERT_RESCALE_WGSL, MOE_ROUTER_TOPK_WGSL,
 };
-use crate::ops::{dispatch_2d, dispatch_rows, Ops};
+use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Tensor};
 
 #[repr(C)]
@@ -80,6 +80,19 @@ struct DenseActSyncUniforms {
     _pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DenseActScatterPosUniforms {
+    batch: u32,
+    seq_len: u32,
+    n_pos: u32,
+    single_pos: u32,
+    num_experts: u32,
+    top_k: u32,
+    inter_dim: u32,
+    shared_dim: u32,
+}
+
 impl Ops {
     /// Softmax + top-k routing over `router_logits [B, T, E]` -> `(weights [B, T, top_k], indices [B, T, top_k] u32)`.
     #[allow(clippy::too_many_arguments)]
@@ -129,32 +142,35 @@ impl Ops {
         let scale_buf = expert_scale
             .map(|t| t.buffer())
             .unwrap_or(&self.ctx.dummy_storage);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("moe-router-topk"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: router_logits.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: scale_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: weights.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: indices.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("moe-router-topk"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: router_logits.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: scale_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: weights.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: indices.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let (wx, wy) = dispatch_2d(batch * seq_len, 64);
         if wx > 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -218,36 +234,39 @@ impl Ops {
             _pad2: 0,
         };
         let (uc, uo) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("moe-expert-act"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: gate_up.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: top_indices.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: top_weights.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("moe-expert-act"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: gate_up.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: top_indices.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: top_weights.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         if wg_x > 0 && wg_y > 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("moe-expert-act"),
@@ -304,32 +323,35 @@ impl Ops {
             _pad2: 0,
         };
         let (uc, uo) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("moe-expert-down"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: active_act.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: down_proj.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: top_indices.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("moe-expert-down"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: active_act.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: down_proj.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: top_indices.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         if wg_x > 0 && wg_y > 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("moe-expert-down"),
@@ -377,28 +399,31 @@ impl Ops {
             d_model: d_model as u32,
         };
         let (uc, uo) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("moe-expert-norm"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: expert_out.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: top_indices.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("moe-expert-norm"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: expert_out.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: top_indices.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let (wx, wy) = dispatch_2d(batch * seq_len * num_experts, 64);
         if wx > 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -446,32 +471,35 @@ impl Ops {
             d_model: d_model as u32,
         };
         let (uc, uo) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("moe-expert-rescale"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: expert_out.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: top_indices.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: old_norm.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: new_norm.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("moe-expert-rescale"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: expert_out.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: top_indices.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: old_norm.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: new_norm.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let (wx, wy) = dispatch_2d(batch * seq_len * top_k * d_model, 256);
         if wx > 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -518,28 +546,31 @@ impl Ops {
         let sh_buf = shared_out
             .map(|t| t.buffer())
             .unwrap_or(&self.ctx.dummy_storage);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("moe-combine"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: expert_out.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: sh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("moe-combine"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: expert_out.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: sh_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let (wx, wy) = dispatch_2d(batch * seq_len * d_model, 256);
         if wx > 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -599,32 +630,35 @@ impl Ops {
         let sh_buf = shared_act
             .map(|t| t.buffer())
             .unwrap_or(&self.ctx.dummy_storage);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("moe-dense-act-sync"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: dense_act.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: active_act.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: sh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: top_indices.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("moe-dense-act-sync"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: dense_act.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: active_act.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: sh_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: top_indices.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let (wx, wy) = dispatch_2d(batch * seq_len * width, 256);
         if wx > 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -636,5 +670,118 @@ impl Ops {
             pass.dispatch_workgroups(wx, wy, 1);
         }
         Ok(())
+    }
+
+    /// Materialize only the selected positions `sel_pos` of MoE `mlp.act` into a compact dense
+    /// tensor `[B, sel_pos.len(), E*I + I_sh]` for read-only hooks (e.g. `Last` in prefill).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_dense_act_scatter_positions(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        active_act: &Tensor,
+        shared_act: Option<&Tensor>,
+        top_indices: &Tensor,
+        num_experts: usize,
+        sel_pos: &[u32],
+    ) -> Result<Tensor> {
+        let s = active_act.shape();
+        let (batch, seq_len, top_k, inter_dim) = (s[0], s[1], s[2], s[3]);
+        let shared_dim = shared_act.map(|t| t.shape()[2]).unwrap_or(0);
+        let width = num_experts * inter_dim + shared_dim;
+        let n_pos = sel_pos.len();
+        let dense_act =
+            self.alloc_tensor("moe-dense-act-pos", vec![batch, n_pos, width], DType::F32);
+        if n_pos == 0 {
+            return Ok(dense_act);
+        }
+
+        let pos_tensor = if n_pos > 1 {
+            Some(Tensor::from_u32_slice(
+                &self.ctx,
+                "moe-dense-act-sel-pos",
+                vec![n_pos],
+                sel_pos,
+            )?)
+        } else {
+            None
+        };
+        let pos_buf = pos_tensor
+            .as_ref()
+            .map(|t| t.buffer())
+            .unwrap_or(&self.ctx.dummy_storage);
+        let sh_buf = shared_act
+            .map(|t| t.buffer())
+            .unwrap_or(&self.ctx.dummy_storage);
+
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, false),
+            bgl_storage(2, true),
+            bgl_storage(3, true),
+            bgl_storage(4, true),
+            bgl_storage(5, true),
+        ];
+        let cached = self.kernels.get_or_compile_with_layout(
+            "moe-dense-act-scatter-pos",
+            MOE_DENSE_ACT_SCATTER_POS_WGSL,
+            "main",
+            &entries,
+        );
+        let u = DenseActScatterPosUniforms {
+            batch: batch as u32,
+            seq_len: seq_len as u32,
+            n_pos: n_pos as u32,
+            single_pos: sel_pos[0],
+            num_experts: num_experts as u32,
+            top_k: top_k as u32,
+            inter_dim: inter_dim as u32,
+            shared_dim: shared_dim as u32,
+        };
+        let (uc, uo) = uniforms.push(&u);
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("moe-dense-act-scatter-pos"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: dense_act.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: active_act.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: sh_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: top_indices.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: pos_buf.as_entire_binding(),
+                    },
+                ],
+            });
+        let (wx, wy) = dispatch_2d(batch * n_pos * width, 256);
+        if wx > 0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("moe-dense-act-scatter-pos"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&cached.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+        Ok(dense_act)
     }
 }

@@ -7,10 +7,10 @@ use crate::device::GpuContext;
 use crate::error::{MelatoninError, Result};
 use crate::hooks::{ForwardOutput, HookProgram, Phase, PreparedHookProgram, RunContext};
 use crate::model::ModelInfo;
+use crate::ops::Ops;
 use crate::ops::hook_ops::HookRunner;
 use crate::ops::norm::RmsNormMode;
 use crate::ops::rope::build_default_inv_freq;
-use crate::ops::Ops;
 use crate::site::{SiteDescriptor, SiteKind};
 use crate::tensor::{Matrix, Tensor, WeightDtype};
 use crate::weights::WeightSource;
@@ -150,11 +150,7 @@ fn load_vec(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> Result<T
     Tensor::from_f32_slice(ctx, name, shape, &data)
 }
 
-fn load_opt_vec(
-    ctx: &GpuContext,
-    source: &dyn WeightSource,
-    name: &str,
-) -> Result<Option<Tensor>> {
+fn load_opt_vec(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> Result<Option<Tensor>> {
     if source.contains(name) {
         Ok(Some(load_vec(ctx, source, name)?))
     } else {
@@ -422,9 +418,17 @@ impl Qwen3Model {
             Some(s) => s,
             None => ephemeral_session.as_mut().unwrap(),
         };
+        let declared_slots = prepared
+            .map(|p| p.state_slots())
+            .unwrap_or_else(|| hooks.state_slots());
+        active_session.ensure_state_slots(&self.ops.ctx, declared_slots)?;
 
-        let token_tensor =
-            Tensor::from_u32_slice(&self.ops.ctx, "input-ids", vec![batch_size, seq_len], input_ids)?;
+        let token_tensor = Tensor::from_u32_slice(
+            &self.ops.ctx,
+            "input-ids",
+            vec![batch_size, seq_len],
+            input_ids,
+        )?;
 
         let mut runner = if let Some(prep) = prepared {
             HookRunner::with_prepared(&self.ops, prep, run_ctx, None)
@@ -438,14 +442,24 @@ impl Qwen3Model {
         // `active_session.pos` / `step`.
         let (logits, pending_reads, gpu_cache, payload_uploads) = {
             let mut local_runner = if let Some(prep) = prepared {
-                HookRunner::with_prepared(&self.ops, prep, run_ctx, Some(&active_session.state_bank))
+                HookRunner::with_prepared(
+                    &self.ops,
+                    prep,
+                    run_ctx,
+                    Some(&active_session.state_bank),
+                )
             } else {
                 HookRunner::new(&self.ops, hooks, run_ctx, Some(&active_session.state_bank))
             };
 
-            let mut x = self
-                .ops
-                .embed(encoder, uniforms, &token_tensor, &self.embed_tokens, batch_size, seq_len)?;
+            let mut x = self.ops.embed(
+                encoder,
+                uniforms,
+                &token_tensor,
+                &self.embed_tokens,
+                batch_size,
+                seq_len,
+            )?;
             local_runner.visit("embed", &x, encoder, uniforms)?;
 
             let eps = self.config.rms_norm_eps;
@@ -469,7 +483,13 @@ impl Qwen3Model {
 
                 let q_proj = self
                     .ops
-                    .linear(encoder, uniforms, &ln1, &layer.q_proj, layer.q_bias.as_ref())?
+                    .linear(
+                        encoder,
+                        uniforms,
+                        &ln1,
+                        &layer.q_proj,
+                        layer.q_bias.as_ref(),
+                    )?
                     .reshape(vec![batch_size, seq_len, n_heads, head_dim])?;
                 let q = self.ops.rms_norm(
                     encoder,
@@ -484,7 +504,13 @@ impl Qwen3Model {
 
                 let k_proj = self
                     .ops
-                    .linear(encoder, uniforms, &ln1, &layer.k_proj, layer.k_bias.as_ref())?
+                    .linear(
+                        encoder,
+                        uniforms,
+                        &ln1,
+                        &layer.k_proj,
+                        layer.k_bias.as_ref(),
+                    )?
                     .reshape(vec![batch_size, seq_len, n_kv_heads, head_dim])?;
                 let k = self.ops.rms_norm(
                     encoder,
@@ -499,7 +525,13 @@ impl Qwen3Model {
 
                 let v = self
                     .ops
-                    .linear(encoder, uniforms, &ln1, &layer.v_proj, layer.v_bias.as_ref())?
+                    .linear(
+                        encoder,
+                        uniforms,
+                        &ln1,
+                        &layer.v_proj,
+                        layer.v_bias.as_ref(),
+                    )?
                     .reshape(vec![batch_size, seq_len, n_kv_heads, head_dim])?;
                 drop(ln1);
                 local_runner.visit(&format!("blocks.{l}.attn.v"), &v, encoder, uniforms)?;
@@ -528,9 +560,9 @@ impl Qwen3Model {
                 drop(k);
                 local_runner.visit(&format!("blocks.{l}.attn.k_rot"), &k_rot, encoder, uniforms)?;
 
-                let kv = active_session
-                    .kv_layer(l)
-                    .ok_or_else(|| MelatoninError::Config(format!("missing KV cache for layer {l}")))?;
+                let kv = active_session.kv_layer(l).ok_or_else(|| {
+                    MelatoninError::Config(format!("missing KV cache for layer {l}"))
+                })?;
                 self.ops
                     .kv_cache_update(encoder, uniforms, &k_rot, &v, kv, pos_offset)?;
                 drop(k_rot);
@@ -554,11 +586,16 @@ impl Qwen3Model {
                 drop(pattern);
                 local_runner.visit(&format!("blocks.{l}.attn.z"), &z, encoder, uniforms)?;
 
-                let attn_out = self
-                    .ops
-                    .linear(encoder, uniforms, &z, &layer.o_proj, layer.o_bias.as_ref())?;
+                let attn_out =
+                    self.ops
+                        .linear(encoder, uniforms, &z, &layer.o_proj, layer.o_bias.as_ref())?;
                 drop(z);
-                local_runner.visit(&format!("blocks.{l}.attn.out"), &attn_out, encoder, uniforms)?;
+                local_runner.visit(
+                    &format!("blocks.{l}.attn.out"),
+                    &attn_out,
+                    encoder,
+                    uniforms,
+                )?;
 
                 let resid_mid = self.ops.add(encoder, uniforms, &x, &attn_out)?;
                 drop(x);
@@ -730,7 +767,9 @@ impl Qwen3Model {
         hooks: &HookProgram,
     ) -> Result<Vec<u32>> {
         if prompt_ids.is_empty() {
-            return Err(MelatoninError::ShapeMismatch("prompt_ids cannot be empty".into()));
+            return Err(MelatoninError::ShapeMismatch(
+                "prompt_ids cannot be empty".into(),
+            ));
         }
         if max_new_tokens == 0 {
             return Ok(Vec::new());
@@ -762,7 +801,10 @@ impl Qwen3Model {
                 &mut uniforms,
             )?;
             let argmax_t = self.ops.argmax_last(&mut encoder, &mut uniforms, &logits)?;
-            let staging = self.ops.ctx.create_staging_read_buffer("argmax-readback", 4);
+            let staging = self
+                .ops
+                .ctx
+                .create_staging_read_buffer("argmax-readback", 4);
             encoder.copy_buffer_to_buffer(argmax_t.buffer(), 0, &staging, 0, 4);
 
             uniforms.upload();
