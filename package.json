@@ -1,6 +1,6 @@
 {
   "name": "@stdlogits/melatonin",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "WebGPU interpretability engine for open-weight language models",
   "license": "MIT",
   "private": true,

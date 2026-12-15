@@ -168,6 +168,8 @@ topu_ref = m3.top_units(acts0, scale_pos=scales, top_k=8)
 attn_ref = m3.attn_rows(q3_tokens, layer=1, heads=[1, 3], positions=[0, 5])
 emb_ref = m3.embed_rows([3, 19, 44])
 nw_ref = m3.neuron_weights(0, [2, 5])
+nwd_vecs = np.linspace(-1.0, 1.0, 2 * m3.info["hidden_size"]).astype(np.float32)
+nwd_ref = m3.neuron_write_dots(0, nwd_vecs, [5, 2, 0, 63])
 samp_ref = m3.sample_next(q3_tokens, temperature=0.8, top_k=16, top_p=0.9, seed=42, return_top_k=6)
 
 # v0.3.1 M1 standalone custom WGSL reference (reducer + uniforms + cold + positions + state)
@@ -303,6 +305,8 @@ print(json.dumps({
     "q3_attn_rows": np.asarray(attn_ref).ravel().tolist(),
     "q3_embed_rows": np.asarray(emb_ref).ravel().tolist(),
     "q3_nw_down": np.asarray(nw_ref["down"]).ravel().tolist(),
+    "q3_nwd_vecs": nwd_vecs.tolist(),
+    "q3_nwd": np.asarray(nwd_ref).ravel().tolist(),
     "q3_samp_tok": int(samp_ref["token_id"]),
     "q3_samp_ent": float(samp_ref["entropy"]),
     "q3_samp_top_probs": list(samp_ref["top_probs"]),
@@ -482,7 +486,7 @@ async function main() {
 
     await page.goto(url);
     const res = await page.evaluate(
-      async ({ baseUrl, q3Tokens, q35Tokens, tokText, tokWord, tokSpacedWord, v2WireJson, v2WireBufs, v2Foot, v3WireJson, v3WireBufs, v31Wgsl, v31In, v31LensMats }) => {
+      async ({ baseUrl, q3Tokens, q35Tokens, tokText, tokWord, tokSpacedWord, v2WireJson, v2WireBufs, v2Foot, v3WireJson, v3WireBufs, v31Wgsl, v31In, v31LensMats, nwdVecs }) => {
         const mod = await import(`${baseUrl}/dist/index.js`);
         const ctx = await mod.initMelatonin(`${baseUrl}/dist/wasm/melatonin_wasm_bg.wasm`);
 
@@ -568,6 +572,7 @@ async function main() {
         const attnOut = await m3.attnRows(q3Tokens, 1, { heads: [1, 3], positions: [0, 5] });
         const embOut = await m3.embedRows([3, 19, 44]);
         const nwOut = await m3.neuronWeights(0, [2, 5]);
+        const nwdOut = await m3.neuronWriteDots(0, new Float32Array(nwdVecs), [5, 2, 0, 63]);
         const sampOut = await m3.sampleNext(q3Tokens, {
           temperature: 0.8,
           topK: 16,
@@ -925,6 +930,7 @@ async function main() {
           q3AttnRows: Array.from(attnOut.data),
           q3EmbedRows: Array.from(embOut),
           q3NwDown: Array.from(nwOut.down),
+          q3Nwd: Array.from(nwdOut),
           q3SampTok: sampOut.tokenId,
           q3SampEnt: sampOut.entropy,
           q3SampTopProbs: Array.from(sampOut.topProbs),
@@ -969,6 +975,7 @@ async function main() {
         v3WireBufs: ref.q3_v3_wire_bufs,
         v31Wgsl: ref.v31_wgsl,
         v31In: ref.v31_in,
+        nwdVecs: ref.q3_nwd_vecs,
         v31LensMats: ref.v31_lens_mats,
       },
     );
@@ -991,6 +998,7 @@ async function main() {
       ["qwen3_tiny f32 C2 attnRows", maxAbs(res.q3AttnRows, ref.q3_attn_rows), cosSim(res.q3AttnRows, ref.q3_attn_rows), 1e-6],
       ["qwen3_tiny f32 C2 embedRows", maxAbs(res.q3EmbedRows, ref.q3_embed_rows), cosSim(res.q3EmbedRows, ref.q3_embed_rows), 1e-6],
       ["qwen3_tiny f32 C2 neuronWeights.down", maxAbs(res.q3NwDown, ref.q3_nw_down), cosSim(res.q3NwDown, ref.q3_nw_down), 1e-6],
+      ["qwen3_tiny f32 v0.5.2 neuronWriteDots", maxAbs(res.q3Nwd, ref.q3_nwd), cosSim(res.q3Nwd, ref.q3_nwd), 1e-5],
       ["qwen3_tiny f32 C2 sampleNext probs", maxAbs(res.q3SampTopProbs, ref.q3_samp_top_probs), cosSim(res.q3SampTopProbs, ref.q3_samp_top_probs), 1e-6],
       ["v0.3.1 M1 runCustomWgsl data vs native", maxAbs(res.v31CustomData, ref.v31_out), cosSim(res.v31CustomData, ref.v31_out), 1e-5],
       ["v0.3.1 M2 logits='last' vs full", maxAbs(res.v31LastLogits, res.q3Logits.slice(-res.v31LastLogits.length)), cosSim(res.v31LastLogits, res.q3Logits.slice(-res.v31LastLogits.length)), 1e-5],

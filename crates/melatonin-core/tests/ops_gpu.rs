@@ -3398,3 +3398,250 @@ fn test_v05_encoder_only_sae_and_max_act() {
     assert_eq!(tk_full.ids, tk_only.ids);
     assert_eq!(tk_full.acts, tk_only.acts);
 }
+
+/// Host `f64` dots of `vectors [m, rows]` with gathered columns `cols [n, rows]` → `[m, n]`.
+fn host_col_dots(vectors: &[f32], cols: &[f32], rows: usize) -> Vec<f64> {
+    let (m, n) = (vectors.len() / rows, cols.len() / rows);
+    let mut out = vec![0.0f64; m * n];
+    for r in 0..m {
+        for j in 0..n {
+            out[r * n + j] = (0..rows)
+                .map(|k| vectors[r * rows + k] as f64 * cols[j * rows + k] as f64)
+                .sum();
+        }
+    }
+    out
+}
+
+/// `got` against `want` within f32 accumulation error: `tol · Σ_k |v_k w_k|` scaled by the
+/// largest magnitude, so the bound does not depend on cancellation in one dot.
+fn assert_dots_close(label: &str, got: &[f32], want: &[f64], tol: f64) {
+    assert_eq!(got.len(), want.len(), "{label}: length");
+    let scale = want.iter().fold(1.0f64, |a, &b| a.max(b.abs()));
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert!(
+            ((g as f64) - w).abs() <= tol * scale,
+            "{label}: dot {i} = {g}, host {w}"
+        );
+    }
+}
+
+#[test]
+fn test_v052_matrix_col_dots_match_gathered_columns() {
+    use melatonin_core::tensor::MatrixChunk;
+    use melatonin_core::{WeightDtype, dequantize_q4_f32_cpu};
+    use std::sync::Arc;
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let ops = Ops::new(ctx.clone());
+
+    // q4f32_1 weight [77, 96] (3 groups of 32), single and split at row 32, beside its exact f32
+    // dequantization (single and split at row 50) and a packed f16 copy.
+    let (n, k) = (77usize, 96usize);
+    let (k_words, k_groups) = (k / 8, k / 32);
+    let q_words: Vec<u32> = (0..n * k_words)
+        .map(|i| {
+            (0..8).fold(0u32, |w, nib| {
+                w | ((((i * 13 + nib * 7 + 3) % 16) as u32) << (nib * 4))
+            })
+        })
+        .collect();
+    let q_scales: Vec<f32> = (0..n * k_groups)
+        .map(|i| 0.01 + ((i * 19 + 5) % 23) as f32 * 0.005)
+        .collect();
+    let w_f32 = dequantize_q4_f32_cpu(n, k, &q_words, &q_scales).unwrap();
+    let shard = |m: &Matrix, row_start: usize| MatrixChunk {
+        buffer: Arc::clone(&m.chunks[0].buffer),
+        scales: m.chunks[0].scales.clone(),
+        row_start,
+        rows: m.rows,
+        cols: m.cols,
+    };
+    let split = |dtype, a: Matrix, b: Matrix| Matrix {
+        rows: a.rows + b.rows,
+        cols: a.cols,
+        dtype,
+        chunks: vec![shard(&a, 0), shard(&b, a.rows)],
+    };
+    let q4 = Matrix::from_q4_f32(&ctx, "cd-q4", n, k, &q_words, &q_scales).unwrap();
+    let q4_split = split(
+        WeightDtype::Q4F32,
+        Matrix::from_q4_f32(
+            &ctx,
+            "cd-q4a",
+            32,
+            k,
+            &q_words[..32 * k_words],
+            &q_scales[..32 * k_groups],
+        )
+        .unwrap(),
+        Matrix::from_q4_f32(
+            &ctx,
+            "cd-q4b",
+            n - 32,
+            k,
+            &q_words[32 * k_words..],
+            &q_scales[32 * k_groups..],
+        )
+        .unwrap(),
+    );
+    let f32_split = split(
+        WeightDtype::F32,
+        Matrix::from_f32(&ctx, "cd-f32a", 50, k, &w_f32[..50 * k]).unwrap(),
+        Matrix::from_f32(&ctx, "cd-f32b", n - 50, k, &w_f32[50 * k..]).unwrap(),
+    );
+    let f16 = Matrix::from_f32_as_f16(&ctx, "cd-f16", n, k, &w_f32).unwrap();
+    // Odd width (19) for the packed f16 pairs.
+    let w_odd: Vec<f32> = (0..n * 19)
+        .map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.0613)
+        .collect();
+    let f16_odd = Matrix::from_f32_as_f16(&ctx, "cd-f16-odd", n, 19, &w_odd).unwrap();
+
+    let vectors: Vec<f32> = (0..3 * n)
+        .map(|i| ((i * 17 + 5) % 31) as f32 * 0.07 - 1.0)
+        .collect();
+    let sparse = [95u32, 0, 7, 8, 31, 32, 63, 95, 40];
+    let every: Vec<u32> = (0..k as u32).collect();
+    for (label, matrix) in [
+        ("q4", &q4),
+        ("q4 split", &q4_split),
+        ("f32 split", &f32_split),
+        ("f16", &f16),
+    ] {
+        for ids in [&sparse[..], &every[..]] {
+            for m in [1usize, 3] {
+                let v = &vectors[..m * n];
+                let cols = pollster::block_on(ops.gather_matrix_cols_async(matrix, ids)).unwrap();
+                let got = pollster::block_on(ops.matrix_col_dots_async(matrix, v, ids)).unwrap();
+                let want = host_col_dots(v, &cols, n);
+                assert_dots_close(&format!("{label} m={m} n={}", ids.len()), &got, &want, 1e-6);
+            }
+        }
+    }
+    let odd_ids = [18u32, 0, 1, 17];
+    let cols = pollster::block_on(ops.gather_matrix_cols_async(&f16_odd, &odd_ids)).unwrap();
+    let got = pollster::block_on(ops.matrix_col_dots_async(&f16_odd, &vectors, &odd_ids)).unwrap();
+    assert_dots_close("f16 odd", &got, &host_col_dots(&vectors, &cols, n), 1e-6);
+
+    // Empty requests and refusals.
+    assert!(
+        pollster::block_on(ops.matrix_col_dots_async(&q4, &vectors[..n], &[]))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pollster::block_on(ops.matrix_col_dots_async(&q4, &vectors[..n], &[96])).is_err());
+    assert!(pollster::block_on(ops.matrix_col_dots_async(&q4, &vectors[..n - 1], &[0])).is_err());
+}
+
+#[test]
+fn test_v052_neuron_write_dots_match_neuron_weights() {
+    use melatonin_core::{LoadedModel, PreloadedWeightSource, WeightDtype};
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+
+    // Dense gated MLP (qwen3, d = 32, 64 neurons).
+    let d = 32usize;
+    let model = LoadedModel::load(ctx.clone(), &build_tiny_qwen3_source(64, d, 64, 2)).unwrap();
+    let vectors: Vec<f32> = (0..2 * d)
+        .map(|i| ((i * 7 + 3) % 13) as f32 * 0.1 - 0.6)
+        .collect();
+    let ids = [63u32, 0, 1, 31, 32, 5, 5];
+    for layer in 0..2 {
+        let down = model.neuron_weights_blocking(layer, &ids).unwrap().down;
+        let got = model
+            .neuron_write_dots_blocking(layer, &vectors, &ids)
+            .unwrap();
+        assert_dots_close(
+            &format!("qwen3 layer {layer}"),
+            &got,
+            &host_col_dots(&vectors, &down, d),
+            1e-6,
+        );
+    }
+    assert!(
+        model
+            .neuron_write_dots_blocking(0, &vectors, &[64])
+            .is_err()
+    );
+    assert!(model.neuron_write_dots_blocking(2, &vectors, &[0]).is_err());
+
+    // Routed MoE neurons `e·I + i` (qwen3_moe, 4 experts of width 32): columns of the stacked
+    // `[E, D, I]` down projection.
+    let (vocab, num_experts, moe_i) = (64usize, 4usize, 32usize);
+    let cfg = format!(
+        r#"{{
+            "model_type": "qwen3_moe", "vocab_size": {vocab}, "hidden_size": {d},
+            "intermediate_size": {moe_i}, "moe_intermediate_size": {moe_i},
+            "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 2,
+            "head_dim": 16, "num_experts": {num_experts}, "num_experts_per_tok": 2,
+            "decoder_sparse_step": 1, "norm_topk_prob": true, "tie_word_embeddings": true,
+            "max_position_embeddings": 128
+        }}"#
+    );
+    let mut src = PreloadedWeightSource::new(cfg, WeightDtype::F32);
+    let fill = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i.wrapping_mul(31) + seed) % 23) as f32 - 11.0) * 0.02)
+            .collect()
+    };
+    let lp = "model.layers.0";
+    src.insert_f32(
+        "model.embed_tokens.weight".into(),
+        vec![vocab, d],
+        fill(vocab * d, 1),
+    );
+    src.insert_f32("model.norm.weight".into(), vec![d], vec![1.0; d]);
+    for norm in ["input_layernorm", "post_attention_layernorm"] {
+        src.insert_f32(format!("{lp}.{norm}.weight"), vec![d], vec![1.0; d]);
+    }
+    for (name, rows, cols, seed) in [
+        ("q_proj", 32, d, 3),
+        ("k_proj", 32, d, 5),
+        ("v_proj", 32, d, 7),
+        ("o_proj", d, 32, 11),
+    ] {
+        src.insert_f32(
+            format!("{lp}.self_attn.{name}.weight"),
+            vec![rows, cols],
+            fill(rows * cols, seed),
+        );
+    }
+    for norm in ["q_norm", "k_norm"] {
+        src.insert_f32(
+            format!("{lp}.self_attn.{norm}.weight"),
+            vec![16],
+            vec![1.0; 16],
+        );
+    }
+    src.insert_f32(
+        format!("{lp}.mlp.gate.weight"),
+        vec![num_experts, d],
+        fill(num_experts * d, 13),
+    );
+    src.insert_f32(
+        format!("{lp}.mlp.experts.gate_up_proj"),
+        vec![num_experts, 2 * moe_i, d],
+        fill(num_experts * 2 * moe_i * d, 17),
+    );
+    src.insert_f32(
+        format!("{lp}.mlp.experts.down_proj"),
+        vec![num_experts, d, moe_i],
+        fill(num_experts * d * moe_i, 29),
+    );
+    let moe = LoadedModel::load(ctx.clone(), &src).expect("load MoE");
+    let moe_ids = [0u32, 31, 32, 2 * 32 + 7, 3 * 32 + 31, 31];
+    let down = moe.neuron_weights_blocking(0, &moe_ids).unwrap().down;
+    let got = moe
+        .neuron_write_dots_blocking(0, &vectors, &moe_ids)
+        .unwrap();
+    assert_dots_close(
+        "qwen3_moe routed",
+        &got,
+        &host_col_dots(&vectors, &down, d),
+        1e-6,
+    );
+    assert!(
+        moe.neuron_write_dots_blocking(0, &vectors, &[(num_experts * moe_i) as u32])
+            .is_err()
+    );
+}

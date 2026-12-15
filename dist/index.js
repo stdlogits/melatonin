@@ -1077,6 +1077,17 @@ export class MelatoninModel {
         const ids = neuronIds instanceof Uint32Array ? neuronIds : Uint32Array.from(neuronIds);
         return (await this.inner.neuron_weights(layer, ids));
     }
+    /**
+     * Dots of `vectors` (`[m, hidden_size]`, row-major) with the write vectors of `neuronIds` at
+     * `layer` (columns of `down_proj`), on the GPU without reading the weights back: `[m, n]`,
+     * row `r` holding `vectors[r] · down_proj[:, neuronIds[j]]`. Equal to a product over
+     * `neuronWeights(layer, neuronIds).down` to f32 rounding, at a fraction of the cost.
+     */
+    async neuronWriteDots(layer, vectors, neuronIds) {
+        const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
+        const ids = neuronIds instanceof Uint32Array ? neuronIds : Uint32Array.from(neuronIds);
+        return wrapGpuCall(this.ctx, () => this.inner.neuron_write_dots(layer, v, ids));
+    }
     async headWeights(layer, headIds) {
         const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
         return (await this.inner.head_weights(layer, ids));

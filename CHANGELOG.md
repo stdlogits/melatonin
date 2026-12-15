@@ -2,6 +2,13 @@
 
 All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin-wasm`, and `@stdlogits/melatonin`) are documented in this file.
 
+## [0.5.2] - 2026-12-15
+
+### Added
+- **Neuron write dots on the GPU (`neuron_write_dots` / `model.neuronWriteDots`).** `vectors [m, d] · down_proj[:, ids]` for selected MLP neurons at one layer, computed where the weight lives: no weight is read back, and the result is one `[m, n]` readback. It covers dense gated and ungated MLPs and MoE layers (routed neuron `e·I + i` from the stacked `[E, D, I]` projection, then the shared expert's), over f32, packed f16 and MLC `q4f32_1` weights, row-sharded or not. Its values equal a host product over `neuron_weights(..).down` to f32 rounding (`ops::interp::matrix_col_dots_async` is the same op on any `Matrix`).
+  - drowse.ai's token anatomy computes each neuron's contribution `act_n · (g ⊙ γ) · W_down[:, n]` over every neuron of every layer. Through `neuronWeights` that meant gathering gate, up and down for all 10,240 neurons of each of Gemma 3 4B's 34 layers, reading them back and uploading `down` again for the product. On an RTX 4090 (headless Chromium, Vulkan) that stage took 17.0 s of a 30.5 s anatomy. Through `neuronWriteDots` it takes 0.14 s, and the anatomy 13.5 s. The contributions match the old path to within 2.5e-6 of each layer's largest, and every layer ranks its neurons the same way.
+  - The kernel (`MATRIX_COL_DOTS_WGSL`) gives each workgroup 32 ids for one vector, splits the rows into 8 slices per id and sums them in workgroup memory, so a warp reads 32 neighbouring columns of a row at a time. Each row shard of the weight accumulates into a cleared output in the same submission.
+
 ## [0.5.1] - 2026-12-15
 
 ### Fixed

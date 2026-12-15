@@ -623,6 +623,13 @@ export declare class MelatoninModel {
     embedRows(tokenIds: number[] | Uint32Array): Promise<Float32Array>;
     unembedRows(tokenIds: number[] | Uint32Array): Promise<Float32Array>;
     neuronWeights(layer: number, neuronIds: number[] | Uint32Array): Promise<NeuronWeights>;
+    /**
+     * Dots of `vectors` (`[m, hidden_size]`, row-major) with the write vectors of `neuronIds` at
+     * `layer` (columns of `down_proj`), on the GPU without reading the weights back: `[m, n]`,
+     * row `r` holding `vectors[r] · down_proj[:, neuronIds[j]]`. Equal to a product over
+     * `neuronWeights(layer, neuronIds).down` to f32 rounding, at a fraction of the cost.
+     */
+    neuronWriteDots(layer: number, vectors: Float32Array | number[], neuronIds: number[] | Uint32Array): Promise<Float32Array>;
     headWeights(layer: number, headIds: number[] | Uint32Array): Promise<HeadWeights>;
     sampleNext(tokens: number[] | Uint32Array, opts?: SampleOptions): Promise<SampleResult>;
     /**

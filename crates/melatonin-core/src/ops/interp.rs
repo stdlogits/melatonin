@@ -15,9 +15,9 @@ use crate::ops::shaders_c::{
     BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, LENS_AGG_BLOCK_TOPK_WGSL, LENS_AGG_GATHER_PROBS_WGSL,
     LENS_MATVEC_ROW_WGSL, LENS_MERGE_TOPK_WGSL, LENS_ROW_LSE_WGSL, LOGITS_RADIX_HIST_WGSL,
     LOGITS_SPARSE_ADJUST_WGSL, LOGITS_THRESHOLD_GATHER_WGSL, LOGITS_TIE_BLOCK_COUNT_WGSL,
-    MATRIX_GATHER_COLS_Q4F32_WGSL, MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_Q4F32_WGSL,
-    MATRIX_GATHER_ROWS_WGSL, SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL,
-    VOCAB_GATHER_COLS_WGSL,
+    MATRIX_COL_DOTS_WGSL, MATRIX_GATHER_COLS_Q4F32_WGSL, MATRIX_GATHER_COLS_WGSL,
+    MATRIX_GATHER_ROWS_Q4F32_WGSL, MATRIX_GATHER_ROWS_WGSL, SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL,
+    VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
 };
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Matrix, StagingArena, Tensor, WeightDtype};
@@ -182,6 +182,53 @@ struct MatrixGatherColsUniforms {
     _pad0: u32,
     _pad1: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MatrixColDotsUniforms {
+    n_ids: u32,
+    cols: u32,
+    span: u32,
+    row_start: u32,
+    chunk_rows: u32,
+    dtype: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+/// A weight `[rows, cols]` resident on the GPU, as `col_segment_dots_async` reads it: its element
+/// type, its width and its row shards (`buffer`, q4 `scales`, first row, row count).
+pub(crate) struct DotWeight<'a> {
+    pub dtype: WeightDtype,
+    pub cols: usize,
+    pub shards: Vec<(&'a wgpu::Buffer, Option<&'a wgpu::Buffer>, usize, usize)>,
+}
+
+impl<'a> DotWeight<'a> {
+    pub fn of_matrix(m: &'a Matrix) -> Self {
+        Self {
+            dtype: m.dtype,
+            cols: m.cols,
+            shards: m
+                .chunks
+                .iter()
+                .map(|c| (&*c.buffer, c.scales.as_deref(), c.row_start, c.rows))
+                .collect(),
+        }
+    }
+
+    /// An f32 tensor read as one shard of `[rows, cols]`.
+    pub fn of_f32_tensor(t: &'a Tensor, rows: usize, cols: usize) -> Self {
+        Self {
+            dtype: WeightDtype::F32,
+            cols,
+            shards: vec![(t.buffer(), None, 0, rows)],
+        }
+    }
+}
+
+/// The row base `col_segment_dots_async` reads as "this id is not in this weight".
+pub(crate) const DOT_SKIP: u32 = u32::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -2566,6 +2613,182 @@ impl Ops {
         let rows = self.ctx.read_staging_f32_async(&staging, out.numel()).await;
         ids_t.destroy_transient();
         rows
+    }
+
+    /// Dots of vectors with selected columns of a resident GPU `Matrix` `[rows, cols]`, computed
+    /// on the GPU without reading the weight back: `vectors [m, rows]` → `[m, col_ids.len()]`,
+    /// `out[r, j] = Σ_k vectors[r, k] · W[k, col_ids[j]]` (the dequantized weight for f16 and q4).
+    pub async fn matrix_col_dots_async(
+        &self,
+        matrix: &Matrix,
+        vectors: &[f32],
+        col_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        for &c in col_ids {
+            if (c as usize) >= matrix.cols {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "col index {c} out of range for matrix with {} cols",
+                    matrix.cols
+                )));
+            }
+        }
+        let ids: Vec<u32> = col_ids.iter().flat_map(|&c| [c, 0]).collect();
+        self.col_segment_dots_async(
+            &[(DotWeight::of_matrix(matrix), ids)],
+            vectors,
+            matrix.rows,
+            col_ids.len(),
+        )
+        .await
+    }
+
+    /// Dots of `vectors [m, span]` with column segments of one or more weights, summed in one
+    /// submission into `[m, n_ids]`. Each part pairs a weight with `[n_ids, 2]` (column, row base)
+    /// entries: id `j` reads `W[base + k, col]` for `k < span`, and a base of `DOT_SKIP` leaves the
+    /// id to another part. Every id must be read by exactly one part.
+    pub(crate) async fn col_segment_dots_async(
+        &self,
+        parts: &[(DotWeight<'_>, Vec<u32>)],
+        vectors: &[f32],
+        span: usize,
+        n_ids: usize,
+    ) -> Result<Vec<f32>> {
+        if span == 0 || !vectors.len().is_multiple_of(span) {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "dot vectors hold {} values, not a whole number of rows of {span}",
+                vectors.len()
+            )));
+        }
+        let m = vectors.len() / span;
+        if m == 0 || n_ids == 0 {
+            return Ok(Vec::new());
+        }
+        let id_groups = n_ids.div_ceil(32);
+        if m > 65535 || id_groups > 65535 {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "column dots take at most 65535 vectors and {} ids, got {m} and {n_ids}",
+                65535 * 32
+            )));
+        }
+        for (w, ids) in parts {
+            if ids.len() != 2 * n_ids {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "column dot ids hold {} entries, expected {}",
+                    ids.len(),
+                    2 * n_ids
+                )));
+            }
+            if w.dtype == WeightDtype::Q4F32
+                && (w.cols % 32 != 0 || w.shards.iter().any(|s| s.1.is_none()))
+            {
+                return Err(MelatoninError::WeightLoad(
+                    "Q4F32 column dots need 32-aligned columns and a scales buffer per shard"
+                        .into(),
+                ));
+            }
+        }
+
+        let vec_t = Tensor::from_f32_slice(&self.ctx, "mcd-vecs", vec![m, span], vectors)?;
+        let id_ts = parts
+            .iter()
+            .map(|(_, ids)| Tensor::from_u32_slice(&self.ctx, "mcd-ids", vec![n_ids, 2], ids))
+            .collect::<Result<Vec<_>>>()?;
+        let out = self.alloc_tensor("mcd-out", vec![m, n_ids], DType::F32);
+
+        let mut uniforms = self.new_uniform_arena();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("matrix-col-dots"),
+            });
+        enc.clear_buffer(out.buffer(), 0, Some(out.byte_size()));
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, true),
+            bgl_storage(4, true),
+            bgl_storage(5, false),
+        ];
+        let cached = self.kernels.get_or_compile_with_layout(
+            "matrix-col-dots",
+            MATRIX_COL_DOTS_WGSL,
+            "main",
+            &entries,
+        );
+        for ((w, _), ids_t) in parts.iter().zip(&id_ts) {
+            let dtype = match w.dtype {
+                WeightDtype::F32 => 0,
+                WeightDtype::F16 => 1,
+                WeightDtype::Q4F32 => 2,
+            };
+            for &(buffer, scales, row_start, rows) in &w.shards {
+                let u = MatrixColDotsUniforms {
+                    n_ids: n_ids as u32,
+                    cols: w.cols as u32,
+                    span: span as u32,
+                    row_start: row_start as u32,
+                    chunk_rows: rows as u32,
+                    dtype,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let (uc, uo) = uniforms.push(&u);
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("matrix-col-dots"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ids_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: vec_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: scales
+                                    .unwrap_or(&self.ctx.dummy_storage)
+                                    .as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: out.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut pass = self.begin_pass(&mut enc, "matrix-col-dots");
+                pass.set_pipeline(&cached.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(id_groups as u32, m as u32, 1);
+            }
+        }
+
+        let staging = self
+            .ctx
+            .create_staging_read_buffer("mcd-stg", out.byte_size());
+        enc.copy_buffer_to_buffer(out.buffer(), 0, &staging, 0, out.byte_size());
+        uniforms.upload();
+        self.ctx.queue.submit([enc.finish()]);
+        let dots = self.ctx.read_staging_f32_async(&staging, out.numel()).await;
+        vec_t.destroy_transient();
+        for t in id_ts {
+            t.destroy_transient();
+        }
+        dots
     }
 
     /// GPU-accelerated sampling from the last position of `logits [1, T, V]` (or `[1, V]`):

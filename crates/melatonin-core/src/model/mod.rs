@@ -18,8 +18,9 @@ use crate::hooks::{
 };
 use crate::ops::Ops;
 use crate::ops::interp::{
-    FootprintReadResult, LensReadResult, MultiLayerLensReadResult, SaeTopKResult, SaeWeights,
-    SampleParams, SampleResult, TopKLogitsOptions, TopKLogitsResult, TopUnitsResult,
+    DOT_SKIP, DotWeight, FootprintReadResult, LensReadResult, MultiLayerLensReadResult,
+    SaeTopKResult, SaeWeights, SampleParams, SampleResult, TopKLogitsOptions, TopKLogitsResult,
+    TopUnitsResult,
 };
 use crate::site::SiteDescriptor;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1467,6 +1468,74 @@ impl LoadedModel {
         }
     }
 
+    /// Dots of `vectors [m, d_model]` with the write vectors of selected MLP neurons at `layer`
+    /// (columns of `down_proj` / `out_proj`), computed on the GPU without reading the weights back:
+    /// `[m, neuron_ids.len()]`, `out[r, j] = vectors[r] · down_proj[:, neuron_ids[j]]`. The values
+    /// match a host product over `neuron_weights_async(..).down` to f32 rounding.
+    pub async fn neuron_write_dots_async(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        neuron_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        let d_model = self.info().hidden_size;
+        let ops = self.ops();
+        let down = match self {
+            LoadedModel::Qwen3(m) => m.layer_mlp_matrices(layer)?.2,
+            LoadedModel::Decoder(m) => {
+                let blk = m.blocks.get(layer).ok_or_else(|| {
+                    MelatoninError::ShapeMismatch(format!(
+                        "layer {layer} out of range (num_layers={})",
+                        m.blocks.len()
+                    ))
+                })?;
+                match &blk.mlp {
+                    decoder::MlpLayer::DenseGated { down_proj, .. } => down_proj,
+                    decoder::MlpLayer::DenseUngated { out_proj, .. } => out_proj,
+                    decoder::MlpLayer::SparseMoe(moe) => {
+                        // Routed neuron `e·I + i` is column `i` of rows `e·D..(e+1)·D` of the
+                        // stacked `[E·D, I]` down projection; the shared expert's come after.
+                        let total_routed = moe.num_experts * moe.inter_dim;
+                        let sh_dim = moe.shared_expert.as_ref().map_or(0, |s| s.inter_dim);
+                        let mut routed = Vec::with_capacity(2 * neuron_ids.len());
+                        let mut shared = Vec::with_capacity(2 * neuron_ids.len());
+                        for &nid in neuron_ids {
+                            let idx = nid as usize;
+                            if idx < total_routed {
+                                let (e, i) = (idx / moe.inter_dim, idx % moe.inter_dim);
+                                routed.extend([i as u32, (e * d_model) as u32]);
+                                shared.extend([0, DOT_SKIP]);
+                            } else if idx < total_routed + sh_dim {
+                                routed.extend([0, DOT_SKIP]);
+                                shared.extend([(idx - total_routed) as u32, 0]);
+                            } else {
+                                return Err(MelatoninError::ShapeMismatch(format!(
+                                    "MoE neuron id {nid} out of range (total={})",
+                                    total_routed + sh_dim
+                                )));
+                            }
+                        }
+                        let mut parts = vec![(
+                            DotWeight::of_f32_tensor(
+                                &moe.down_proj,
+                                moe.num_experts * d_model,
+                                moe.inter_dim,
+                            ),
+                            routed,
+                        )];
+                        if let Some(sh) = &moe.shared_expert {
+                            parts.push((DotWeight::of_matrix(&sh.down_proj), shared));
+                        }
+                        return ops
+                            .col_segment_dots_async(&parts, vectors, d_model, neuron_ids.len())
+                            .await;
+                    }
+                }
+            }
+        };
+        ops.matrix_col_dots_async(down, vectors, neuron_ids).await
+    }
+
     /// Read static Q/K/V/O weight slices for selected softmax attention heads at `layer`.
     pub async fn head_weights_async(&self, layer: usize, head_ids: &[u32]) -> Result<HeadWeights> {
         let d_model = self.info().hidden_size;
@@ -1665,6 +1734,16 @@ impl LoadedModel {
         neuron_ids: &[u32],
     ) -> Result<NeuronWeights> {
         pollster::block_on(self.neuron_weights_async(layer, neuron_ids))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn neuron_write_dots_blocking(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        neuron_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        pollster::block_on(self.neuron_write_dots_async(layer, vectors, neuron_ids))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

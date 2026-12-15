@@ -555,6 +555,81 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Dots of `m` vectors with selected column segments of one row shard of a weight (f32, packed
+/// f16 or MLC `q4f32_1`), accumulated into `out [m, n_ids]`: for id `j` with column `c` and row
+/// base `b`, `out[r, j] += Σ_k vecs[r, k] · W[b + k, c]` over the `k < span` whose row `b + k`
+/// lies in this shard. A row base of `0xFFFFFFFF` skips the id (it belongs to another weight).
+/// Each workgroup covers 32 ids for one vector: 8 row slices per id, summed in workgroup memory,
+/// so a warp reads 32 neighbouring columns of one row at a time.
+pub const MATRIX_COL_DOTS_WGSL: &str = r#"
+struct Uniforms {
+    n_ids: u32,
+    cols: u32,
+    span: u32,
+    row_start: u32,
+    chunk_rows: u32,
+    dtype: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> ids: array<u32>;
+@group(0) @binding(2) var<storage, read> vecs: array<f32>;
+@group(0) @binding(3) var<storage, read> weight_u32: array<u32>;
+@group(0) @binding(4) var<storage, read> scales: array<f32>;
+@group(0) @binding(5) var<storage, read_write> out: array<f32>;
+
+const SLICES: u32 = 8u;
+var<workgroup> partial: array<f32, 256>;
+
+fn weight_at(lr: u32, c: u32) -> f32 {
+    if (u.dtype == 1u) {
+        let pair = unpack2x16float(weight_u32[lr * ((u.cols + 1u) / 2u) + (c >> 1u)]);
+        return select(pair.x, pair.y, (c & 1u) != 0u);
+    }
+    if (u.dtype == 2u) {
+        let word = weight_u32[lr * (u.cols >> 3u) + (c >> 3u)];
+        let nib = (word >> ((c & 7u) * 4u)) & 15u;
+        return (f32(nib) - 7.0) * scales[lr * (u.cols >> 5u) + (c >> 5u)];
+    }
+    return bitcast<f32>(weight_u32[lr * u.cols + c]);
+}
+
+@compute @workgroup_size(32, 8, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let j = wg.x * 32u + lid.x;
+    let r = wg.y;
+    var acc = 0.0;
+    var live = false;
+    if (j < u.n_ids) {
+        let c = ids[2u * j];
+        let base = ids[2u * j + 1u];
+        if (base != 0xffffffffu && c < u.cols) {
+            live = true;
+            let lo = max(base, u.row_start);
+            let hi = min(base + u.span, u.row_start + u.chunk_rows);
+            let v0 = r * u.span;
+            for (var g = lo + lid.y; g < hi; g = g + SLICES) {
+                acc = acc + vecs[v0 + (g - base)] * weight_at(g - u.row_start, c);
+            }
+        }
+    }
+    partial[lid.y * 32u + lid.x] = acc;
+    workgroupBarrier();
+    if (lid.y == 0u && live) {
+        var s = 0.0;
+        for (var y = 0u; y < SLICES; y = y + 1u) {
+            s = s + partial[y * 32u + lid.x];
+        }
+        out[r * u.n_ids + j] = out[r * u.n_ids + j] + s;
+    }
+}
+"#;
+
 /// Sparse in-place logit adjustment for exact device-side top-K sampling:
 /// - `mode == 0`: presence/frequency penalties (`logits[id] -= frequency * f32(count) + presence`
 ///   for entries with `count > 0`, where `aux[i]` holds the `u32` count).

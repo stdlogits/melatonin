@@ -1590,6 +1590,22 @@ impl WasmModel {
         Ok(Float32Array::from(data.as_slice()))
     }
 
+    /// Dots of `vectors [m, hidden_size]` with the write vectors of `neuron_ids` at `layer`
+    /// (columns of `down_proj`), computed on the GPU: `[m, neuron_ids.len()]`.
+    pub async fn neuron_write_dots(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        neuron_ids: &[u32],
+    ) -> Result<Float32Array, JsValue> {
+        let data = self
+            .model
+            .neuron_write_dots_async(layer, vectors, neuron_ids)
+            .await
+            .map_err(js_err)?;
+        Ok(Float32Array::from(data.as_slice()))
+    }
+
     pub async fn neuron_weights(
         &self,
         layer: usize,

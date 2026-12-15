@@ -1743,6 +1743,23 @@ impl PyModel {
         Ok(dict)
     }
 
+    fn neuron_write_dots<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        vectors: &Bound<'py, PyAny>,
+        neuron_ids: Vec<u32>,
+    ) -> PyResult<Py<PyArrayDyn<f32>>> {
+        let (_, vectors) = extract_f32_array(vectors)?;
+        let d_model = self.inner.info().hidden_size;
+        let m = vectors.len() / d_model.max(1);
+        let dots = self
+            .inner
+            .neuron_write_dots_blocking(layer, &vectors, &neuron_ids)
+            .map_err(to_py_err)?;
+        vec_to_numpy(py, &[m, neuron_ids.len()], dots)
+    }
+
     fn head_weights<'py>(
         &self,
         py: Python<'py>,

@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from safetensors import safe_open
 from transformers import AutoModelForCausalLM
 
 import melatonin
@@ -388,6 +389,52 @@ def test_static_weight_reads_parity():
     assert _max_abs(nw_moe["up"][1], gu_w[1, I + 3]) == 0.0
     assert _max_abs(nw_moe["down"][1], dn_w[1, :, 3]) == 0.0
     print("\n[C2 static_weight_reads] bit-exact (0.0) across qwen3(f32+f16), qwen3_5, gpt2, pythia, qwen3_moe")
+
+
+def test_neuron_write_dots_parity():
+    """`neuron_write_dots` against HF's down projections and against `neuron_weights`: dense
+    f32 and packed f16 (qwen3), routed and shared MoE neurons (qwen3_5_moe)."""
+    rng = np.random.default_rng(0)
+
+    ckpt = FIXTURES / "qwen3_tiny"
+    hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
+    sd = hf.state_dict()
+    for wdtype in ["f32", "f16"]:
+        lm = melatonin.Model.load(str(ckpt), weight_dtype=wdtype)
+        d = lm.info["hidden_size"]
+        n_ids = [31, 0, 7, 7, 16]
+        vectors = rng.standard_normal((3, d)).astype(np.float32)
+        dots = lm.neuron_write_dots(0, vectors, n_ids)
+        assert dots.shape == (3, len(n_ids))
+        down = sd["model.layers.0.mlp.down_proj.weight"]
+        if wdtype == "f16":
+            down = down.to(torch.float16).to(torch.float32)
+        ref = vectors.astype(np.float64) @ down.numpy().astype(np.float64)[:, n_ids]
+        assert _max_abs(dots, ref) < 1e-5 * max(1.0, np.abs(ref).max())
+        via_weights = vectors.astype(np.float64) @ lm.neuron_weights(0, n_ids)["down"].T.astype(np.float64)
+        assert _max_abs(dots, via_weights) < 1e-5 * max(1.0, np.abs(ref).max())
+
+    # Routed neuron `e·I + i` is column `i` of expert `e`'s down projection; the shared expert's
+    # neurons follow the routed ones.
+    ckpt_moe = FIXTURES / "qwen3_5_moe_tiny"
+    lm_moe = melatonin.Model.load(str(ckpt_moe))
+    d = lm_moe.info["hidden_size"]
+    with safe_open(str(ckpt_moe / "model.safetensors"), "np") as f:
+        p = "model.layers.0.mlp"
+        routed = [f.get_tensor(f"{p}.experts.{e}.down_proj.weight") for e in range(6)]
+        shared = f.get_tensor(f"{p}.shared_expert.down_proj.weight")
+    columns = np.concatenate([*routed, shared], axis=1).astype(np.float64)  # [D, 6·32 + 48]
+    total = columns.shape[1]
+    n_ids = [0, 31, 32, 5 * 32 + 3, total - 48, total - 1, 40]
+    vectors = rng.standard_normal((2, d)).astype(np.float32)
+    dots = lm_moe.neuron_write_dots(0, vectors, n_ids)
+    ref = vectors.astype(np.float64) @ columns[:, n_ids]
+    assert _max_abs(dots, ref) < 1e-5 * max(1.0, np.abs(ref).max())
+    via_weights = vectors.astype(np.float64) @ lm_moe.neuron_weights(0, n_ids)["down"].T.astype(np.float64)
+    assert _max_abs(dots, via_weights) < 1e-5 * max(1.0, np.abs(ref).max())
+    with pytest.raises(Exception):
+        lm_moe.neuron_write_dots(0, vectors, [total])
+    print("\n[C2 neuron_write_dots] qwen3 f32/f16 and qwen3_5_moe routed+shared vs HF and neuron_weights")
 
 
 def test_gpu_sampling_parity():
