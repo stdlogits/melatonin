@@ -38,10 +38,11 @@ jobs:
       - run: cargo check -p melatonin-wasm --target wasm32-unknown-unknown
 
   # The committed dist/ (wasm, JS glue, .d.ts, NOTICE) must equal a fresh build,
-  # byte for byte: build_wasm.sh remaps host paths, so a Linux build reproduces
-  # one made on macOS.
+  # byte for byte. build_wasm.sh remaps host paths, but rustc mixes the host
+  # triple into crate hashes, which reorder the wasm and rename wasm-bindgen's
+  # glue: dist/ is built on arm64 macOS, so it is checked there.
   dist:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

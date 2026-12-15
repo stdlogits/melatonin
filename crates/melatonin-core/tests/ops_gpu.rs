@@ -130,14 +130,20 @@ struct HookContext {
 @group(0) @binding(2) var<storage, read> params: array<f32>;
 @group(0) @binding(3) var<storage, read_write> state: array<f32>;
 
+// Every invocation reads state[0] before invocation 0 updates it: the storage
+// barrier orders the reads before the write within the one workgroup this
+// 12-element site dispatches (without it, a GPU that runs invocations in order,
+// such as lavapipe, lets later ones read the updated value).
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
+    let gate = state[0];
+    storageBarrier();
     if (idx < ctx.batch * ctx.seq_len * ctx.dim) {
-        site_data[idx] += params[0] * state[0];
+        site_data[idx] += params[0] * gate;
     }
     if (idx == 0u) {
-        state[0] = state[0] + 5.0;
+        state[0] = gate + 5.0;
     }
 }
 "#;
