@@ -264,6 +264,16 @@ def test_mlc_q4_gemma3_1b_parity():
     )
 
 
+def test_mlc_q4_gemma3_1b_pt_parity():
+    _verify_model_parity(
+        "stdlogits/drowse-web-gemma3-1b-pt",
+        add_bos=True,
+        prompts=PROMPTS_MULTI,
+        head_layer=0,
+        check_ops=True,
+    )
+
+
 def test_mlc_q4_qwen35_2b_base_parity():
     _verify_model_parity(
         "stdlogits/drowse-web-qwen35-2b-base",
