@@ -12,6 +12,7 @@ from melatonin_native import (
     Sae,
     Session,
     run_custom_wgsl,
+    top_k,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "ForwardOutput",
     "GpuTensor",
     "run_custom_wgsl",
+    "top_k",
 ]

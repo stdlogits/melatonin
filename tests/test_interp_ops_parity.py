@@ -1186,3 +1186,206 @@ def test_v031_session_truncate_dense_sliding_and_refuse_recurrent():
     s35.truncate(0)
     assert s35.pos == 0 and s35.step == 0
     print("\n[v0.3.1 Session.truncate] dense & sliding-window KV exact (0.0 diff); DeltaNet refused cleanly")
+
+
+def test_v042_norm_weights_hf_parity():
+    """Verify norm_sites() and norm_weights(site) against HF norm modules on tiny Gemma3/GPT2/Pythia,
+    real google/gemma-3-270m (f16), and real stdlogits/drowse-web-gemma3-1b (q4 MLC pre-offset)."""
+    import importlib.util
+    import sys
+
+    from _parity_helpers import find_hf_snapshot
+
+    # 1. Tiny Gemma 3 (ZeroCentered RMSNorm: effective gain = 1 + hf.weight)
+    g3_dir = FIXTURES / "gemma3_tiny"
+    g3_hf = AutoModelForCausalLM.from_pretrained(g3_dir, dtype=torch.float32).eval()
+    g3_m = melatonin.Model.load(str(g3_dir))
+    g3_sites = set(g3_m.norm_sites())
+    assert {
+        "blocks.0.ln1",
+        "blocks.0.attn.post_norm",
+        "blocks.0.ln2",
+        "blocks.0.mlp.post_norm",
+        "blocks.0.attn.q_norm",
+        "blocks.0.attn.k_norm",
+        "norm_final",
+    }.issubset(g3_sites)
+
+    def _check_gemma_norms(mel_model, hf_model, sample_layers, *, pre_offset: bool, tol=1e-6):
+        rng_n = np.random.default_rng(77)
+        layers = hf_model.model.layers
+        for l in sample_layers:
+            blk = layers[l]
+            checks = [
+                (f"blocks.{l}.ln1", blk.input_layernorm),
+                (f"blocks.{l}.input_layernorm", blk.input_layernorm),
+                (f"blocks.{l}.ln1.out", blk.input_layernorm),
+                (f"blocks.{l}.attn.post_norm", blk.post_attention_layernorm),
+                (f"blocks.{l}.post_attention_layernorm", blk.post_attention_layernorm),
+                (f"blocks.{l}.ln2", blk.pre_feedforward_layernorm),
+                (f"blocks.{l}.pre_feedforward_layernorm", blk.pre_feedforward_layernorm),
+                (f"blocks.{l}.mlp.post_norm", blk.post_feedforward_layernorm),
+                (f"blocks.{l}.post_feedforward_layernorm", blk.post_feedforward_layernorm),
+                (f"blocks.{l}.attn.q_norm", blk.self_attn.q_norm),
+                (f"blocks.{l}.attn.k_norm", blk.self_attn.k_norm),
+            ]
+            for site, mod in checks:
+                nw = mel_model.norm_weights(site)
+                assert nw["kind"] == "rms_norm"
+                assert nw["bias"] is None
+                raw_w = mod.weight.detach().cpu().float().numpy()
+                expected = raw_w if pre_offset else (1.0 + raw_w)
+                diff = _max_abs(nw["weight"], expected)
+                assert diff <= tol, f"{site} diff={diff} > {tol}"
+                # Also verify nw["weight"] reproduces mod(x) directly
+                x = torch.from_numpy(rng_n.standard_normal((2, len(expected))).astype(np.float32))
+                with torch.no_grad():
+                    y_ref = mod(x).float().numpy()
+                x_np = x.numpy()
+                inv_rms = 1.0 / np.sqrt(np.mean(x_np * x_np, axis=-1, keepdims=True) + nw["eps"])
+                y_got = x_np * inv_rms * nw["weight"]
+                assert np.allclose(y_got, y_ref, rtol=1e-5, atol=1e-5), f"{site} forward check failed"
+        nw_f = mel_model.norm_weights("norm_final")
+        raw_f = hf_model.model.norm.weight.detach().cpu().float().numpy()
+        exp_f = raw_f if pre_offset else (1.0 + raw_f)
+        assert _max_abs(nw_f["weight"], exp_f) <= tol
+
+    _check_gemma_norms(g3_m, g3_hf, [0, len(g3_hf.model.layers) - 1], pre_offset=False, tol=0.0)
+    del g3_m, g3_hf
+
+    # 2. GPT-2 & Pythia (LayerNorm with weight + bias, no post_attention residual norm)
+    for repo_id, fallback_name in (
+        ("openai-community/gpt2", "real_gpt2"),
+        ("EleutherAI/pythia-70m", "real_pythia_70m"),
+    ):
+        cdir = find_hf_snapshot(repo_id) or (FIXTURES / fallback_name)
+        if not cdir.exists():
+            continue
+        hf = AutoModelForCausalLM.from_pretrained(
+            cdir, dtype=torch.float32, local_files_only=True
+        ).eval()
+        lm = melatonin.Model.load(str(cdir))
+        assert "blocks.0.attn.post_norm" not in lm.norm_sites()
+        with pytest.raises(RuntimeError):
+            lm.norm_weights("blocks.0.attn.post_norm")
+        if "gpt2" in fallback_name:
+            blk0 = hf.transformer.h[0]
+            pairs = [
+                ("blocks.0.ln1", blk0.ln_1),
+                ("blocks.0.ln2", blk0.ln_2),
+                ("norm_final", hf.transformer.ln_f),
+            ]
+        else:
+            blk0 = hf.gpt_neox.layers[0]
+            pairs = [
+                ("blocks.0.ln1", blk0.input_layernorm),
+                ("blocks.0.ln2", blk0.post_attention_layernorm),
+                ("norm_final", hf.gpt_neox.final_layer_norm),
+            ]
+        for site, mod in pairs:
+            nw = lm.norm_weights(site)
+            assert nw["kind"] == "layer_norm"
+            assert nw["bias"] is not None
+            assert _max_abs(nw["weight"], mod.weight.detach().cpu().float().numpy()) == 0.0
+            assert _max_abs(nw["bias"], mod.bias.detach().cpu().float().numpy()) == 0.0
+        del lm, hf
+
+    # 3. Real google/gemma-3-270m (f16 safetensors, ZeroCentered 1 + w)
+    g270_snap = find_hf_snapshot("google/gemma-3-270m")
+    if g270_snap is not None:
+        g270_hf = AutoModelForCausalLM.from_pretrained(
+            g270_snap, dtype=torch.float32, local_files_only=True
+        ).eval()
+        g270_m = melatonin.Model.load(str(g270_snap), weight_dtype="f16")
+        n_l = len(g270_hf.model.layers)
+        _check_gemma_norms(g270_m, g270_hf, [0, n_l // 2, n_l - 1], pre_offset=False, tol=0.0)
+        del g270_m, g270_hf
+
+    # 4. Real stdlogits/drowse-web-gemma3-1b (q4 MLC pre-offset norms)
+    g1b_snap = find_hf_snapshot("stdlogits/drowse-web-gemma3-1b")
+    oracle_path = Path.home() / "Work" / "drowse.ai" / "browser-runtime" / "mlc_q4_torch.py"
+    if (
+        g1b_snap is not None
+        and (g1b_snap / "tensor-cache.json").exists()
+        and any(g1b_snap.glob("params_shard_*.bin"))
+        and oracle_path.exists()
+    ):
+        spec = importlib.util.spec_from_file_location("mlc_q4_torch", oracle_path)
+        assert spec is not None and spec.loader is not None
+        oracle_mod = importlib.util.module_from_spec(spec)
+        sys.modules["mlc_q4_torch"] = oracle_mod
+        spec.loader.exec_module(oracle_mod)
+        g1b_hf = oracle_mod.build_transformers_model(g1b_snap, device="cpu").eval()
+        g1b_m = melatonin.Model.load(str(g1b_snap))
+        n_l = len(g1b_hf.model.layers)
+        _check_gemma_norms(g1b_m, g1b_hf, [0, n_l // 2, n_l - 1], pre_offset=True, tol=0.0)
+        del g1b_m, g1b_hf
+
+    print("\n[v0.4.2 norm_weights] Gemma3 (tiny + 270m f16 + 1b q4 MLC) & GPT2/Pythia LayerNorm exact")
+
+
+def test_v042_top_k_and_forward_top_k_parity():
+    """Verify exact device-side top_k (k=1024 on 262k vocab, ties, extremes, bias+penalties)
+    and model.forward_top_k against host sorting."""
+    rng = np.random.default_rng(4242)
+
+    def _host_topk(row: np.ndarray, k: int, bias=None, penalties=None):
+        adj = row.astype(np.float32).copy()
+        if penalties is not None:
+            pres = np.float32(penalties.get("presence", 0.0))
+            freq = np.float32(penalties.get("frequency", 0.0))
+            if pres != 0.0 or freq != 0.0:
+                for tid, cnt in (penalties.get("counts") or {}).items():
+                    if cnt > 0:
+                        adj[int(tid)] = np.float32(adj[int(tid)] - (freq * np.float32(cnt) + pres))
+        if bias is not None:
+            for tid, val in bias.items():
+                adj[int(tid)] = np.float32(adj[int(tid)] + np.float32(val))
+        # Exact IEEE-754 order with -0.0 == +0.0 and lower-id tie breaking
+        raw_u = adj.view(np.uint32)
+        canon = np.where((raw_u & np.uint32(0x7FFFFFFF)) == 0, np.uint32(0), raw_u)
+        ordered = np.where(
+            (canon & np.uint32(0x80000000)) != 0,
+            ~canon,
+            canon ^ np.uint32(0x80000000),
+        )
+        # Lexsort: primary key -ordered (descending), secondary key id (ascending)
+        ids = np.arange(len(adj), dtype=np.uint32)
+        order = np.lexsort((ids, np.uint32(0xFFFFFFFF) - ordered))[:k]
+        return order.astype(np.uint32), adj[order]
+
+    # 1. Random 262,144 vocab with k=1024, sparse bias + presence/frequency penalties
+    row = (rng.standard_normal(262_144) * 5.0).astype(np.float32)
+    row[1000:1300] = np.float32(15.5)  # deliberate ties
+    bias = {7: 18.0, 262_140: 22.0, 1000: -4.0, 50_000: 16.0}
+    penalties = {"presence": 0.6, "frequency": 0.25, "counts": {7: 4, 262_140: 1, 1000: 2, 99: 0}}
+    got = melatonin.top_k(row, 1024, bias=bias, penalties=penalties)
+    exp_ids, exp_logits = _host_topk(row, 1024, bias=bias, penalties=penalties)
+    assert np.array_equal(got["ids"], exp_ids)
+    assert np.array_equal(got["logits"].view(np.uint32), exp_logits.view(np.uint32))
+
+    # 2. All-equal 262k row mixing -0.0 and +0.0 -> lowest 1024 ids
+    zeros = np.where(np.arange(262_144) % 2 == 0, np.float32(0.0), np.float32(-0.0))
+    got_z = melatonin.top_k(zeros, 1024)
+    assert np.array_equal(got_z["ids"], np.arange(1024, dtype=np.uint32))
+
+    # 3. Model.forward_top_k matches forward(logits="last") + host sort bit-for-bit
+    lm = melatonin.Model.load(str(FIXTURES / "qwen3_tiny"))
+    tokens = [3, 9, 15, 27]
+    hp = melatonin.HookProgram()
+    hp.read("blocks.0.resid_post", tag="r0")
+    prep = lm.prepare_hooks(hp)
+
+    sess_ref = lm.new_session(32)
+    out_ref = lm.forward(tokens, session=sess_ref, hooks=prep, logits="last")
+    last_row = np.asarray(out_ref.logits)[0, 0]
+
+    sess_tk = lm.new_session(32)
+    f_bias = {2: 3.5, 19: -2.0}
+    f_pen = {"presence": 0.5, "frequency": 0.2, "counts": {2: 2, 5: 3}}
+    tk = lm.forward_top_k(tokens, 64, session=sess_tk, hooks=prep, bias=f_bias, penalties=f_pen)
+    exp_f_ids, exp_f_logits = _host_topk(last_row, 64, bias=f_bias, penalties=f_pen)
+    assert np.array_equal(tk["ids"], exp_f_ids)
+    assert np.array_equal(tk["logits"].view(np.uint32), exp_f_logits.view(np.uint32))
+    assert _max_abs(tk["reads"]["r0"], out_ref.reads["r0"]) == 0.0
+    print("\n[v0.4.2 top_k] 262k k=1024 + ties + bias/penalties + forward_top_k exact (bit-for-bit)")

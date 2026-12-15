@@ -3,9 +3,9 @@ use std::sync::{Arc, OnceLock};
 
 use melatonin_core::{
     CustomWgslCall, CustomWorkgroups, GpuContext, HOOK_FLAG_COLD, HOOK_PROGRAM_WIRE_VERSION,
-    HookProgram, LensMatrix, LoadedModel, LogitsMode, Ops, PatchSource, Phase, PhaseFilter,
-    PositionSpec, PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, WeightDtype,
-    WriteOp, decode_hook_program_wire, encode_hook_program_wire,
+    HookProgram, LensMatrix, LoadedModel, LogitPenalties, LogitsMode, Ops, PatchSource, Phase,
+    PhaseFilter, PositionSpec, PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor,
+    TopKLogitsOptions, WeightDtype, WriteOp, decode_hook_program_wire, encode_hook_program_wire,
 };
 use numpy::{IntoPyArray, PyArrayDyn, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -1587,6 +1587,115 @@ impl PyModel {
         Ok(dict)
     }
 
+    fn norm_sites(&self) -> Vec<String> {
+        self.inner.norm_sites()
+    }
+
+    fn norm_weights<'py>(&self, py: Python<'py>, site: &str) -> PyResult<Bound<'py, PyDict>> {
+        let nw = self.inner.norm_weights_blocking(site).map_err(to_py_err)?;
+        let n = nw.weight.len();
+        let dict = PyDict::new(py);
+        dict.set_item("kind", nw.kind.as_str())?;
+        dict.set_item("weight", vec_to_numpy(py, &[n], nw.weight)?)?;
+        if let Some(b) = nw.bias {
+            let bn = b.len();
+            dict.set_item("bias", vec_to_numpy(py, &[bn], b)?)?;
+        } else {
+            dict.set_item("bias", py.None())?;
+        }
+        dict.set_item("eps", nw.eps)?;
+        Ok(dict)
+    }
+
+    #[pyo3(signature = (logits_row, k, *, bias=None, penalties=None))]
+    fn top_k<'py>(
+        &self,
+        py: Python<'py>,
+        logits_row: &Bound<'py, PyAny>,
+        k: usize,
+        bias: Option<&Bound<'py, PyAny>>,
+        penalties: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let opts = parse_top_k_options(bias, penalties)?;
+        let res = if let Ok(gpu_t) = logits_row.extract::<PyRef<'_, PyGpuTensor>>() {
+            self.inner
+                .ops()
+                .top_k_logits_blocking(&gpu_t.inner, k, &opts)
+                .map_err(to_py_err)?
+        } else {
+            let (shape, data) = extract_f32_array(logits_row)?;
+            let t = Tensor::from_f32_slice(self.inner.ctx(), "py-topk-in", shape, &data)
+                .map_err(to_py_err)?;
+            self.inner
+                .ops()
+                .top_k_logits_blocking(&t, k, &opts)
+                .map_err(to_py_err)?
+        };
+        let n = res.ids.len();
+        let dict = PyDict::new(py);
+        dict.set_item("ids", vec_u32_to_numpy(py, &[n], res.ids)?)?;
+        dict.set_item("logits", vec_to_numpy(py, &[n], res.logits)?)?;
+        Ok(dict)
+    }
+
+    #[pyo3(signature = (input_ids, k, *, session=None, hooks=None, bias=None, penalties=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_top_k<'py>(
+        &self,
+        py: Python<'py>,
+        input_ids: &Bound<'py, PyAny>,
+        k: usize,
+        session: Option<&mut PySession>,
+        hooks: Option<&Bound<'py, PyAny>>,
+        bias: Option<&Bound<'py, PyAny>>,
+        penalties: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (batch, ids) = parse_input_ids(input_ids)?;
+        if batch != 1 {
+            return Err(PyValueError::new_err(
+                "forward_top_k expects batch_size == 1",
+            ));
+        }
+        let sess = session.map(|s| &mut s.inner);
+        let opts = parse_top_k_options(bias, penalties)?;
+        let empty = HookProgram::new();
+        let (topk, out) = match hooks {
+            None => self
+                .inner
+                .forward_top_k_blocking(&ids, sess, &empty, None, k, &opts)
+                .map_err(to_py_err)?,
+            Some(obj) if obj.is_none() => self
+                .inner
+                .forward_top_k_blocking(&ids, sess, &empty, None, k, &opts)
+                .map_err(to_py_err)?,
+            Some(obj) => {
+                if let Ok(prep) = obj.extract::<PyRef<'_, PyPreparedHookProgram>>() {
+                    self.inner
+                        .forward_top_k_blocking(&ids, sess, &empty, Some(&prep.inner), k, &opts)
+                        .map_err(to_py_err)?
+                } else if let Ok(prog) = obj.extract::<PyRef<'_, PyHookProgram>>() {
+                    self.inner
+                        .forward_top_k_blocking(&ids, sess, &prog.inner, None, k, &opts)
+                        .map_err(to_py_err)?
+                } else {
+                    return Err(PyValueError::new_err(
+                        "hooks must be HookProgram, PreparedHookProgram, or None",
+                    ));
+                }
+            }
+        };
+        let reads_dict = PyDict::new(py);
+        for (tag, res) in out.reads {
+            reads_dict.set_item(tag, vec_to_numpy(py, &res.shape, res.data)?)?;
+        }
+        let n = topk.ids.len();
+        let dict = PyDict::new(py);
+        dict.set_item("ids", vec_u32_to_numpy(py, &[n], topk.ids)?)?;
+        dict.set_item("logits", vec_to_numpy(py, &[n], topk.logits)?)?;
+        dict.set_item("reads", reads_dict)?;
+        Ok(dict)
+    }
+
     #[pyo3(signature = (input_ids, session=None, hooks=None, temperature=1.0, top_k=64, top_p=1.0, seed=0, return_top_k=8))]
     #[allow(clippy::too_many_arguments)]
     fn sample_next<'py>(
@@ -1762,11 +1871,119 @@ fn run_custom_wgsl<'py>(
     Ok((out_arr, state_arr))
 }
 
+fn parse_sparse_f32_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(u32, f32)>> {
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut out = Vec::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            let id: u32 = if let Ok(i) = k.extract::<u32>() {
+                i
+            } else {
+                let s: String = k.extract()?;
+                s.parse::<u32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid token id key '{s}'")))?
+            };
+            let val: f32 = v.extract()?;
+            out.push((id, val));
+        }
+        return Ok(out);
+    }
+    obj.extract::<Vec<(u32, f32)>>()
+}
+
+fn parse_sparse_u32_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(u32, u32)>> {
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut out = Vec::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            let id: u32 = if let Ok(i) = k.extract::<u32>() {
+                i
+            } else {
+                let s: String = k.extract()?;
+                s.parse::<u32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid token id key '{s}'")))?
+            };
+            let cnt: u32 = v.extract()?;
+            out.push((id, cnt));
+        }
+        return Ok(out);
+    }
+    obj.extract::<Vec<(u32, u32)>>()
+}
+
+fn parse_top_k_options(
+    bias: Option<&Bound<'_, PyAny>>,
+    penalties: Option<&Bound<'_, PyAny>>,
+) -> PyResult<TopKLogitsOptions> {
+    let bias_vec = match bias {
+        Some(b) if !b.is_none() => parse_sparse_f32_pairs(b)?,
+        _ => Vec::new(),
+    };
+    let pen_opt = match penalties {
+        Some(p) if !p.is_none() => {
+            let d = p.cast::<PyDict>().map_err(|_| {
+                PyValueError::new_err(
+                    "penalties must be a dict {'presence', 'frequency', 'counts'}",
+                )
+            })?;
+            let presence: f32 = match d.get_item("presence")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => 0.0,
+            };
+            let frequency: f32 = match d.get_item("frequency")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => 0.0,
+            };
+            let counts = match d.get_item("counts")? {
+                Some(v) if !v.is_none() => parse_sparse_u32_pairs(&v)?,
+                _ => Vec::new(),
+            };
+            Some(LogitPenalties {
+                presence,
+                frequency,
+                counts,
+            })
+        }
+        _ => None,
+    };
+    Ok(TopKLogitsOptions {
+        bias: bias_vec,
+        penalties: pen_opt,
+    })
+}
+
+/// Standalone exact device-side top-K selection on a `[V]` (or `[..., V]`) float32 array or `GpuTensor`,
+/// optionally applying sparse presence/frequency penalties followed by additive logit bias.
+#[pyfunction]
+#[pyo3(signature = (logits_row, k, *, bias=None, penalties=None))]
+fn top_k<'py>(
+    py: Python<'py>,
+    logits_row: &Bound<'py, PyAny>,
+    k: usize,
+    bias: Option<&Bound<'py, PyAny>>,
+    penalties: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let opts = parse_top_k_options(bias, penalties)?;
+    let ops = standalone_ops()?;
+    let res = if let Ok(gpu_t) = logits_row.extract::<PyRef<'_, PyGpuTensor>>() {
+        ops.top_k_logits_blocking(&gpu_t.inner, k, &opts)
+            .map_err(to_py_err)?
+    } else {
+        let (shape, data) = extract_f32_array(logits_row)?;
+        let t = Tensor::from_f32_slice(&ops.ctx, "py-topk-in", shape, &data).map_err(to_py_err)?;
+        ops.top_k_logits_blocking(&t, k, &opts).map_err(to_py_err)?
+    };
+    let n = res.ids.len();
+    let dict = PyDict::new(py);
+    dict.set_item("ids", vec_u32_to_numpy(py, &[n], res.ids)?)?;
+    dict.set_item("logits", vec_to_numpy(py, &[n], res.logits)?)?;
+    Ok(dict)
+}
+
 #[pymodule]
 fn melatonin_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HOOK_PROGRAM_WIRE_VERSION", HOOK_PROGRAM_WIRE_VERSION)?;
     m.add("HOOK_FLAG_COLD", HOOK_FLAG_COLD)?;
     m.add_function(wrap_pyfunction!(run_custom_wgsl, m)?)?;
+    m.add_function(wrap_pyfunction!(top_k, m)?)?;
     m.add_class::<PyModel>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyHookProgram>()?;
