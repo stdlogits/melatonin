@@ -2,6 +2,13 @@
 
 All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin-wasm`, and `@stdlogits/melatonin`) are documented in this file.
 
+## [0.5.4] - 2026-12-15
+
+### Fixed
+- **An S-lens footprint masks each score with one bit test.** `s_lens_footprint`'s affine pass compared every score with every masked id, so a read cost rows × vocabulary × masked ids comparisons. The mask is now one bit per vocabulary id, built once per call from `mask_ids` (ids past the vocabulary are still ignored); the API is unchanged.
+  - drowse.ai's token anatomy ranks its S-lens reads through `sLensFootprint`. On Gemma 3 1B (262,144 tokens; Apple M5 Max, headless Chromium), a 104-row footprint (k = 4) took 11.1 s on v0.5.3. On v0.5.4 the whole read takes 16–20 ms, `Σ_E u` included (through `lens_transport`), against 1.9–2.3 s for drowse.ai's earlier host ranking. Every row keeps its top ids and their order, and the scores agree to 1.4e-6.
+  - A GPU test covers a mask across vocabulary shards, an id past the vocabulary and a masked probe, against an f64 reference.
+
 ## [0.5.3] - 2026-12-15
 
 ### Added

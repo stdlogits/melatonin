@@ -201,12 +201,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// S-lens footprint affine post-processing per vocab shard:
 /// `z[row, c] = (scale_e * dot[row, c] - u_dot_mean[row]) * inv_denom[row]`, with masked IDs -> -inf.
+/// The mask is one bit per vocabulary id (`dropped[t >> 5]` bit `t & 31`).
 pub const FOOTPRINT_AFFINE_WGSL: &str = r#"
 struct Uniforms {
     n_rows: u32,
     cols: u32,
     col_offset: u32,
-    n_masked: u32,
+    has_mask: u32,
     scale_e: f32,
     _pad0: u32,
     _pad1: u32,
@@ -217,7 +218,7 @@ struct Uniforms {
 @group(0) @binding(1) var<storage, read_write> scores: array<f32>;
 @group(0) @binding(2) var<storage, read> u_dot_mean: array<f32>;
 @group(0) @binding(3) var<storage, read> inv_denom: array<f32>;
-@group(0) @binding(4) var<storage, read> mask_ids: array<u32>;
+@group(0) @binding(4) var<storage, read> dropped: array<u32>;
 
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -227,11 +228,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = idx % u.cols;
     let row = idx / u.cols;
     let tok = u.col_offset + c;
-    for (var m = 0u; m < u.n_masked; m++) {
-        if (mask_ids[m] == tok) {
-            scores[idx] = -3.402823466e+38;
-            return;
-        }
+    if (u.has_mask != 0u && ((dropped[tok >> 5u] >> (tok & 31u)) & 1u) != 0u) {
+        scores[idx] = -3.402823466e+38;
+        return;
     }
     scores[idx] = (u.scale_e * scores[idx] - u_dot_mean[row]) * inv_denom[row];
 }

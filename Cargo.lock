@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "melatonin-core"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "bytemuck",
  "futures-channel",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "melatonin-py"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "melatonin-core",
  "numpy",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "melatonin-wasm"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "js-sys",
  "melatonin-core",

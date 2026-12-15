@@ -1,7 +1,7 @@
 THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
 ============================================
 
-This package (@stdlogits/melatonin v0.5.3, licensed under MIT) distributes a
+This package (@stdlogits/melatonin v0.5.4, licensed under MIT) distributes a
 compiled WebAssembly binary (`dist/wasm/melatonin_wasm_bg.wasm`) and TypeScript/JS
 bindings (`dist/*.js`).
 

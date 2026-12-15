@@ -119,7 +119,7 @@ struct FootprintAffineUniforms {
     n_rows: u32,
     cols: u32,
     col_offset: u32,
-    n_masked: u32,
+    has_mask: u32,
     scale_e: f32,
     _pad0: u32,
     _pad1: u32,
@@ -1873,6 +1873,9 @@ impl Ops {
     /// Sharded GPU S-lens footprint read:
     /// `z_L(v) = (embed_scale * (u · E[v]) - u · mean_E) / sqrt(max(var_u, 1e-30))`
     /// with masked token IDs set to `-inf` and top-k reduced on GPU per vocab shard.
+    ///
+    /// `mask_ids` becomes one bit per vocabulary id (ids past the vocabulary are ignored), so the
+    /// mask costs each score one bit test however many ids it drops.
     #[allow(clippy::too_many_arguments)]
     pub async fn s_lens_footprint_async(
         &self,
@@ -1897,12 +1900,21 @@ impl Ops {
 
         let u_dot_mean_t = Tensor::from_f32_slice(&self.ctx, "sl-udm", vec![n_rows], u_dot_mean)?;
         let inv_denom_t = Tensor::from_f32_slice(&self.ctx, "sl-invd", vec![n_rows], inv_denom)?;
-        let mask_t = if !mask_ids.is_empty() {
+        let vocab = embed_tokens.rows;
+        let mut dropped = vec![0u32; vocab.div_ceil(32)];
+        let mut has_mask = false;
+        for &id in mask_ids {
+            if (id as usize) < vocab {
+                dropped[(id >> 5) as usize] |= 1u32 << (id & 31);
+                has_mask = true;
+            }
+        }
+        let mask_t = if has_mask {
             Some(Tensor::from_u32_slice(
                 &self.ctx,
                 "sl-mask",
-                vec![mask_ids.len()],
-                mask_ids,
+                vec![dropped.len()],
+                &dropped,
             )?)
         } else {
             None
@@ -1960,7 +1972,7 @@ impl Ops {
                     n_rows: n_rows as u32,
                     cols: chunk.rows as u32,
                     col_offset: chunk.row_start as u32,
-                    n_masked: mask_ids.len() as u32,
+                    has_mask: u32::from(has_mask),
                     scale_e: embed_scale,
                     _pad0: 0,
                     _pad1: 0,

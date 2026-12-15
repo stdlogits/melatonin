@@ -2781,6 +2781,99 @@ fn test_v042_device_lost_and_adapter_name() {
     ));
 }
 
+#[test]
+fn test_v054_s_lens_footprint_mask_bits_across_shards() {
+    use melatonin_core::tensor::MatrixChunk;
+    use std::sync::Arc;
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let ops = Ops::new(ctx.clone());
+
+    // A two-shard embedding [160, 19]; the mask drops every third id, both shard edges and an
+    // id past the vocabulary (ignored), and one probe is a dropped id.
+    let (v, d) = (160usize, 19usize);
+    let e_data: Vec<f32> = (0..v * d)
+        .map(|i| (((i * 41 + 7) % 31) as f32 - 15.0) * 0.0625)
+        .collect();
+    let c0 = Matrix::from_f32(&ctx, "e0", 96, d, &e_data[..96 * d]).unwrap();
+    let c1 = Matrix::from_f32(&ctx, "e1", 64, d, &e_data[96 * d..]).unwrap();
+    let embed = Matrix {
+        rows: v,
+        cols: d,
+        dtype: melatonin_core::WeightDtype::F32,
+        chunks: vec![
+            MatrixChunk {
+                buffer: Arc::clone(&c0.chunks[0].buffer),
+                scales: None,
+                row_start: 0,
+                rows: 96,
+                cols: d,
+            },
+            MatrixChunk {
+                buffer: Arc::clone(&c1.chunks[0].buffer),
+                scales: None,
+                row_start: 96,
+                rows: 64,
+                cols: d,
+            },
+        ],
+    };
+    let mut mask_ids: Vec<u32> = (0..v as u32).filter(|t| t % 3 == 1).collect();
+    mask_ids.extend([95u32, 96, 159, 1000]);
+    let dropped = |t: usize| t % 3 == 1 || t == 95 || t == 96 || t == 159;
+    let n_rows = 3usize;
+    let u_data: Vec<f32> = (0..n_rows * d)
+        .map(|i| (((i * 13 + 5) % 23) as f32 - 11.0) * 0.07)
+        .collect();
+    let u = Tensor::from_f32_slice(&ctx, "u", vec![n_rows, d], &u_data).unwrap();
+    let u_dot_mean = [0.25f32, -0.5, 0.0];
+    let inv_denom = [1.0f32, 0.5, 2.0];
+    let (scale_e, top_k) = (1.5f32, 40usize);
+    let probes = [0u32, 1, 97, 158];
+    let res = pollster::block_on(ops.s_lens_footprint_async(
+        &u,
+        &u_dot_mean,
+        &inv_denom,
+        &embed,
+        scale_e,
+        &mask_ids,
+        top_k,
+        &probes,
+    ))
+    .unwrap();
+    assert_eq!(res.top_k, top_k);
+
+    for r in 0..n_rows {
+        let z: Vec<f64> = (0..v)
+            .map(|t| {
+                if dropped(t) {
+                    return f64::NEG_INFINITY;
+                }
+                let dot: f64 = (0..d)
+                    .map(|j| (u_data[r * d + j] as f64) * (e_data[t * d + j] as f64))
+                    .sum();
+                ((scale_e as f64) * dot - u_dot_mean[r] as f64) * inv_denom[r] as f64
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..v).collect();
+        order.sort_by(|&a, &b| z[b].total_cmp(&z[a]).then_with(|| a.cmp(&b)));
+        for k in 0..top_k {
+            let id = res.top_ids[r * top_k + k] as usize;
+            assert!(!dropped(id), "row {r} rank {k}: dropped id {id}");
+            assert_eq!(id, order[k], "row {r} rank {k}");
+            assert!((res.top_scores[r * top_k + k] as f64 - z[id]).abs() < 1e-5);
+        }
+        for (pi, &tok) in probes.iter().enumerate() {
+            let got = res.probe_scores[r * probes.len() + pi];
+            if dropped(tok as usize) {
+                assert_eq!(got, f32::MIN, "row {r}: dropped probe {tok}");
+            } else {
+                assert!((got as f64 - z[tok as usize]).abs() < 1e-5);
+            }
+        }
+    }
+}
+
 fn host_exact_top_k(
     logits: &[f32],
     k: usize,
