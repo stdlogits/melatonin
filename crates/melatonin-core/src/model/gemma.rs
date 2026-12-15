@@ -12,7 +12,9 @@ use crate::model::decoder::{
 };
 use crate::ops::Ops;
 use crate::ops::norm::RmsNormMode;
-use crate::ops::rope::{build_default_inv_freq, build_proportional_inv_freq};
+use crate::ops::rope::{
+    build_default_inv_freq, build_proportional_inv_freq, build_scaled_inv_freq,
+};
 use crate::weights::WeightSource;
 
 fn default_rms_eps() -> f32 {
@@ -61,6 +63,12 @@ struct Gemma3TextConfig {
     rope_local_base_freq: Option<f64>,
     #[serde(default)]
     rope_parameters: Option<serde_json::Value>,
+    #[serde(default)]
+    rope_scaling: Option<serde_json::Value>,
+    #[serde(default)]
+    sliding_window_pattern: Option<usize>,
+    #[serde(default)]
+    mlc_norms_pre_offset: bool,
 }
 
 pub fn load_gemma3(
@@ -83,10 +91,15 @@ pub fn load_gemma3(
     } else {
         load_matrix(&ctx, source, "lm_head.weight")?
     };
+    let rms_mode = if cfg.mlc_norms_pre_offset {
+        RmsNormMode::Standard
+    } else {
+        RmsNormMode::ZeroCentered
+    };
     let norm_final = NormLayer::Rms {
         weight: Some(load_vec(&ctx, source, &format!("{prefix}norm.weight"))?),
         eps: cfg.rms_norm_eps,
-        mode: RmsNormMode::ZeroCentered,
+        mode: rms_mode,
     };
 
     let theta_full = cfg
@@ -99,6 +112,23 @@ pub fn load_gemma3(
         })
         .or(cfg.rope_theta)
         .unwrap_or(1_000_000.0);
+    let linear_factor_full = cfg
+        .rope_parameters
+        .as_ref()
+        .and_then(|rp| rp.get("full_attention"))
+        .or(cfg.rope_scaling.as_ref())
+        .and_then(|rs| {
+            let rtype = rs
+                .get("rope_type")
+                .or_else(|| rs.get("type"))
+                .and_then(|v| v.as_str());
+            if rtype == Some("linear") {
+                rs.get("factor").and_then(|v| v.as_f64())
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1.0);
     let theta_sliding = cfg
         .rope_parameters
         .as_ref()
@@ -110,13 +140,14 @@ pub fn load_gemma3(
         .or(cfg.rope_local_base_freq)
         .unwrap_or(10_000.0);
 
-    let inv_full = build_default_inv_freq(&ctx, head_dim, theta_full)?;
+    let inv_full = build_scaled_inv_freq(&ctx, head_dim, theta_full, linear_factor_full)?;
     let inv_sliding = build_default_inv_freq(&ctx, head_dim, theta_sliding)?;
     let scale = cfg
         .query_pre_attn_scalar
         .unwrap_or(head_dim as f32)
         .powf(-0.5);
 
+    let pattern = cfg.sliding_window_pattern.unwrap_or(6);
     let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
     for l in 0..cfg.num_hidden_layers {
         let lp = format!("{prefix}layers.{l}");
@@ -125,7 +156,13 @@ pub fn load_gemma3(
             .layer_types
             .get(l)
             .map(String::as_str)
-            .unwrap_or("sliding_attention");
+            .unwrap_or_else(|| {
+                if (l + 1).is_multiple_of(pattern) {
+                    "full_attention"
+                } else {
+                    "sliding_attention"
+                }
+            });
         let is_sliding = layer_type == "sliding_attention";
         let inv = if is_sliding { &inv_sliding } else { &inv_full };
 
@@ -163,7 +200,7 @@ pub fn load_gemma3(
                 NormLayer::Rms {
                     weight: Some(load_vec(&ctx, source, &format!("{mp}.q_norm.weight"))?),
                     eps: cfg.rms_norm_eps,
-                    mode: RmsNormMode::ZeroCentered,
+                    mode: rms_mode,
                 },
                 false,
             )),
@@ -171,7 +208,7 @@ pub fn load_gemma3(
                 NormLayer::Rms {
                     weight: Some(load_vec(&ctx, source, &format!("{mp}.k_norm.weight"))?),
                     eps: cfg.rms_norm_eps,
-                    mode: RmsNormMode::ZeroCentered,
+                    mode: rms_mode,
                 },
                 false,
             )),
@@ -207,7 +244,7 @@ pub fn load_gemma3(
                     &format!("{lp}.input_layernorm.weight"),
                 )?),
                 eps: cfg.rms_norm_eps,
-                mode: RmsNormMode::ZeroCentered,
+                mode: rms_mode,
             }),
             post1: Some(NormLayer::Rms {
                 weight: Some(load_vec(
@@ -216,7 +253,7 @@ pub fn load_gemma3(
                     &format!("{lp}.post_attention_layernorm.weight"),
                 )?),
                 eps: cfg.rms_norm_eps,
-                mode: RmsNormMode::ZeroCentered,
+                mode: rms_mode,
             }),
             n2: Some(NormLayer::Rms {
                 weight: Some(load_vec(
@@ -225,7 +262,7 @@ pub fn load_gemma3(
                     &format!("{lp}.pre_feedforward_layernorm.weight"),
                 )?),
                 eps: cfg.rms_norm_eps,
-                mode: RmsNormMode::ZeroCentered,
+                mode: rms_mode,
             }),
             post2: Some(NormLayer::Rms {
                 weight: Some(load_vec(
@@ -234,7 +271,7 @@ pub fn load_gemma3(
                     &format!("{lp}.post_feedforward_layernorm.weight"),
                 )?),
                 eps: cfg.rms_norm_eps,
-                mode: RmsNormMode::ZeroCentered,
+                mode: rms_mode,
             }),
             parallel_residual: false,
             mixer,

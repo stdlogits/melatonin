@@ -12,8 +12,9 @@ use crate::device::{GpuContext, UniformArena};
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders_c::{
-    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_WGSL,
-    SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
+    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, MATRIX_GATHER_COLS_Q4F32_WGSL, MATRIX_GATHER_COLS_WGSL,
+    MATRIX_GATHER_ROWS_Q4F32_WGSL, MATRIX_GATHER_ROWS_WGSL, SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL,
+    VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
 };
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
@@ -734,6 +735,7 @@ impl Ops {
                 dtype: lm_head.dtype,
                 chunks: vec![crate::tensor::MatrixChunk {
                     buffer: std::sync::Arc::clone(&chunk.buffer),
+                    scales: chunk.scales.clone(),
                     row_start: 0,
                     rows: chunk.rows,
                     cols: chunk.cols,
@@ -849,6 +851,7 @@ impl Ops {
                 dtype: embed_tokens.dtype,
                 chunks: vec![crate::tensor::MatrixChunk {
                     buffer: std::sync::Arc::clone(&chunk.buffer),
+                    scales: chunk.scales.clone(),
                     row_start: 0,
                     rows: chunk.rows,
                     cols: chunk.cols,
@@ -1304,18 +1307,35 @@ impl Ops {
                 label: Some("matrix-gather-rows"),
             });
 
-        let entries = [
-            bgl_uniform_dynamic(0),
-            bgl_storage(1, true),
-            bgl_storage(2, true),
-            bgl_storage(3, false),
-        ];
-        let cached = self.kernels.get_or_compile_with_layout(
-            "matrix-gather-rows",
-            MATRIX_GATHER_ROWS_WGSL,
-            "main",
-            &entries,
-        );
+        let is_q4 = matrix.dtype == WeightDtype::Q4F32;
+        let cached = if is_q4 {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, true),
+                bgl_storage(4, false),
+            ];
+            self.kernels.get_or_compile_with_layout(
+                "matrix-gather-rows-q4f32",
+                MATRIX_GATHER_ROWS_Q4F32_WGSL,
+                "main",
+                &entries,
+            )
+        } else {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+            ];
+            self.kernels.get_or_compile_with_layout(
+                "matrix-gather-rows",
+                MATRIX_GATHER_ROWS_WGSL,
+                "main",
+                &entries,
+            )
+        };
         let (wx, wy) = dispatch_2d(row_ids.len() * matrix.cols, 256);
         let is_f16 = u32::from(matrix.dtype == WeightDtype::F16);
 
@@ -1331,31 +1351,64 @@ impl Ops {
                 _pad2: 0,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self
-                .ctx
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("matrix-gather-rows"),
-                    layout: &cached.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniforms.binding(uc),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: ids_t.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: chunk.buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: out.buffer().as_entire_binding(),
-                        },
-                    ],
-                });
+            let bg = if is_q4 {
+                let scale_buf = chunk.scales.as_ref().ok_or_else(|| {
+                    MelatoninError::WeightLoad("Q4F32 matrix chunk missing scales buffer".into())
+                })?;
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("matrix-gather-rows-q4f32"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ids_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: scale_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: out.buffer().as_entire_binding(),
+                            },
+                        ],
+                    })
+            } else {
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("matrix-gather-rows"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ids_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: out.buffer().as_entire_binding(),
+                            },
+                        ],
+                    })
+            };
             let mut pass = self.begin_pass(&mut enc, "matrix-gather-rows");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
@@ -1400,18 +1453,35 @@ impl Ops {
                 label: Some("matrix-gather-cols"),
             });
 
-        let entries = [
-            bgl_uniform_dynamic(0),
-            bgl_storage(1, true),
-            bgl_storage(2, true),
-            bgl_storage(3, false),
-        ];
-        let cached = self.kernels.get_or_compile_with_layout(
-            "matrix-gather-cols",
-            MATRIX_GATHER_COLS_WGSL,
-            "main",
-            &entries,
-        );
+        let is_q4 = matrix.dtype == WeightDtype::Q4F32;
+        let cached = if is_q4 {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, true),
+                bgl_storage(4, false),
+            ];
+            self.kernels.get_or_compile_with_layout(
+                "matrix-gather-cols-q4f32",
+                MATRIX_GATHER_COLS_Q4F32_WGSL,
+                "main",
+                &entries,
+            )
+        } else {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+            ];
+            self.kernels.get_or_compile_with_layout(
+                "matrix-gather-cols",
+                MATRIX_GATHER_COLS_WGSL,
+                "main",
+                &entries,
+            )
+        };
         let is_f16 = u32::from(matrix.dtype == WeightDtype::F16);
 
         for chunk in &matrix.chunks {
@@ -1427,31 +1497,64 @@ impl Ops {
                 _pad1: 0,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self
-                .ctx
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("matrix-gather-cols"),
-                    layout: &cached.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniforms.binding(uc),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: ids_t.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: chunk.buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: out.buffer().as_entire_binding(),
-                        },
-                    ],
-                });
+            let bg = if is_q4 {
+                let scale_buf = chunk.scales.as_ref().ok_or_else(|| {
+                    MelatoninError::WeightLoad("Q4F32 matrix chunk missing scales buffer".into())
+                })?;
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("matrix-gather-cols-q4f32"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ids_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: scale_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: out.buffer().as_entire_binding(),
+                            },
+                        ],
+                    })
+            } else {
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("matrix-gather-cols"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ids_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: out.buffer().as_entire_binding(),
+                            },
+                        ],
+                    })
+            };
             let mut pass = self.begin_pass(&mut enc, "matrix-gather-cols");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);

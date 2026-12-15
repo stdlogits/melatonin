@@ -2077,6 +2077,15 @@ pub fn load_matrix(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> R
             }
             Matrix::from_f16_packed(ctx, name, shape[0], shape[1], &packed)
         }
+        WeightDtype::Q4F32 => {
+            let (shape, words, scales) = source.load_q4_f32(name)?;
+            if shape.len() != 2 {
+                return Err(MelatoninError::WeightLoad(format!(
+                    "expected 2D matrix for {name}, got {shape:?}"
+                )));
+            }
+            Matrix::from_q4_f32(ctx, name, shape[0], shape[1], &words, &scales)
+        }
     }
 }
 
@@ -2103,7 +2112,7 @@ pub fn load_matrix_transposed(
         }
     }
     match source.preferred_weight_dtype() {
-        WeightDtype::F32 => Matrix::from_f32(ctx, name, out_f, in_f, &t),
+        WeightDtype::F32 | WeightDtype::Q4F32 => Matrix::from_f32(ctx, name, out_f, in_f, &t),
         WeightDtype::F16 => Matrix::from_f32_as_f16(ctx, name, out_f, in_f, &t),
     }
 }

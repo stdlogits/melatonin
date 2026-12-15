@@ -27,11 +27,22 @@ pub fn build_default_inv_freq(
     rotary_dim: usize,
     theta: f64,
 ) -> Result<Tensor> {
+    build_scaled_inv_freq(ctx, rotary_dim, theta, 1.0)
+}
+
+/// Precompute linearly-scaled RoPE `inv_freq` (`1 / (factor * theta^(2i / rotary_dim))`) on CPU
+/// in `f64` (e.g. Gemma 3 4B global attention `rope_scaling = { rope_type: "linear", factor: 8 }`).
+pub fn build_scaled_inv_freq(
+    ctx: &crate::device::GpuContext,
+    rotary_dim: usize,
+    theta: f64,
+    factor: f64,
+) -> Result<Tensor> {
     let half = rotary_dim / 2;
     let mut vals = Vec::with_capacity(half);
     for i in 0..half {
         let exponent = (2 * i) as f64 / rotary_dim as f64;
-        vals.push((1.0 / theta.powf(exponent)) as f32);
+        vals.push((1.0 / (factor * theta.powf(exponent))) as f32);
     }
     Tensor::from_f32_slice(ctx, "rope-inv-freq", vec![half], &vals)
 }

@@ -445,12 +445,14 @@ fn test_c2_sharded_vocab_lens_and_matrix_gather() {
         chunks: vec![
             MatrixChunk {
                 buffer: Arc::clone(&c0.chunks[0].buffer),
+                scales: None,
                 row_start: 0,
                 rows: 96,
                 cols: d,
             },
             MatrixChunk {
                 buffer: Arc::clone(&c1.chunks[0].buffer),
+                scales: None,
                 row_start: 96,
                 rows: 64,
                 cols: d,
@@ -2509,4 +2511,223 @@ fn test_v031_session_truncate_kv_and_refuse_recurrent() {
     rec_sess.truncate(&ctx, 0).unwrap();
     assert_eq!(rec_sess.pos, 0);
     assert_eq!(rec_sess.step, 0);
+}
+
+#[test]
+fn test_v04_q4f32_gemv_tiled_embed_gather_and_mlc_config() {
+    use melatonin_core::{Matrix, WeightDtype, dequantize_q4_f32_cpu, normalize_mlc_config};
+    use std::sync::Arc;
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let ops = Ops::new(ctx.clone());
+
+    // Non-multiple-of-32 rows (N = 77) and K = 96 (3 groups of 32) to exercise all edge guards
+    let (n, k) = (77usize, 96usize);
+    let k_words = k / 8;
+    let k_groups = k / 32;
+    let q_words: Vec<u32> = (0..n * k_words)
+        .map(|i| {
+            let mut word = 0u32;
+            for nib in 0..8 {
+                let v = ((i * 13 + nib * 7 + 3) % 16) as u32;
+                word |= v << (nib * 4);
+            }
+            word
+        })
+        .collect();
+    let q_scales: Vec<f32> = (0..n * k_groups)
+        .map(|i| 0.01 + ((i * 19 + 5) % 23) as f32 * 0.005)
+        .collect();
+
+    let w_f32 = dequantize_q4_f32_cpu(n, k, &q_words, &q_scales).unwrap();
+    let mat_q4 = Matrix::from_q4_f32(&ctx, "q4-w", n, k, &q_words, &q_scales).unwrap();
+    let mat_f32 = Matrix::from_f32(&ctx, "f32-w", n, k, &w_f32).unwrap();
+    assert_eq!(mat_q4.dtype, WeightDtype::Q4F32);
+    assert_eq!(
+        mat_q4.byte_size(),
+        (n * k_words * 4 + n * k_groups * 4) as u64
+    );
+
+    let bias_vals: Vec<f32> = (0..n).map(|i| (i as f32 - 38.0) * 0.02).collect();
+    let bias_t = Tensor::from_f32_slice(&ctx, "bias", vec![n], &bias_vals).unwrap();
+
+    // 1. Decode GEMV (M = 1 and M = 3)
+    for m in [1usize, 3] {
+        let x_vals: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 29 + 7) % 31) as f32 * 0.07 - 1.0)
+            .collect();
+        let x_t = Tensor::from_f32_slice(&ctx, "x", vec![m, k], &x_vals).unwrap();
+        let mut u = ops.new_uniform_arena();
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let y_q4 = ops
+            .linear(&mut enc, &mut u, &x_t, &mat_q4, Some(&bias_t))
+            .unwrap();
+        let y_ref = ops
+            .linear(&mut enc, &mut u, &x_t, &mat_f32, Some(&bias_t))
+            .unwrap();
+        u.upload();
+        ctx.queue.submit([enc.finish()]);
+        let got = y_q4.to_vec_f32_blocking(&ctx).unwrap();
+        let expected = y_ref.to_vec_f32_blocking(&ctx).unwrap();
+        let diff = max_abs_diff(&got, &expected);
+        assert!(diff < 1e-5, "Q4 GEMV M={m} diff={diff}");
+    }
+
+    // 2. Prefill tiled GEMM (M = 45, non-multiple of 32)
+    let m_pre = 45usize;
+    let x_pre: Vec<f32> = (0..m_pre * k)
+        .map(|i| ((i * 17 + 11) % 37) as f32 * 0.05 - 0.9)
+        .collect();
+    let x_pre_t = Tensor::from_f32_slice(&ctx, "x-pre", vec![m_pre, k], &x_pre).unwrap();
+    let mut u = ops.new_uniform_arena();
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let y_q4_pre = ops
+        .linear(&mut enc, &mut u, &x_pre_t, &mat_q4, Some(&bias_t))
+        .unwrap();
+    let y_ref_pre = ops
+        .linear(&mut enc, &mut u, &x_pre_t, &mat_f32, Some(&bias_t))
+        .unwrap();
+    u.upload();
+    ctx.queue.submit([enc.finish()]);
+    let got_pre = y_q4_pre.to_vec_f32_blocking(&ctx).unwrap();
+    let exp_pre = y_ref_pre.to_vec_f32_blocking(&ctx).unwrap();
+    let diff_pre = max_abs_diff(&got_pre, &exp_pre);
+    assert!(diff_pre < 1e-5, "Q4 tiled GEMM M={m_pre} diff={diff_pre}");
+
+    // 3. Embed + gather_matrix_rows + gather_matrix_cols (bit-exact vs CPU dequantization!)
+    let tok_ids = vec![0u32, 13, 45, 76];
+    let tok_t = Tensor::from_u32_slice(&ctx, "toks", vec![1, tok_ids.len()], &tok_ids).unwrap();
+    let mut u2 = ops.new_uniform_arena();
+    let mut enc2 = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let emb_q4 = ops
+        .embed(&mut enc2, &mut u2, &tok_t, &mat_q4, 1, tok_ids.len())
+        .unwrap();
+    u2.upload();
+    ctx.queue.submit([enc2.finish()]);
+    let got_emb = emb_q4.to_vec_f32_blocking(&ctx).unwrap();
+    for (i, &r) in tok_ids.iter().enumerate() {
+        let rr = r as usize;
+        assert_eq!(
+            max_abs_diff(&got_emb[i * k..(i + 1) * k], &w_f32[rr * k..(rr + 1) * k]),
+            0.0,
+            "embed row {r} mismatch"
+        );
+    }
+
+    let got_rows = pollster::block_on(ops.gather_matrix_rows_async(&mat_q4, &tok_ids)).unwrap();
+    assert_eq!(max_abs_diff(&got_rows, &got_emb), 0.0);
+
+    let col_ids = vec![0u32, 7, 8, 31, 32, 63, 95];
+    let got_cols = pollster::block_on(ops.gather_matrix_cols_async(&mat_q4, &col_ids)).unwrap();
+    for (ci, &c) in col_ids.iter().enumerate() {
+        for r in 0..n {
+            assert_eq!(
+                got_cols[ci * n + r],
+                w_f32[r * k + c as usize],
+                "gather_cols mismatch at col={c}, row={r}"
+            );
+        }
+    }
+
+    // 4. Sharded Q4 matrix (2 chunks) works across linear + vocab_lens_read
+    let c0 = Matrix::from_q4_f32(
+        &ctx,
+        "q4s0",
+        32,
+        k,
+        &q_words[..32 * k_words],
+        &q_scales[..32 * k_groups],
+    )
+    .unwrap();
+    let c1 = Matrix::from_q4_f32(
+        &ctx,
+        "q4s1",
+        n - 32,
+        k,
+        &q_words[32 * k_words..],
+        &q_scales[32 * k_groups..],
+    )
+    .unwrap();
+    let sharded_q4 = Matrix {
+        rows: n,
+        cols: k,
+        dtype: WeightDtype::Q4F32,
+        chunks: vec![
+            melatonin_core::tensor::MatrixChunk {
+                buffer: Arc::clone(&c0.chunks[0].buffer),
+                scales: c0.chunks[0].scales.clone(),
+                row_start: 0,
+                rows: 32,
+                cols: k,
+            },
+            melatonin_core::tensor::MatrixChunk {
+                buffer: Arc::clone(&c1.chunks[0].buffer),
+                scales: c1.chunks[0].scales.clone(),
+                row_start: 32,
+                rows: n - 32,
+                cols: k,
+            },
+        ],
+    };
+    let lens_q4 = pollster::block_on(ops.vocab_lens_read_async(
+        &x_pre_t,
+        &sharded_q4,
+        None,
+        8,
+        &[0, 31, 32, 76],
+    ))
+    .unwrap();
+    let lens_f32 = pollster::block_on(ops.vocab_lens_read_async(
+        &x_pre_t,
+        &mat_f32,
+        None,
+        8,
+        &[0, 31, 32, 76],
+    ))
+    .unwrap();
+    assert_eq!(lens_q4.top_ids, lens_f32.top_ids);
+    assert!(max_abs_diff(&lens_q4.top_probs, &lens_f32.top_probs) < 1e-5);
+    assert!(max_abs_diff(&lens_q4.probe_probs, &lens_f32.probe_probs) < 1e-5);
+
+    // 5. normalize_mlc_config preserves Gemma 3 4B linear RoPE scaling factor=8 & pre-offset norms
+    let gemma4b_chat = r#"{
+        "model_type": "gemma3_text",
+        "quantization": "q4f32_1",
+        "model_config": {
+            "vocab_size": 262208,
+            "context_window_size": 4096,
+            "text_config": {
+                "hidden_size": 2560,
+                "intermediate_size": 10240,
+                "num_hidden_layers": 34,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "position_embedding_base": 1000000,
+                "rope_local_base_freq": 10000,
+                "rope_scaling": { "factor": 8, "rope_type": "linear" },
+                "sliding_window_pattern": 6,
+                "sliding_window_size": 1024,
+                "query_pre_attn_scalar": 256,
+                "rms_norm_eps": 1e-6,
+                "attention_bias": false
+            }
+        }
+    }"#;
+    let (norm_json, meta) = normalize_mlc_config(gemma4b_chat).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&norm_json).unwrap();
+    assert_eq!(parsed["vocab_size"], 262208);
+    assert_eq!(parsed["mlc_norms_pre_offset"], true);
+    assert_eq!(
+        parsed["rope_parameters"]["full_attention"]["rope_type"],
+        "linear"
+    );
+    assert_eq!(parsed["rope_parameters"]["full_attention"]["factor"], 8);
+    assert_eq!(meta.source_prefix, "language_model.");
 }

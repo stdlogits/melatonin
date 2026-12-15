@@ -67,6 +67,44 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// MLC `q4f32_1` embedding lookup (`weight` holds `dim / 8` packed `u32`s per row, `scales` holds
+/// `dim / 32` `f32` group scales per row; zero-point `7`). Output activations are f32.
+pub const EMBED_Q4F32_WGSL: &str = r#"
+struct Uniforms {
+    n_tokens: u32,
+    dim: u32,
+    row_start: u32,
+    chunk_rows: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> token_ids: array<u32>;
+@group(0) @binding(2) var<storage, read> weight: array<u32>;
+@group(0) @binding(3) var<storage, read> scales: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * 65535u * 256u;
+    let total = u.n_tokens * u.dim;
+    if (idx >= total) {
+        return;
+    }
+    let tok_idx = idx / u.dim;
+    let d = idx - tok_idx * u.dim;
+    let id = token_ids[tok_idx];
+    if (id >= u.row_start && id < u.row_start + u.chunk_rows) {
+        let local_r = id - u.row_start;
+        let k_words = u.dim >> 3u;
+        let k_groups = u.dim >> 5u;
+        let word = weight[local_r * k_words + (d >> 3u)];
+        let nib = (word >> ((d & 7u) * 4u)) & 15u;
+        let s = scales[local_r * k_groups + (d >> 5u)];
+        out[idx] = (f32(nib) - 7.0) * s;
+    }
+}
+"#;
+
 /// Coalesced GEMV for decode / small batch (`M <= 4`): `Y[m, col_offset + n] = dot(X[m, :], W[n, :]) (+ bias)`.
 /// Workgroup computes 4 output rows (`lid.y in 0..4`), with 64 threads per row reducing along `K`.
 pub const MATMUL_GEMV_WGSL: &str = r#"
@@ -344,6 +382,233 @@ fn main(
             acc += bias[u.col_offset + n_col];
         }
         y[m_row * u.n_total + u.col_offset + n_col] = acc;
+    }
+}
+"#;
+
+/// Vectorized warp-per-row GEMV for MLC `q4f32_1` weights (`M <= 4`).
+/// Each workgroup (`32 x 4`) computes 4 output rows with 32 threads per row; each thread loads one
+/// `vec4<u32>` (32 4-bit weights = 1 quantization group) and one `f32` scale per iteration, factoring
+/// the group scale out of the 32-element inner dot product (`fma(group_dot, s, acc)`).
+pub const MATMUL_GEMV_Q4F32_WGSL: &str = r#"
+struct Uniforms {
+    m: u32,
+    n_chunk: u32,
+    n_total: u32,
+    k: u32,
+    col_offset: u32,
+    has_bias: u32,
+    grid_x: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+@group(0) @binding(5) var<storage, read> scales: array<f32>;
+
+var<workgroup> partials: array<array<f32, 32>, 4>;
+
+fn unpack_dot8(word: u32, x0: vec4<f32>, x1: vec4<f32>) -> f32 {
+    let q0 = vec4<f32>(
+        f32(word & 15u),
+        f32((word >> 4u) & 15u),
+        f32((word >> 8u) & 15u),
+        f32((word >> 12u) & 15u),
+    ) - vec4<f32>(7.0);
+    let q1 = vec4<f32>(
+        f32((word >> 16u) & 15u),
+        f32((word >> 20u) & 15u),
+        f32((word >> 24u) & 15u),
+        f32((word >> 28u) & 15u),
+    ) - vec4<f32>(7.0);
+    return dot(x0, q0) + dot(x1, q1);
+}
+
+@compute @workgroup_size(32, 4, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let n_row_groups = (u.n_chunk + 3u) / 4u;
+    let job = wg.y * u.grid_x + wg.x;
+    let m_idx = job / n_row_groups;
+    let row = (job - m_idx * n_row_groups) * 4u + lid.y;
+    let tid = lid.x;
+
+    var acc: f32 = 0.0;
+    if (row < u.n_chunk && m_idx < u.m) {
+        let n_qgroups = u.k >> 5u;
+        let x_vec_base = m_idx * (u.k >> 2u);
+        let w_grp_base = row * n_qgroups;
+        var g = tid;
+        while (g < n_qgroups) {
+            let w4 = w[w_grp_base + g];
+            let s = scales[w_grp_base + g];
+            let xb = x_vec_base + (g << 3u);
+            var gdot = unpack_dot8(w4.x, x[xb], x[xb + 1u]);
+            gdot += unpack_dot8(w4.y, x[xb + 2u], x[xb + 3u]);
+            gdot += unpack_dot8(w4.z, x[xb + 4u], x[xb + 5u]);
+            gdot += unpack_dot8(w4.w, x[xb + 6u], x[xb + 7u]);
+            acc = fma(gdot, s, acc);
+            g += 32u;
+        }
+    }
+    partials[lid.y][tid] = acc;
+    workgroupBarrier();
+
+    if (tid < 16u) { partials[lid.y][tid] += partials[lid.y][tid + 16u]; }
+    workgroupBarrier();
+    if (tid < 8u) { partials[lid.y][tid] += partials[lid.y][tid + 8u]; }
+    workgroupBarrier();
+    if (tid < 4u) { partials[lid.y][tid] += partials[lid.y][tid + 4u]; }
+    workgroupBarrier();
+    if (tid < 2u) { partials[lid.y][tid] += partials[lid.y][tid + 2u]; }
+    workgroupBarrier();
+
+    if (tid == 0u && row < u.n_chunk && m_idx < u.m) {
+        var val = partials[lid.y][0] + partials[lid.y][1];
+        if (u.has_bias != 0u) {
+            val += bias[u.col_offset + row];
+        }
+        y[m_idx * u.n_total + u.col_offset + row] = val;
+    }
+}
+"#;
+
+/// 32x32 register-blocked (2x2 per thread on 16x16 workgroup) tiled GEMM for MLC `q4f32_1` prefill (`M > 4`).
+/// Tiles `K` by `32` (exact Q4 group size), dequantizing each 32x32 weight tile once into padded shared memory
+/// (8.25 KiB total workgroup storage) and reusing it across all 32 rows of `X`.
+pub const MATMUL_TILED_Q4F32_WGSL: &str = r#"
+struct Uniforms {
+    m: u32,
+    n_chunk: u32,
+    n_total: u32,
+    k: u32,
+    col_offset: u32,
+    has_bias: u32,
+    grid_x: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+@group(0) @binding(5) var<storage, read> scales: array<f32>;
+
+var<workgroup> tile_x: array<array<f32, 33>, 32>;
+var<workgroup> tile_w: array<array<f32, 33>, 32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let lx = lid.x;
+    let ly = lid.y;
+    let tid = ly * 16u + lx;
+    let n_tiles = (u.n_chunk + 31u) / 32u;
+    let tile_id = wg.y * u.grid_x + wg.x;
+    let tm = tile_id / n_tiles;
+    let tn = tile_id - tm * n_tiles;
+
+    let k_vec = u.k >> 2u;
+    let k_words = u.k >> 3u;
+    let num_groups = u.k >> 5u;
+
+    let xr = tid >> 3u;
+    let xc4 = tid & 7u;
+    let xc = xc4 << 2u;
+    let gm_load = tm * 32u + xr;
+
+    let wr = tid >> 2u;
+    let wi = tid & 3u;
+    let wc = wi << 3u;
+    let gn_load = tn * 32u + wr;
+
+    var acc00: f32 = 0.0;
+    var acc01: f32 = 0.0;
+    var acc10: f32 = 0.0;
+    var acc11: f32 = 0.0;
+
+    for (var g = 0u; g < num_groups; g++) {
+        // Load 32x32 tile of X: 256 threads each load one vec4<f32>
+        if (gm_load < u.m) {
+            let xv = x[gm_load * k_vec + (g << 3u) + xc4];
+            tile_x[xr][xc] = xv.x;
+            tile_x[xr][xc + 1u] = xv.y;
+            tile_x[xr][xc + 2u] = xv.z;
+            tile_x[xr][xc + 3u] = xv.w;
+        } else {
+            tile_x[xr][xc] = 0.0;
+            tile_x[xr][xc + 1u] = 0.0;
+            tile_x[xr][xc + 2u] = 0.0;
+            tile_x[xr][xc + 3u] = 0.0;
+        }
+
+        // Load & dequantize 32x32 tile of W: first 128 threads each unpack one u32 (8 nibbles)
+        if (tid < 128u) {
+            if (gn_load < u.n_chunk) {
+                let word = w[gn_load * k_words + (g << 2u) + wi];
+                let s = scales[gn_load * num_groups + g];
+                tile_w[wr][wc] = (f32(word & 15u) - 7.0) * s;
+                tile_w[wr][wc + 1u] = (f32((word >> 4u) & 15u) - 7.0) * s;
+                tile_w[wr][wc + 2u] = (f32((word >> 8u) & 15u) - 7.0) * s;
+                tile_w[wr][wc + 3u] = (f32((word >> 12u) & 15u) - 7.0) * s;
+                tile_w[wr][wc + 4u] = (f32((word >> 16u) & 15u) - 7.0) * s;
+                tile_w[wr][wc + 5u] = (f32((word >> 20u) & 15u) - 7.0) * s;
+                tile_w[wr][wc + 6u] = (f32((word >> 24u) & 15u) - 7.0) * s;
+                tile_w[wr][wc + 7u] = (f32((word >> 28u) & 15u) - 7.0) * s;
+            } else {
+                tile_w[wr][wc] = 0.0;
+                tile_w[wr][wc + 1u] = 0.0;
+                tile_w[wr][wc + 2u] = 0.0;
+                tile_w[wr][wc + 3u] = 0.0;
+                tile_w[wr][wc + 4u] = 0.0;
+                tile_w[wr][wc + 5u] = 0.0;
+                tile_w[wr][wc + 6u] = 0.0;
+                tile_w[wr][wc + 7u] = 0.0;
+            }
+        }
+        workgroupBarrier();
+
+        for (var t = 0u; t < 32u; t++) {
+            let x0 = tile_x[ly][t];
+            let x1 = tile_x[ly + 16u][t];
+            let w0 = tile_w[lx][t];
+            let w1 = tile_w[lx + 16u][t];
+            acc00 = fma(x0, w0, acc00);
+            acc01 = fma(x0, w1, acc01);
+            acc10 = fma(x1, w0, acc10);
+            acc11 = fma(x1, w1, acc11);
+        }
+        workgroupBarrier();
+    }
+
+    let m0 = tm * 32u + ly;
+    let m1 = m0 + 16u;
+    let n0 = tn * 32u + lx;
+    let n1 = n0 + 16u;
+
+    if (m0 < u.m && n0 < u.n_chunk) {
+        if (u.has_bias != 0u) { acc00 += bias[u.col_offset + n0]; }
+        y[m0 * u.n_total + u.col_offset + n0] = acc00;
+    }
+    if (m0 < u.m && n1 < u.n_chunk) {
+        if (u.has_bias != 0u) { acc01 += bias[u.col_offset + n1]; }
+        y[m0 * u.n_total + u.col_offset + n1] = acc01;
+    }
+    if (m1 < u.m && n0 < u.n_chunk) {
+        if (u.has_bias != 0u) { acc10 += bias[u.col_offset + n0]; }
+        y[m1 * u.n_total + u.col_offset + n0] = acc10;
+    }
+    if (m1 < u.m && n1 < u.n_chunk) {
+        if (u.has_bias != 0u) { acc11 += bias[u.col_offset + n1]; }
+        y[m1 * u.n_total + u.col_offset + n1] = acc11;
     }
 }
 "#;

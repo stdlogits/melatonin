@@ -4,7 +4,8 @@ use crate::device::UniformArena;
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders::{
-    MATMUL_GEMV_F16_WGSL, MATMUL_GEMV_WGSL, MATMUL_TILED_F16_WGSL, MATMUL_TILED_WGSL,
+    MATMUL_GEMV_F16_WGSL, MATMUL_GEMV_Q4F32_WGSL, MATMUL_GEMV_WGSL, MATMUL_TILED_F16_WGSL,
+    MATMUL_TILED_Q4F32_WGSL, MATMUL_TILED_WGSL,
 };
 use crate::ops::{Ops, dispatch_rows};
 use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
@@ -25,7 +26,7 @@ struct MatmulUniforms {
 impl Ops {
     /// Linear projection `Y = X @ W^T (+ bias)` over all leading dimensions of `X` (`[..., K] -> [..., N]`).
     ///
-    /// Automatically dispatches coalesced GEMV for `M <= 4` (decode) and 16x16 tiled GEMM for `M > 4`
+    /// Automatically dispatches coalesced GEMV for `M <= 4` (decode) and tiled GEMM for `M > 4`
     /// (prefill), iterating over row-sharded `Matrix` chunks when `W` exceeds `max_storage_buffer_binding_size`.
     pub fn linear(
         &self,
@@ -56,23 +57,38 @@ impl Ops {
         let out = self.alloc_tensor("linear-out", out_shape, DType::F32);
 
         let use_gemv = m <= 4;
+        let is_q4 = w.dtype == WeightDtype::Q4F32;
         let (label, wgsl) = match (use_gemv, w.dtype) {
             (true, WeightDtype::F32) => ("matmul-gemv", MATMUL_GEMV_WGSL),
             (true, WeightDtype::F16) => ("matmul-gemv-f16", MATMUL_GEMV_F16_WGSL),
+            (true, WeightDtype::Q4F32) => ("matmul-gemv-q4f32", MATMUL_GEMV_Q4F32_WGSL),
             (false, WeightDtype::F32) => ("matmul-tiled", MATMUL_TILED_WGSL),
             (false, WeightDtype::F16) => ("matmul-tiled-f16", MATMUL_TILED_F16_WGSL),
+            (false, WeightDtype::Q4F32) => ("matmul-tiled-q4f32", MATMUL_TILED_Q4F32_WGSL),
         };
 
-        let entries = [
-            bgl_uniform_dynamic(0),
-            bgl_storage(1, true),
-            bgl_storage(2, true),
-            bgl_storage(3, true),
-            bgl_storage(4, false),
-        ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout(label, wgsl, "main", &entries);
+        let cached = if is_q4 {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, true),
+                bgl_storage(4, false),
+                bgl_storage(5, true),
+            ];
+            self.kernels
+                .get_or_compile_with_layout(label, wgsl, "main", &entries)
+        } else {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, true),
+                bgl_storage(4, false),
+            ];
+            self.kernels
+                .get_or_compile_with_layout(label, wgsl, "main", &entries)
+        };
 
         let bias_buf = bias.map(|b| b.buffer()).unwrap_or(&self.ctx.dummy_storage);
         let has_bias = u32::from(bias.is_some());
@@ -80,6 +96,8 @@ impl Ops {
         for chunk in &w.chunks {
             let total_wg = if use_gemv {
                 chunk.rows.div_ceil(4) * m
+            } else if is_q4 {
+                chunk.rows.div_ceil(32) * m.div_ceil(32)
             } else {
                 chunk.rows.div_ceil(16) * m.div_ceil(16)
             };
@@ -98,35 +116,72 @@ impl Ops {
                 _pad1: 0,
             };
             let (u_chunk, u_off) = uniforms.push(&u);
-            let bg = self
-                .ctx
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(label),
-                    layout: &cached.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniforms.binding(u_chunk),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: x.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: chunk.buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: bias_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: out.buffer().as_entire_binding(),
-                        },
-                    ],
-                });
+            let bg = if is_q4 {
+                let scale_buf = chunk.scales.as_ref().ok_or_else(|| {
+                    MelatoninError::WeightLoad("Q4F32 matrix chunk missing scales buffer".into())
+                })?;
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(label),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(u_chunk),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: x.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: bias_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: out.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: scale_buf.as_entire_binding(),
+                            },
+                        ],
+                    })
+            } else {
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(label),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(u_chunk),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: x.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: bias_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: out.buffer().as_entire_binding(),
+                            },
+                        ],
+                    })
+            };
 
             let pass_label = if self.profiler.is_active() {
                 if n_total >= 32_768 {

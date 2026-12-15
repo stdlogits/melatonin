@@ -3,7 +3,9 @@ use bytemuck::{Pod, Zeroable};
 use crate::device::UniformArena;
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
-use crate::ops::shaders::{ADD_WGSL, ARGMAX_LAST_WGSL, EMBED_F16_WGSL, EMBED_WGSL, SILU_MUL_WGSL};
+use crate::ops::shaders::{
+    ADD_WGSL, ARGMAX_LAST_WGSL, EMBED_F16_WGSL, EMBED_Q4F32_WGSL, EMBED_WGSL, SILU_MUL_WGSL,
+};
 use crate::ops::shaders_b::{
     ADD_POS_EMBED_WGSL, CONCAT_3_WGSL, GELU_MUL_WGSL, SCALE_WGSL, SIGMOID_MUL_WGSL,
     SLICE_LAST_WGSL, SOFTCAP_WGSL, SPLIT_3_WGSL, SPLIT_Q_GATE_WGSL, SPLIT_QKV_WGSL, UNARY_ACT_WGSL,
@@ -65,19 +67,32 @@ impl Ops {
             return Ok(out);
         }
 
-        let entries = [
-            bgl_uniform_dynamic(0),
-            bgl_storage(1, true),
-            bgl_storage(2, true),
-            bgl_storage(3, false),
-        ];
+        let is_q4 = weight.dtype == WeightDtype::Q4F32;
         let (label, wgsl) = match weight.dtype {
             WeightDtype::F32 => ("embed", EMBED_WGSL),
             WeightDtype::F16 => ("embed-f16", EMBED_F16_WGSL),
+            WeightDtype::Q4F32 => ("embed-q4f32", EMBED_Q4F32_WGSL),
         };
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout(label, wgsl, "main", &entries);
+        let cached = if is_q4 {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, true),
+                bgl_storage(4, false),
+            ];
+            self.kernels
+                .get_or_compile_with_layout(label, wgsl, "main", &entries)
+        } else {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+            ];
+            self.kernels
+                .get_or_compile_with_layout(label, wgsl, "main", &entries)
+        };
 
         for chunk in &weight.chunks {
             let u = EmbedUniforms {
@@ -87,31 +102,64 @@ impl Ops {
                 chunk_rows: chunk.rows as u32,
             };
             let (u_chunk, u_off) = uniforms.push(&u);
-            let bg = self
-                .ctx
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("embed"),
-                    layout: &cached.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniforms.binding(u_chunk),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: token_ids.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: chunk.buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: out.buffer().as_entire_binding(),
-                        },
-                    ],
-                });
+            let bg = if is_q4 {
+                let scale_buf = chunk.scales.as_ref().ok_or_else(|| {
+                    MelatoninError::WeightLoad("Q4F32 embed chunk missing scales buffer".into())
+                })?;
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(label),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(u_chunk),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: token_ids.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: scale_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: out.buffer().as_entire_binding(),
+                            },
+                        ],
+                    })
+            } else {
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(label),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(u_chunk),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: token_ids.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: out.buffer().as_entire_binding(),
+                            },
+                        ],
+                    })
+            };
             let mut pass = self.begin_pass(encoder, "embed");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[u_off]);

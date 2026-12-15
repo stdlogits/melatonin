@@ -35,6 +35,13 @@ pub trait WeightSource {
         Ok((shape, packed))
     }
 
+    /// Load a 2D MLC `q4f32_1` matrix as `(shape [rows, cols], q_weight u32s, q_scale f32s)`.
+    fn load_q4_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<u32>, Vec<f32>)> {
+        Err(MelatoninError::Unsupported(format!(
+            "weight source does not contain Q4F32 tensor '{name}'"
+        )))
+    }
+
     /// Optional pre-uploaded GPU matrix (used by streaming async loaders to avoid full-shard copies).
     fn take_preloaded_matrix(&self, _name: &str) -> Option<Matrix> {
         None

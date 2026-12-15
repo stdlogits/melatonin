@@ -72,6 +72,10 @@ struct Qwen35TextConfig {
     mlp_only_layers: Vec<usize>,
     #[serde(default)]
     model_type: Option<String>,
+    #[serde(default)]
+    full_attention_interval: Option<usize>,
+    #[serde(default)]
+    mlc_norms_pre_offset: bool,
 }
 
 pub fn load_qwen3_5(
@@ -116,15 +120,21 @@ pub fn load_qwen3_5(
     } else {
         load_matrix(&ctx, source, "lm_head.weight")?
     };
+    let rms_mode = if cfg.mlc_norms_pre_offset {
+        RmsNormMode::Standard
+    } else {
+        RmsNormMode::ZeroCentered
+    };
     let norm_final = NormLayer::Rms {
         weight: Some(load_vec(&ctx, source, &format!("{prefix}norm.weight"))?),
         eps: cfg.rms_norm_eps,
-        mode: RmsNormMode::ZeroCentered,
+        mode: rms_mode,
     };
 
     let inv_freq = build_default_inv_freq(&ctx, rotary_dim, rope_theta)?;
     let scale = (head_dim as f32).powf(-0.5);
 
+    let interval = cfg.full_attention_interval.unwrap_or(4);
     let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
     for l in 0..cfg.num_hidden_layers {
         let lp = format!("{prefix}layers.{l}");
@@ -132,7 +142,13 @@ pub fn load_qwen3_5(
             .layer_types
             .get(l)
             .map(String::as_str)
-            .unwrap_or("full_attention");
+            .unwrap_or_else(|| {
+                if (l + 1).is_multiple_of(interval) {
+                    "full_attention"
+                } else {
+                    "linear_attention"
+                }
+            });
 
         let n1 = Some(NormLayer::Rms {
             weight: Some(load_vec(
@@ -141,7 +157,7 @@ pub fn load_qwen3_5(
                 &format!("{lp}.input_layernorm.weight"),
             )?),
             eps: cfg.rms_norm_eps,
-            mode: RmsNormMode::ZeroCentered,
+            mode: rms_mode,
         });
         let n2 = Some(NormLayer::Rms {
             weight: Some(load_vec(
@@ -150,7 +166,7 @@ pub fn load_qwen3_5(
                 &format!("{lp}.post_attention_layernorm.weight"),
             )?),
             eps: cfg.rms_norm_eps,
-            mode: RmsNormMode::ZeroCentered,
+            mode: rms_mode,
         });
 
         let mixer = if layer_type == "linear_attention" {
@@ -212,7 +228,7 @@ pub fn load_qwen3_5(
                     NormLayer::Rms {
                         weight: Some(load_vec(&ctx, source, &format!("{mp}.q_norm.weight"))?),
                         eps: cfg.rms_norm_eps,
-                        mode: RmsNormMode::ZeroCentered,
+                        mode: rms_mode,
                     },
                     false,
                 )),
@@ -220,7 +236,7 @@ pub fn load_qwen3_5(
                     NormLayer::Rms {
                         weight: Some(load_vec(&ctx, source, &format!("{mp}.k_norm.weight"))?),
                         eps: cfg.rms_norm_eps,
-                        mode: RmsNormMode::ZeroCentered,
+                        mode: rms_mode,
                     },
                     false,
                 )),

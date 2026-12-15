@@ -25,6 +25,10 @@ impl DType {
 pub enum WeightDtype {
     F32,
     F16,
+    /// MLC `q4f32_1`: 4-bit unsigned nibbles packed 8 per `u32` (`[rows, cols / 8]`),
+    /// symmetric zero-point `7`, with one `f32` scale per group of 32 input elements
+    /// (`[rows, cols / 32]`): `w = (f32((word >> (4 * i)) & 15) - 7.0) * scale[row, col / 32]`.
+    Q4F32,
 }
 
 /// Size-bucketed pool of reusable GPU storage buffers for scratch activations.
@@ -285,6 +289,8 @@ impl Tensor {
 #[derive(Clone)]
 pub struct MatrixChunk {
     pub buffer: Arc<wgpu::Buffer>,
+    /// Optional per-group `f32` scale buffer (`[rows, cols / 32]`) for `WeightDtype::Q4F32`.
+    pub scales: Option<Arc<wgpu::Buffer>>,
     pub row_start: usize,
     pub rows: usize,
     pub cols: usize,
@@ -339,6 +345,7 @@ impl Matrix {
                 Arc::new(ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)));
             chunks.push(MatrixChunk {
                 buffer,
+                scales: None,
                 row_start,
                 rows: count,
                 cols,
@@ -395,6 +402,7 @@ impl Matrix {
                 Arc::new(ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)));
             chunks.push(MatrixChunk {
                 buffer,
+                scales: None,
                 row_start,
                 rows: count,
                 cols,
@@ -406,6 +414,87 @@ impl Matrix {
             rows,
             cols,
             dtype: WeightDtype::F16,
+            chunks,
+        })
+    }
+
+    /// Create an MLC `q4f32_1` weight matrix (`[rows, cols]`, `cols % 32 == 0`).
+    /// - `q_weight`: `[rows * (cols / 8)]` packed `u32` words (8 unsigned 4-bit nibbles per word).
+    /// - `q_scale`: `[rows * (cols / 32)]` `f32` per-group scales (group size 32, zero-point 7).
+    ///
+    /// Automatically row-shards both `q_weight` and `q_scale` identically to fit under
+    /// `max_storage_buffer_binding_size`.
+    pub fn from_q4_f32(
+        ctx: &GpuContext,
+        label: &str,
+        rows: usize,
+        cols: usize,
+        q_weight: &[u32],
+        q_scale: &[f32],
+    ) -> Result<Self> {
+        if cols == 0 || !cols.is_multiple_of(32) {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "q4f32 matrix {label} cols {cols} must be a positive multiple of 32"
+            )));
+        }
+        let k_words = cols / 8;
+        let k_groups = cols / 32;
+        if rows * k_words != q_weight.len() {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "q4f32 matrix {label} shape [{rows}, {cols}] expects {} u32 words, got {}",
+                rows * k_words,
+                q_weight.len()
+            )));
+        }
+        if rows * k_groups != q_scale.len() {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "q4f32 matrix {label} shape [{rows}, {cols}] expects {} f32 scales, got {}",
+                rows * k_groups,
+                q_scale.len()
+            )));
+        }
+        let max_binding = ctx.limits.max_storage_buffer_binding_size as usize;
+        let row_bytes = k_words * std::mem::size_of::<u32>();
+        let max_rows_per_chunk = (max_binding / row_bytes.max(1)).max(1);
+        // Align chunk rows to 32 when sharding (matches 32x32 tiled Q4 GEMM)
+        let chunk_rows = if max_rows_per_chunk >= rows {
+            rows
+        } else {
+            (max_rows_per_chunk / 32).max(1) * 32
+        };
+
+        let mut chunks = Vec::new();
+        let mut row_start = 0;
+        while row_start < rows {
+            let count = (rows - row_start).min(chunk_rows);
+            let w_slice = &q_weight[row_start * k_words..(row_start + count) * k_words];
+            let s_slice = &q_scale[row_start * k_groups..(row_start + count) * k_groups];
+            let chunk_label = if chunks.is_empty() && count == rows {
+                label.to_owned()
+            } else {
+                format!("{label}#q4chunk{}", chunks.len())
+            };
+            let scale_label = format!("{chunk_label}.scale");
+            let buffer = Arc::new(
+                ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(w_slice)),
+            );
+            let scales = Arc::new(
+                ctx.create_storage_buffer_init(&scale_label, bytemuck::cast_slice(s_slice)),
+            );
+            chunks.push(MatrixChunk {
+                buffer,
+                scales: Some(scales),
+                row_start,
+                rows: count,
+                cols,
+            });
+            row_start += count;
+        }
+
+        Ok(Self {
+            rows,
+            cols,
+            dtype: WeightDtype::Q4F32,
             chunks,
         })
     }
@@ -434,8 +523,53 @@ impl Matrix {
         match self.dtype {
             WeightDtype::F32 => (self.rows * self.cols * 4) as u64,
             WeightDtype::F16 => (self.rows * self.cols.div_ceil(2) * 4) as u64,
+            WeightDtype::Q4F32 => {
+                (self.rows * (self.cols / 8) * 4 + self.rows * (self.cols / 32) * 4) as u64
+            }
         }
     }
+}
+
+/// Dequantize an MLC `q4f32_1` matrix on CPU to row-major `[rows, cols]` `f32`:
+/// `w[r, c] = (f32((q_weight[r, c/8] >> (4 * (c % 8))) & 15) - 7.0) * q_scale[r, c/32]`.
+pub fn dequantize_q4_f32_cpu(
+    rows: usize,
+    cols: usize,
+    q_weight: &[u32],
+    q_scale: &[f32],
+) -> Result<Vec<f32>> {
+    if cols == 0 || !cols.is_multiple_of(32) {
+        return Err(MelatoninError::ShapeMismatch(format!(
+            "dequantize_q4_f32_cpu cols {cols} must be a positive multiple of 32"
+        )));
+    }
+    let k_words = cols / 8;
+    let k_groups = cols / 32;
+    if q_weight.len() != rows * k_words || q_scale.len() != rows * k_groups {
+        return Err(MelatoninError::ShapeMismatch(format!(
+            "dequantize_q4_f32_cpu shape mismatch for [{rows}, {cols}]: words={}, scales={}",
+            q_weight.len(),
+            q_scale.len()
+        )));
+    }
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let w_row = &q_weight[r * k_words..(r + 1) * k_words];
+        let s_row = &q_scale[r * k_groups..(r + 1) * k_groups];
+        let o_row = &mut out[r * cols..(r + 1) * cols];
+        for g in 0..k_groups {
+            let s = s_row[g];
+            for wi in 0..4 {
+                let word = w_row[g * 4 + wi];
+                let base = g * 32 + wi * 8;
+                for nib in 0..8 {
+                    let q = ((word >> (nib * 4)) & 15) as f32;
+                    o_row[base + nib] = (q - 7.0) * s;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Pack row-major `[rows, cols]` f32 values into `[rows, ceil(cols / 2)]` `u32` words

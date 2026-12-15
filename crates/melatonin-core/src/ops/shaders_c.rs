@@ -465,3 +465,80 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     out[i * u.total_rows + u.row_start + local_r] = val;
 }
 "#;
+
+/// Gather rows from a (possibly row-sharded) MLC `q4f32_1` GPU weight `Matrix`, dequantizing to f32.
+pub const MATRIX_GATHER_ROWS_Q4F32_WGSL: &str = r#"
+struct Uniforms {
+    n_ids: u32,
+    cols: u32,
+    row_start: u32,
+    chunk_rows: u32,
+    is_f16: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> row_ids: array<u32>;
+@group(0) @binding(2) var<storage, read> weight_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> scales: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * 65535u * 256u;
+    let total = u.n_ids * u.cols;
+    if (idx >= total) { return; }
+    let c = idx % u.cols;
+    let i = idx / u.cols;
+    let r = row_ids[i];
+    if (r >= u.row_start && r < u.row_start + u.chunk_rows) {
+        let local_r = r - u.row_start;
+        let k_words = u.cols >> 3u;
+        let k_groups = u.cols >> 5u;
+        let word = weight_u32[local_r * k_words + (c >> 3u)];
+        let nib = (word >> ((c & 7u) * 4u)) & 15u;
+        let s = scales[local_r * k_groups + (c >> 5u)];
+        out[idx] = (f32(nib) - 7.0) * s;
+    }
+}
+"#;
+
+/// Gather columns from a (possibly row-sharded) MLC `q4f32_1` GPU weight `Matrix` into
+/// `[n_ids, total_rows]` f32 (each column `col_ids[i]` becomes output row `i`).
+pub const MATRIX_GATHER_COLS_Q4F32_WGSL: &str = r#"
+struct Uniforms {
+    n_ids: u32,
+    cols: u32,
+    total_rows: u32,
+    row_start: u32,
+    chunk_rows: u32,
+    is_f16: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> col_ids: array<u32>;
+@group(0) @binding(2) var<storage, read> weight_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> scales: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * 65535u * 256u;
+    let total = u.n_ids * u.chunk_rows;
+    if (idx >= total) { return; }
+    let local_r = idx % u.chunk_rows;
+    let i = idx / u.chunk_rows;
+    let c = col_ids[i];
+    if (c >= u.cols) { return; }
+    let k_words = u.cols >> 3u;
+    let k_groups = u.cols >> 5u;
+    let word = weight_u32[local_r * k_words + (c >> 3u)];
+    let nib = (word >> ((c & 7u) * 4u)) & 15u;
+    let s = scales[local_r * k_groups + (c >> 5u)];
+    out[i * u.total_rows + u.row_start + local_r] = (f32(nib) - 7.0) * s;
+}
+"#;

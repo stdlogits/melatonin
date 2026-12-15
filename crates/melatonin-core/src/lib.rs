@@ -3,6 +3,7 @@ pub mod device;
 pub mod error;
 pub mod hooks;
 pub mod kernel;
+pub mod mlc;
 pub mod model;
 pub mod ops;
 pub mod site;
@@ -18,6 +19,10 @@ pub use hooks::{
     PatchSource, Phase, PhaseFilter, PositionSpec, PreparedHookProgram, ReadResult, ReadSpec,
     RunContext, SiteAction, WriteOp,
 };
+pub use mlc::{
+    MlcModelMeta, decode_mlc_f32_bytes, decode_mlc_u32_bytes, normalize_mlc_config,
+    upload_mlc_q4_pair,
+};
 pub use model::{HeadWeights, LensMatrix, LoadedModel, MemoryStats, ModelInfo, NeuronWeights};
 pub use ops::Ops;
 pub use ops::hook_ops::{CustomWgslCall, CustomWgslOutput};
@@ -27,7 +32,7 @@ pub use ops::interp::{
 };
 pub use ops::profiler::OpTimingEntry;
 pub use site::{SiteDescriptor, SiteId, SiteKind};
-pub use tensor::{DType, Matrix, Tensor, WeightDtype};
+pub use tensor::{DType, Matrix, Tensor, WeightDtype, dequantize_q4_f32_cpu};
 pub use weights::{
     InMemorySafetensors, PreloadedWeightSource, WeightSource, decode_raw_f16_packed, decode_raw_f32,
 };
@@ -36,5 +41,7 @@ pub use wire::{
     WireWorkgroups, decode_hook_program_wire, encode_hook_program_wire,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use mlc::MlcDir;
 #[cfg(not(target_arch = "wasm32"))]
 pub use weights::SafetensorsDir;

@@ -193,6 +193,11 @@ impl LoadedModel {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_dir(ctx: Arc<GpuContext>, dir: impl AsRef<std::path::Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        if dir.join("tensor-cache.json").exists() && dir.join("mlc-chat-config.json").exists() {
+            let source = crate::mlc::MlcDir::open(dir)?;
+            return Self::load(ctx, &source);
+        }
         let source = crate::weights::SafetensorsDir::open(dir)?;
         Self::load(ctx, &source)
     }
@@ -203,6 +208,11 @@ impl LoadedModel {
         dir: impl AsRef<std::path::Path>,
         dtype: WeightDtype,
     ) -> Result<Self> {
+        let dir = dir.as_ref();
+        if dir.join("tensor-cache.json").exists() && dir.join("mlc-chat-config.json").exists() {
+            let source = crate::mlc::MlcDir::open(dir)?.with_weight_dtype(dtype);
+            return Self::load(ctx, &source);
+        }
         let source = crate::weights::SafetensorsDir::open(dir)?.with_weight_dtype(dtype);
         Self::load(ctx, &source)
     }
