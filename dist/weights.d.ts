@@ -61,6 +61,33 @@ export declare class InMemoryWeightSource implements WeightSource {
 }
 /** Parse a safetensors header using only two small range reads (`8` bytes + JSON header). */
 export declare function parseSafetensorsHeader(source: WeightSource, shardPath: string): Promise<ParsedShardHeader>;
+export interface MlcTensorRecord {
+    name: string;
+    dtype: string;
+    shape: number[];
+    format?: string;
+    byteOffset: number;
+    nbytes: number;
+}
+export interface MlcShardRecord {
+    dataPath: string;
+    nbytes: number;
+    records: MlcTensorRecord[];
+}
+export interface MlcTensorCacheManifest {
+    metadata: {
+        ParamSize: number;
+        ParamBytes?: number;
+        BitsPerParam?: number;
+    };
+    records: MlcShardRecord[];
+}
+/**
+ * Stream an MLC `q4f32_1` checkpoint (`tensor-cache.json` + `params_shard_*.bin`) from any
+ * `WeightSource` (HTTP Range, in-memory, or OPFS Blob) straight into a `WasmWeightBuilder`,
+ * fetching one tensor / Q4 pair at a time via `readRange`.
+ */
+export declare function streamMlcWeightsToBuilder(source: WeightSource, addDirect: (name: string, dtype: string, format: string, shape: Uint32Array, raw: Uint8Array) => void, addQ4Pair: (baseName: string, totalRows: number, cols: number, qWeightRaw: Uint8Array, qScaleRaw: Uint8Array, scaleDtype: string, scaleFormat: string) => void, onProgress?: (p: LoadProgress) => void, preloadedCacheJson?: string): Promise<void>;
 /**
  * Stream all text-model tensors from a `WeightSource` into a `WasmWeightBuilder` one tensor
  * at a time so peak wasm linear memory stays bounded by the single largest tensor.

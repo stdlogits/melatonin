@@ -2,11 +2,11 @@
  * `@stdlogits/melatonin` — WebGPU interpretability engine for browser & native.
  */
 import { WasmGpuContext, WasmLensMatrix, WasmModel, WasmPreparedHookProgram, WasmSae, WasmSession } from "./wasm/melatonin_wasm.js";
-import { HttpRangeWeightSource, InMemoryWeightSource, LoadProgress, WeightSource, streamWeightsToBuilder } from "./weights.js";
+import { HttpRangeWeightSource, InMemoryWeightSource, LoadProgress, WeightSource, streamMlcWeightsToBuilder, streamWeightsToBuilder } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
-export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamWeightsToBuilder, };
+export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamMlcWeightsToBuilder, streamWeightsToBuilder, };
 export type { LoadProgress, WeightSource };
-export type WeightDtype = "f16" | "f32";
+export type WeightDtype = "f16" | "f32" | "q4f32";
 /** Current supported `HookProgram` wire format version (matches `melatonin_core::HOOK_PROGRAM_WIRE_VERSION`). */
 export declare const HOOK_PROGRAM_WIRE_VERSION = 1;
 /** Bitmask flag in `HookContext::flags` indicating a cold sequence start (`pos_offset == 0 && phase == prefill`). */
@@ -323,7 +323,11 @@ export declare class MelatoninModel {
     private constructor();
     /**
      * Load a model by streaming tensors from any `WeightSource` (HTTP range, OPFS, or in-memory)
-     * directly into WebGPU buffers. Defaults to packed f16 weight storage (`"f16"`).
+     * directly into WebGPU buffers.
+     *
+     * Automatically detects published MLC `q4f32_1` repositories (`tensor-cache.json` +
+     * `mlc-chat-config.json` + `params_shard_*.bin`) vs Hugging Face safetensors checkpoints
+     * (`config.json` + `*.safetensors`). Safetensors checkpoints default to packed f16 (`"f16"`).
      */
     static load(source: WeightSource, options?: LoadModelOptions): Promise<MelatoninModel>;
     /** Convenience loader for a Hugging Face repository ID over CORS HTTP range requests. */
