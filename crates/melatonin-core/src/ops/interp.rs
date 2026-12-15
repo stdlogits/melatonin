@@ -12,9 +12,10 @@ use crate::device::{GpuContext, UniformArena};
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders_c::{
-    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, MATRIX_GATHER_COLS_Q4F32_WGSL, MATRIX_GATHER_COLS_WGSL,
-    MATRIX_GATHER_ROWS_Q4F32_WGSL, MATRIX_GATHER_ROWS_WGSL, SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL,
-    VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
+    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, LOGITS_RADIX_HIST_WGSL, LOGITS_SPARSE_ADJUST_WGSL,
+    LOGITS_THRESHOLD_GATHER_WGSL, LOGITS_TIE_BLOCK_COUNT_WGSL, MATRIX_GATHER_COLS_Q4F32_WGSL,
+    MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_Q4F32_WGSL, MATRIX_GATHER_ROWS_WGSL, SAE_ACT_WGSL,
+    TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
 };
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
@@ -113,6 +114,97 @@ struct MatrixGatherColsUniforms {
     is_f16: u32,
     _pad0: u32,
     _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LogitsSparseAdjustUniforms {
+    n: u32,
+    vocab: u32,
+    presence: f32,
+    frequency: f32,
+    mode: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LogitsRadixHistUniforms {
+    vocab: u32,
+    prefix_val: u32,
+    prefix_mask: u32,
+    shift: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LogitsTieBlockCountUniforms {
+    vocab: u32,
+    thresh: u32,
+    grid_x: u32,
+    _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LogitsThresholdGatherUniforms {
+    vocab: u32,
+    thresh: u32,
+    tie_id_limit: u32,
+    capacity: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+/// Sparse presence and frequency penalties applied before exact device-side top-K selection.
+///
+/// For each `(token_id, count)` with `count > 0`:
+/// `logits[token_id] -= frequency * (count as f32) + presence`.
+#[derive(Debug, Clone, Default)]
+pub struct LogitPenalties {
+    pub presence: f32,
+    pub frequency: f32,
+    pub counts: Vec<(u32, u32)>,
+}
+
+/// Options for exact device-side top-K selection on a logits row.
+///
+/// Penalties are applied first, followed by additive `bias` entries, matching OpenAI / drowse
+/// sampling order.
+#[derive(Debug, Clone, Default)]
+pub struct TopKLogitsOptions {
+    pub bias: Vec<(u32, f32)>,
+    pub penalties: Option<LogitPenalties>,
+}
+
+/// Exact top-K `(token_id, adjusted_logit)` pairs in descending logit order with ties broken by
+/// lower token ID.
+#[derive(Debug, Clone)]
+pub struct TopKLogitsResult {
+    pub ids: Vec<u32>,
+    pub logits: Vec<f32>,
+}
+
+#[inline]
+fn f32_to_ordered_u32_cpu(v: f32) -> u32 {
+    let b_raw = v.to_bits();
+    if (b_raw & 0x7F80_0000) == 0x7F80_0000 && (b_raw & 0x007F_FFFF) != 0 {
+        return 0;
+    }
+    let b = if (b_raw & 0x7FFF_FFFF) == 0 { 0 } else { b_raw };
+    if (b & 0x8000_0000) != 0 {
+        !b
+    } else {
+        b ^ 0x8000_0000
+    }
 }
 
 /// Output of a GPU R-lens or logit-lens read across `N` rows.
@@ -1694,5 +1786,567 @@ impl Ops {
             top_ids,
             top_probs,
         })
+    }
+
+    /// Exact device-side top-K selection on the last row of a GPU logits tensor (`[V]` or `[..., V]`),
+    /// optionally applying sparse presence/frequency penalties followed by sparse additive logit bias.
+    ///
+    /// Exact for arbitrary `k` (including `k = 1024+` on 262k vocabularies): returns `(ids, logits)`
+    /// in descending logit order with ties broken by lower token ID, identical to sorting on host.
+    pub async fn top_k_logits_async(
+        &self,
+        logits: &Tensor,
+        k: usize,
+        opts: &TopKLogitsOptions,
+    ) -> Result<TopKLogitsResult> {
+        self.ctx.check_not_lost()?;
+        let shape = logits.shape();
+        let vocab = *shape.last().ok_or_else(|| {
+            MelatoninError::ShapeMismatch("top_k_logits expects logits of rank >= 1".into())
+        })?;
+        let n_rows = logits.numel() / vocab.max(1);
+        if n_rows == 0 || vocab == 0 {
+            return Err(MelatoninError::ShapeMismatch("empty logits tensor".into()));
+        }
+        if k == 0 {
+            return Ok(TopKLogitsResult {
+                ids: Vec::new(),
+                logits: Vec::new(),
+            });
+        }
+        let k = k.min(vocab);
+
+        // Deduplicate & validate sparse penalties and biases on host so GPU updates are race-free.
+        let mut pen_ids: Vec<u32> = Vec::new();
+        let mut pen_counts: Vec<u32> = Vec::new();
+        let (presence, frequency) = if let Some(p) = &opts.penalties {
+            if p.presence != 0.0 || p.frequency != 0.0 {
+                let mut merged = std::collections::HashMap::<u32, u32>::new();
+                for &(id, cnt) in &p.counts {
+                    if (id as usize) >= vocab {
+                        return Err(MelatoninError::ShapeMismatch(format!(
+                            "penalty token id {id} out of range for vocab {vocab}"
+                        )));
+                    }
+                    if cnt > 0 {
+                        let e = merged.entry(id).or_insert(0);
+                        *e = e.saturating_add(cnt);
+                    }
+                }
+                for (id, cnt) in merged {
+                    pen_ids.push(id);
+                    pen_counts.push(cnt);
+                }
+            }
+            (p.presence, p.frequency)
+        } else {
+            (0.0, 0.0)
+        };
+
+        let mut bias_ids: Vec<u32> = Vec::new();
+        let mut bias_bits: Vec<u32> = Vec::new();
+        if !opts.bias.is_empty() {
+            let mut merged = std::collections::HashMap::<u32, f32>::new();
+            for &(id, val) in &opts.bias {
+                if (id as usize) >= vocab {
+                    return Err(MelatoninError::ShapeMismatch(format!(
+                        "logit_bias token id {id} out of range for vocab {vocab}"
+                    )));
+                }
+                *merged.entry(id).or_insert(0.0) += val;
+            }
+            for (id, val) in merged {
+                if val != 0.0 {
+                    bias_ids.push(id);
+                    bias_bits.push(val.to_bits());
+                }
+            }
+        }
+
+        let needs_copy = n_rows > 1 || !pen_ids.is_empty() || !bias_ids.is_empty();
+        let work_row = if needs_copy {
+            let row_bytes = (vocab * 4) as u64;
+            let src_off = ((n_rows - 1) as u64) * row_bytes;
+            let dst = self.alloc_tensor("topk-logits-row", vec![vocab], DType::F32);
+            let mut uniforms = self.new_uniform_arena();
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("topk-logits-adjust"),
+                });
+            enc.copy_buffer_to_buffer(logits.buffer(), src_off, dst.buffer(), 0, row_bytes);
+
+            let adjust_entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+            ];
+            let cached = if !pen_ids.is_empty() || !bias_ids.is_empty() {
+                Some(self.kernels.get_or_compile_with_layout(
+                    "logits-sparse-adjust",
+                    LOGITS_SPARSE_ADJUST_WGSL,
+                    "main",
+                    &adjust_entries,
+                ))
+            } else {
+                None
+            };
+
+            if !pen_ids.is_empty() {
+                let ids_t = Tensor::from_u32_slice(
+                    &self.ctx,
+                    "topk-pen-ids",
+                    vec![pen_ids.len()],
+                    &pen_ids,
+                )?;
+                let cnt_t = Tensor::from_u32_slice(
+                    &self.ctx,
+                    "topk-pen-cnt",
+                    vec![pen_counts.len()],
+                    &pen_counts,
+                )?;
+                let (wx, wy) = dispatch_2d(pen_ids.len(), 256);
+                let u = LogitsSparseAdjustUniforms {
+                    n: pen_ids.len() as u32,
+                    vocab: vocab as u32,
+                    presence,
+                    frequency,
+                    mode: 0,
+                    grid_x: wx,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let (uc, uo) = uniforms.push(&u);
+                let c = cached.as_ref().unwrap();
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("topk-penalties"),
+                        layout: &c.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ids_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: cnt_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: dst.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut pass = self.begin_pass(&mut enc, "topk-penalties");
+                pass.set_pipeline(&c.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(wx, wy, 1);
+            }
+
+            if !bias_ids.is_empty() {
+                let ids_t = Tensor::from_u32_slice(
+                    &self.ctx,
+                    "topk-bias-ids",
+                    vec![bias_ids.len()],
+                    &bias_ids,
+                )?;
+                let val_t = Tensor::from_u32_slice(
+                    &self.ctx,
+                    "topk-bias-vals",
+                    vec![bias_bits.len()],
+                    &bias_bits,
+                )?;
+                let (wx, wy) = dispatch_2d(bias_ids.len(), 256);
+                let u = LogitsSparseAdjustUniforms {
+                    n: bias_ids.len() as u32,
+                    vocab: vocab as u32,
+                    presence: 0.0,
+                    frequency: 0.0,
+                    mode: 1,
+                    grid_x: wx,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let (uc, uo) = uniforms.push(&u);
+                let c = cached.as_ref().unwrap();
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("topk-bias"),
+                        layout: &c.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ids_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: val_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: dst.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut pass = self.begin_pass(&mut enc, "topk-bias");
+                pass.set_pipeline(&c.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(wx, wy, 1);
+            }
+
+            uniforms.upload();
+            self.ctx.queue.submit([enc.finish()]);
+            dst
+        } else {
+            logits.reshape(vec![vocab])?
+        };
+
+        // Fast path for tiny vocabularies (<= 4096 elements = <= 16 KiB): direct single readback.
+        let max_gather = (k.saturating_mul(4)).max(4096).min(vocab);
+        if vocab <= max_gather {
+            let host = work_row.to_vec_f32_async(&self.ctx).await?;
+            let mut pairs: Vec<(u32, f32)> = host
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (i as u32, v))
+                .collect();
+            pairs.sort_unstable_by(|a, b| {
+                f32_to_ordered_u32_cpu(b.1)
+                    .cmp(&f32_to_ordered_u32_cpu(a.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            pairs.truncate(k);
+            let mut ids = Vec::with_capacity(k);
+            let mut vals = Vec::with_capacity(k);
+            for (id, v) in pairs {
+                ids.push(id);
+                vals.push(v);
+            }
+            return Ok(TopKLogitsResult { ids, logits: vals });
+        }
+
+        // Exact 4-pass 8-bit GPU radix select with early exit when candidate set <= max_gather.
+        let hist_entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, false),
+        ];
+        let hist_pipe = self.kernels.get_or_compile_with_layout(
+            "logits-radix-hist",
+            LOGITS_RADIX_HIST_WGSL,
+            "main",
+            &hist_entries,
+        );
+        let hist_buf = self.ctx.create_storage_buffer("topk-hist", 256 * 4);
+        let hist_stg = self
+            .ctx
+            .create_staging_read_buffer("topk-hist-stg", 256 * 4);
+        let (wx_v, wy_v) = dispatch_2d(vocab, 256);
+
+        let mut prefix_val: u32 = 0;
+        let mut prefix_mask: u32 = 0;
+        let mut strictly_above: usize = 0;
+        let mut chosen_thresh: u32 = 0;
+        let mut chosen_tie_limit: u32 = vocab as u32;
+        let mut gather_cap: usize = 0;
+        let mut early_exited = false;
+
+        for pass_idx in 0..4u32 {
+            let shift = 24 - pass_idx * 8;
+            let mut uniforms = self.new_uniform_arena();
+            let u = LogitsRadixHistUniforms {
+                vocab: vocab as u32,
+                prefix_val,
+                prefix_mask,
+                shift,
+                grid_x: wx_v,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let (uc, uo) = uniforms.push(&u);
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("topk-radix-hist"),
+                    layout: &hist_pipe.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: work_row.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: hist_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("topk-radix-hist"),
+                });
+            enc.clear_buffer(&hist_buf, 0, None);
+            {
+                let mut pass = self.begin_pass(&mut enc, "topk-radix-hist");
+                pass.set_pipeline(&hist_pipe.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(wx_v, wy_v, 1);
+            }
+            enc.copy_buffer_to_buffer(&hist_buf, 0, &hist_stg, 0, 256 * 4);
+            uniforms.upload();
+            self.ctx.queue.submit([enc.finish()]);
+            let hist = self.ctx.read_staging_u32_async(&hist_stg, 256).await?;
+
+            let mut found_bucket = 0u32;
+            let mut bucket_count = 0usize;
+            for b in (0..256u32).rev() {
+                let c = hist[b as usize] as usize;
+                if strictly_above + c >= k {
+                    found_bucket = b;
+                    bucket_count = c;
+                    break;
+                }
+                strictly_above += c;
+            }
+            prefix_val |= found_bucket << shift;
+            prefix_mask |= 0xFFu32 << shift;
+
+            if strictly_above + bucket_count <= max_gather {
+                chosen_thresh = prefix_val;
+                chosen_tie_limit = vocab as u32;
+                gather_cap = strictly_above + bucket_count;
+                early_exited = true;
+                break;
+            }
+        }
+
+        if !early_exited {
+            // Massive exact ties at `T = prefix_val`: find the exact 256-id block cutoff so we
+            // gather only the lowest-ID ties (at most `k + 255` elements total).
+            let needed_ties = k - strictly_above;
+            let num_blocks = vocab.div_ceil(256);
+            let tie_entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, false),
+            ];
+            let tie_pipe = self.kernels.get_or_compile_with_layout(
+                "logits-tie-block-count",
+                LOGITS_TIE_BLOCK_COUNT_WGSL,
+                "main",
+                &tie_entries,
+            );
+            let block_buf = self
+                .ctx
+                .create_storage_buffer("topk-tie-blocks", (num_blocks * 4) as u64);
+            let block_stg = self
+                .ctx
+                .create_staging_read_buffer("topk-tie-blocks-stg", (num_blocks * 4) as u64);
+            let mut uniforms = self.new_uniform_arena();
+            let u = LogitsTieBlockCountUniforms {
+                vocab: vocab as u32,
+                thresh: prefix_val,
+                grid_x: wx_v,
+                _pad0: 0,
+            };
+            let (uc, uo) = uniforms.push(&u);
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("topk-tie-blocks"),
+                    layout: &tie_pipe.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: work_row.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: block_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("topk-tie-blocks"),
+                });
+            {
+                let mut pass = self.begin_pass(&mut enc, "topk-tie-blocks");
+                pass.set_pipeline(&tie_pipe.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(wx_v, wy_v, 1);
+            }
+            enc.copy_buffer_to_buffer(&block_buf, 0, &block_stg, 0, (num_blocks * 4) as u64);
+            uniforms.upload();
+            self.ctx.queue.submit([enc.finish()]);
+            let block_counts = self
+                .ctx
+                .read_staging_u32_async(&block_stg, num_blocks)
+                .await?;
+
+            let mut cum_ties = 0usize;
+            let mut cutoff_block = num_blocks.saturating_sub(1);
+            for (b, &c) in block_counts.iter().enumerate() {
+                cum_ties += c as usize;
+                if cum_ties >= needed_ties {
+                    cutoff_block = b;
+                    break;
+                }
+            }
+            chosen_thresh = prefix_val;
+            chosen_tie_limit = (((cutoff_block + 1) * 256).min(vocab)) as u32;
+            gather_cap = strictly_above + cum_ties;
+        }
+
+        // Gather all `gather_cap` candidate `(id, logit)` pairs on GPU and read back only those.
+        let gather_entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, false),
+            bgl_storage(3, false),
+            bgl_storage(4, false),
+        ];
+        let gather_pipe = self.kernels.get_or_compile_with_layout(
+            "logits-threshold-gather",
+            LOGITS_THRESHOLD_GATHER_WGSL,
+            "main",
+            &gather_entries,
+        );
+        let cap_bytes = (gather_cap.max(1) * 4) as u64;
+        let count_buf = self.ctx.create_storage_buffer("topk-cnt", 4);
+        let out_ids_buf = self.ctx.create_storage_buffer("topk-ids", cap_bytes);
+        let out_vals_buf = self.ctx.create_storage_buffer("topk-vals", cap_bytes);
+        let count_stg = self.ctx.create_staging_read_buffer("topk-cnt-stg", 4);
+        let ids_stg = self
+            .ctx
+            .create_staging_read_buffer("topk-ids-stg", cap_bytes);
+        let vals_stg = self
+            .ctx
+            .create_staging_read_buffer("topk-vals-stg", cap_bytes);
+
+        let mut uniforms = self.new_uniform_arena();
+        let u = LogitsThresholdGatherUniforms {
+            vocab: vocab as u32,
+            thresh: chosen_thresh,
+            tie_id_limit: chosen_tie_limit,
+            capacity: gather_cap as u32,
+            grid_x: wx_v,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let (uc, uo) = uniforms.push(&u);
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("topk-gather"),
+                layout: &gather_pipe.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: work_row.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: count_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out_ids_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out_vals_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("topk-gather"),
+            });
+        enc.clear_buffer(&count_buf, 0, None);
+        {
+            let mut pass = self.begin_pass(&mut enc, "topk-gather");
+            pass.set_pipeline(&gather_pipe.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx_v, wy_v, 1);
+        }
+        enc.copy_buffer_to_buffer(&count_buf, 0, &count_stg, 0, 4);
+        enc.copy_buffer_to_buffer(&out_ids_buf, 0, &ids_stg, 0, cap_bytes);
+        enc.copy_buffer_to_buffer(&out_vals_buf, 0, &vals_stg, 0, cap_bytes);
+        uniforms.upload();
+        self.ctx.queue.submit([enc.finish()]);
+
+        let actual_count =
+            (self.ctx.read_staging_u32_async(&count_stg, 1).await?[0] as usize).min(gather_cap);
+        let raw_ids = self
+            .ctx
+            .read_staging_u32_async(&ids_stg, actual_count)
+            .await?;
+        let raw_vals = self
+            .ctx
+            .read_staging_f32_async(&vals_stg, actual_count)
+            .await?;
+
+        let mut pairs: Vec<(u32, f32)> = raw_ids.into_iter().zip(raw_vals).collect();
+        pairs.sort_unstable_by(|a, b| {
+            f32_to_ordered_u32_cpu(b.1)
+                .cmp(&f32_to_ordered_u32_cpu(a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        pairs.truncate(k);
+        let mut ids = Vec::with_capacity(pairs.len());
+        let mut vals = Vec::with_capacity(pairs.len());
+        for (id, v) in pairs {
+            ids.push(id);
+            vals.push(v);
+        }
+        Ok(TopKLogitsResult { ids, logits: vals })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn top_k_logits_blocking(
+        &self,
+        logits: &Tensor,
+        k: usize,
+        opts: &TopKLogitsOptions,
+    ) -> Result<TopKLogitsResult> {
+        pollster::block_on(self.top_k_logits_async(logits, k, opts))
     }
 }

@@ -12,7 +12,7 @@ pub mod weights;
 pub mod wire;
 
 pub use cache::{LayerCache, Session, StateBank};
-pub use device::GpuContext;
+pub use device::{DeviceLostInfo, GpuContext};
 pub use error::{MelatoninError, Result};
 pub use hooks::{
     CustomWorkgroups, ForwardOutput, HOOK_FLAG_COLD, HookAction, HookProgram, LogitsMode,
@@ -23,12 +23,15 @@ pub use mlc::{
     MlcModelMeta, decode_mlc_f32_bytes, decode_mlc_u32_bytes, normalize_mlc_config,
     upload_mlc_q4_pair,
 };
-pub use model::{HeadWeights, LensMatrix, LoadedModel, MemoryStats, ModelInfo, NeuronWeights};
+pub use model::{
+    HeadWeights, LensMatrix, LoadedModel, MemoryStats, ModelInfo, NeuronWeights, NormKind,
+    NormWeights,
+};
 pub use ops::Ops;
 pub use ops::hook_ops::{CustomWgslCall, CustomWgslOutput};
 pub use ops::interp::{
-    FootprintReadResult, LensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
-    TopUnitsResult,
+    FootprintReadResult, LensReadResult, LogitPenalties, SaeTopKResult, SaeWeights, SampleParams,
+    SampleResult, TopKLogitsOptions, TopKLogitsResult, TopUnitsResult,
 };
 pub use ops::profiler::OpTimingEntry;
 pub use site::{SiteDescriptor, SiteId, SiteKind};

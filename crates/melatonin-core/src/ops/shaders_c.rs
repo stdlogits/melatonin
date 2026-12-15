@@ -542,3 +542,205 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     out[i * u.total_rows + u.row_start + local_r] = (f32(nib) - 7.0) * s;
 }
 "#;
+
+/// Sparse in-place logit adjustment for exact device-side top-K sampling:
+/// - `mode == 0`: presence/frequency penalties (`logits[id] -= frequency * f32(count) + presence`
+///   for entries with `count > 0`, where `aux[i]` holds the `u32` count).
+/// - `mode == 1`: additive logit bias (`logits[id] += bitcast<f32>(aux[i])`).
+pub const LOGITS_SPARSE_ADJUST_WGSL: &str = r#"
+struct Uniforms {
+    n: u32,
+    vocab: u32,
+    presence: f32,
+    frequency: f32,
+    mode: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> ids: array<u32>;
+@group(0) @binding(2) var<storage, read> aux: array<u32>;
+@group(0) @binding(3) var<storage, read_write> logits: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+    let idx = (wg_id.y * u.grid_x + wg_id.x) * 256u + local_id.x;
+    if (idx >= u.n) { return; }
+    let tid = ids[idx];
+    if (tid >= u.vocab) { return; }
+    if (u.mode == 0u) {
+        let cnt = aux[idx];
+        if (cnt > 0u) {
+            logits[tid] = logits[tid] - (u.frequency * f32(cnt) + u.presence);
+        }
+    } else {
+        logits[tid] = logits[tid] + bitcast<f32>(aux[idx]);
+    }
+}
+"#;
+
+/// 256-bin workgroup-reduced radix histogram over order-preserving `f32 -> u32` keys.
+/// Only counts elements matching `(key & prefix_mask) == prefix_val`.
+pub const LOGITS_RADIX_HIST_WGSL: &str = r#"
+struct Uniforms {
+    vocab: u32,
+    prefix_val: u32,
+    prefix_mask: u32,
+    shift: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> logits: array<f32>;
+@group(0) @binding(2) var<storage, read_write> hist: array<atomic<u32>>;
+
+var<workgroup> local_hist: array<atomic<u32>, 256>;
+
+fn f32_to_ordered_u32(v: f32) -> u32 {
+    let b_raw = bitcast<u32>(v);
+    if ((b_raw & 0x7F800000u) == 0x7F800000u && (b_raw & 0x007FFFFFu) != 0u) {
+        return 0u;
+    }
+    let b = select(b_raw, 0u, (b_raw & 0x7FFFFFFFu) == 0u);
+    return select(b ^ 0x80000000u, ~b, (b & 0x80000000u) != 0u);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+    let lid = local_id.x;
+    atomicStore(&local_hist[lid], 0u);
+    workgroupBarrier();
+
+    let idx = (wg_id.y * u.grid_x + wg_id.x) * 256u + lid;
+    if (idx < u.vocab) {
+        let key = f32_to_ordered_u32(logits[idx]);
+        if ((key & u.prefix_mask) == u.prefix_val) {
+            let bin = (key >> u.shift) & 0xFFu;
+            atomicAdd(&local_hist[bin], 1u);
+        }
+    }
+    workgroupBarrier();
+
+    let c = atomicLoad(&local_hist[lid]);
+    if (c > 0u) {
+        atomicAdd(&hist[lid], c);
+    }
+}
+"#;
+
+/// Count elements equal to exact 32-bit ordered key `thresh` in each contiguous 256-id block.
+/// Used only when massive exact ties prevent early exit after the 4 radix passes.
+pub const LOGITS_TIE_BLOCK_COUNT_WGSL: &str = r#"
+struct Uniforms {
+    vocab: u32,
+    thresh: u32,
+    grid_x: u32,
+    _pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> logits: array<f32>;
+@group(0) @binding(2) var<storage, read_write> block_counts: array<u32>;
+
+var<workgroup> shared_cnt: array<u32, 256>;
+
+fn f32_to_ordered_u32(v: f32) -> u32 {
+    let b_raw = bitcast<u32>(v);
+    if ((b_raw & 0x7F800000u) == 0x7F800000u && (b_raw & 0x007FFFFFu) != 0u) {
+        return 0u;
+    }
+    let b = select(b_raw, 0u, (b_raw & 0x7FFFFFFFu) == 0u);
+    return select(b ^ 0x80000000u, ~b, (b & 0x80000000u) != 0u);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+    let block_idx = wg_id.y * u.grid_x + wg_id.x;
+    let lid = local_id.x;
+    let idx = block_idx * 256u + lid;
+    var match_flag: u32 = 0u;
+    if (idx < u.vocab) {
+        let key = f32_to_ordered_u32(logits[idx]);
+        if (key == u.thresh) {
+            match_flag = 1u;
+        }
+    }
+    shared_cnt[lid] = match_flag;
+    workgroupBarrier();
+
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) { break; }
+        if (lid < stride) {
+            shared_cnt[lid] = shared_cnt[lid] + shared_cnt[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+
+    if (lid == 0u) {
+        block_counts[block_idx] = shared_cnt[0];
+    }
+}
+"#;
+
+/// Gather all `(id, logit)` pairs where `key > thresh || (key == thresh && id < tie_id_limit)`.
+pub const LOGITS_THRESHOLD_GATHER_WGSL: &str = r#"
+struct Uniforms {
+    vocab: u32,
+    thresh: u32,
+    tie_id_limit: u32,
+    capacity: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> logits: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_count: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> out_ids: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out_vals: array<f32>;
+
+fn f32_to_ordered_u32(v: f32) -> u32 {
+    let b_raw = bitcast<u32>(v);
+    if ((b_raw & 0x7F800000u) == 0x7F800000u && (b_raw & 0x007FFFFFu) != 0u) {
+        return 0u;
+    }
+    let b = select(b_raw, 0u, (b_raw & 0x7FFFFFFFu) == 0u);
+    return select(b ^ 0x80000000u, ~b, (b & 0x80000000u) != 0u);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+    let idx = (wg_id.y * u.grid_x + wg_id.x) * 256u + local_id.x;
+    if (idx >= u.vocab) { return; }
+    let v = logits[idx];
+    let key = f32_to_ordered_u32(v);
+    if (key > u.thresh || (key == u.thresh && idx < u.tie_id_limit)) {
+        let pos = atomicAdd(&out_count[0], 1u);
+        if (pos < u.capacity) {
+            out_ids[pos] = idx;
+            out_vals[pos] = v;
+        }
+    }
+}
+"#;

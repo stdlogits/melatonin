@@ -2731,3 +2731,205 @@ fn test_v04_q4f32_gemv_tiled_embed_gather_and_mlc_config() {
     assert_eq!(parsed["rope_parameters"]["full_attention"]["factor"], 8);
     assert_eq!(meta.source_prefix, "language_model.");
 }
+
+#[test]
+fn test_v042_device_lost_and_adapter_name() {
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    assert!(
+        !ctx.adapter_name.is_empty(),
+        "native adapter_name should be populated"
+    );
+    assert!(!ctx.is_device_lost());
+    assert!(ctx.device_lost_info().is_none());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    ctx.on_device_lost(move |info| {
+        let _ = tx.send(info);
+    });
+    let ops = Ops::new(ctx.clone());
+    let t = Tensor::from_f32_slice(&ctx, "t-before-loss", vec![4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    ctx.destroy();
+
+    let info = pollster::block_on(ctx.wait_device_lost_async());
+    assert_eq!(info.reason, "destroyed");
+    assert!(ctx.is_device_lost());
+    let cb_info = rx.recv().expect("device lost callback should fire");
+    assert_eq!(cb_info.reason, "destroyed");
+
+    let err = ctx.check_not_lost().expect_err("lost device must fail");
+    assert!(matches!(
+        err,
+        melatonin_core::MelatoninError::DeviceLost { ref reason, .. } if reason == "destroyed"
+    ));
+
+    // Both uploading new tensors and running ops on existing tensors fail with typed DeviceLost
+    let upload_err = Tensor::from_f32_slice(&ctx, "t-lost", vec![4], &[1.0, 2.0, 3.0, 4.0]);
+    assert!(matches!(
+        upload_err,
+        Err(melatonin_core::MelatoninError::DeviceLost { .. })
+    ));
+    let res = ops.top_k_logits_blocking(&t, 2, &melatonin_core::TopKLogitsOptions::default());
+    assert!(matches!(
+        res,
+        Err(melatonin_core::MelatoninError::DeviceLost { .. })
+    ));
+}
+
+fn host_exact_top_k(
+    logits: &[f32],
+    k: usize,
+    opts: &melatonin_core::TopKLogitsOptions,
+) -> (Vec<u32>, Vec<f32>) {
+    let mut adj = logits.to_vec();
+    if let Some(p) = &opts.penalties
+        && (p.presence != 0.0 || p.frequency != 0.0)
+    {
+        let mut counts = std::collections::HashMap::<u32, u32>::new();
+        for &(id, cnt) in &p.counts {
+            if cnt > 0 {
+                *counts.entry(id).or_insert(0) += cnt;
+            }
+        }
+        for (id, cnt) in counts {
+            adj[id as usize] -= p.frequency * (cnt as f32) + p.presence;
+        }
+    }
+    if !opts.bias.is_empty() {
+        let mut biases = std::collections::HashMap::<u32, f32>::new();
+        for &(id, val) in &opts.bias {
+            *biases.entry(id).or_insert(0.0) += val;
+        }
+        for (id, val) in biases {
+            adj[id as usize] += val;
+        }
+    }
+    let ord = |v: f32| -> u32 {
+        let b_raw = v.to_bits();
+        if (b_raw & 0x7F80_0000) == 0x7F80_0000 && (b_raw & 0x007F_FFFF) != 0 {
+            return 0;
+        }
+        let b = if (b_raw & 0x7FFF_FFFF) == 0 { 0 } else { b_raw };
+        if (b & 0x8000_0000) != 0 {
+            !b
+        } else {
+            b ^ 0x8000_0000
+        }
+    };
+    let mut pairs: Vec<(u32, f32)> = adj
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (i as u32, v))
+        .collect();
+    pairs.sort_unstable_by(|a, b| ord(b.1).cmp(&ord(a.1)).then_with(|| a.0.cmp(&b.0)));
+    pairs.truncate(k.min(pairs.len()));
+    let ids = pairs.iter().map(|&(i, _)| i).collect();
+    let vals = pairs.iter().map(|&(_, v)| v).collect();
+    (ids, vals)
+}
+
+#[test]
+fn test_v042_exact_top_k_logits_random_ties_extremes() {
+    use melatonin_core::{LogitPenalties, TopKLogitsOptions};
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let ops = Ops::new(ctx.clone());
+
+    // 1. Realistic Gemma-262k vocab with k=1024, sparse bias + presence/frequency penalties
+    let vocab = 262_144usize;
+    let mut state: u64 = 0x5eed_cafe_1234_5678;
+    let mut next_f32 = || -> f32 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+        (u - 0.5) * 30.0
+    };
+    let mut row: Vec<f32> = (0..vocab).map(|_| next_f32()).collect();
+    // Inject deliberate ties near the top
+    for i in (500..2500).step_by(17) {
+        row[i] = 14.25;
+    }
+    let opts = TopKLogitsOptions {
+        bias: vec![
+            (10, 20.0),
+            (262_143, 25.0),
+            (500, -5.0),
+            (1000, 12.5),
+            (1000, 2.5), // duplicate id summed deterministically
+        ],
+        penalties: Some(LogitPenalties {
+            presence: 0.75,
+            frequency: 0.4,
+            counts: vec![(10, 3), (262_143, 1), (777, 0), (500, 2)],
+        }),
+    };
+    let t = Tensor::from_f32_slice(&ctx, "logits-262k", vec![vocab], &row).unwrap();
+    let got = ops.top_k_logits_blocking(&t, 1024, &opts).unwrap();
+    let (exp_ids, exp_vals) = host_exact_top_k(&row, 1024, &opts);
+    assert_eq!(got.ids, exp_ids, "262k random+bias+penalties ids mismatch");
+    for (i, (&g, &e)) in got.logits.iter().zip(exp_vals.iter()).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            e.to_bits(),
+            "262k logit bit mismatch at rank {i}: got={g} exp={e}"
+        );
+    }
+
+    // 2. Adversarial all-equal 262k row mixing +0.0 and -0.0 -> must break ties by lower id!
+    let all_zero: Vec<f32> = (0..vocab)
+        .map(|i| if i % 2 == 0 { 0.0f32 } else { -0.0f32 })
+        .collect();
+    let t_zero = Tensor::from_f32_slice(&ctx, "logits-zero", vec![vocab], &all_zero).unwrap();
+    let got_z = ops
+        .top_k_logits_blocking(&t_zero, 1024, &TopKLogitsOptions::default())
+        .unwrap();
+    let expected_z_ids: Vec<u32> = (0..1024u32).collect();
+    assert_eq!(got_z.ids, expected_z_ids, "all-zero tie breaking failed");
+
+    // 3. Adversarial massive ties at threshold (forces all 4 radix passes + tie block scan)
+    let mut tied = vec![2.75f32; 65_536];
+    tied[60_000] = 10.0;
+    tied[12_345] = 9.0;
+    tied[55_555] = 9.0;
+    tied[..500].fill(-1.0); // first 500 elements below threshold -> ties start at id=500!
+    let t_tied = Tensor::from_f32_slice(&ctx, "logits-tied", vec![tied.len()], &tied).unwrap();
+    let got_tied = ops
+        .top_k_logits_blocking(&t_tied, 1024, &TopKLogitsOptions::default())
+        .unwrap();
+    let (exp_t_ids, exp_t_vals) = host_exact_top_k(&tied, 1024, &TopKLogitsOptions::default());
+    assert_eq!(got_tied.ids, exp_t_ids, "massive threshold ties mismatch");
+    assert_eq!(got_tied.logits, exp_t_vals);
+
+    // 4. NaN-free extremes: ±inf, ±f32::MAX, ±1e30, ±subnormals, -0.0, +0.0
+    let mut extremes = vec![-1.0e20f32; 16_384];
+    let special_vals = [
+        f32::INFINITY,
+        f32::MAX,
+        1.0e30,
+        f32::from_bits(1), // smallest positive subnormal
+        0.0f32,
+        -0.0f32,
+        f32::from_bits(0x8000_0001), // largest negative subnormal
+        -1.0e30,
+        f32::MIN,
+        f32::NEG_INFINITY,
+    ];
+    for (idx, &val) in special_vals.iter().enumerate() {
+        extremes[100 + idx * 97] = val;
+        extremes[15_000 - idx * 113] = val; // duplicate each extreme to test tie-breaking
+    }
+    let t_ext =
+        Tensor::from_f32_slice(&ctx, "logits-ext", vec![extremes.len()], &extremes).unwrap();
+    let got_ext = ops
+        .top_k_logits_blocking(&t_ext, 1024, &TopKLogitsOptions::default())
+        .unwrap();
+    let (exp_e_ids, exp_e_vals) = host_exact_top_k(&extremes, 1024, &TopKLogitsOptions::default());
+    assert_eq!(got_ext.ids, exp_e_ids, "extremes top-K ids mismatch");
+    for (i, (&g, &e)) in got_ext.logits.iter().zip(exp_e_vals.iter()).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            e.to_bits(),
+            "extremes logit bit mismatch at rank {i}: got={g} exp={e}"
+        );
+    }
+}

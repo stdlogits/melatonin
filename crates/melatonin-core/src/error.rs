@@ -7,6 +7,12 @@ pub enum MelatoninError {
     #[error("GPU initialization failed: {0}")]
     GpuInit(String),
 
+    #[error("GPU device lost ({reason}): {message}")]
+    DeviceLost { reason: String, message: String },
+
+    #[error("GPU out of memory: {0}")]
+    OutOfMemory(String),
+
     #[error("shader error: {0}")]
     Shader(String),
 

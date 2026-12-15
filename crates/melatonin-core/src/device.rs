@@ -1,10 +1,36 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytemuck::Pod;
 use futures_channel::oneshot;
 use wgpu::util::DeviceExt;
 
 use crate::error::{MelatoninError, Result};
+
+/// Details reported when the underlying `wgpu::Device` is lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLostInfo {
+    /// `"destroyed"` when explicitly destroyed via `destroy()`, otherwise `"unknown"`.
+    pub reason: String,
+    pub message: String,
+}
+
+type LostCallback = Box<dyn FnOnce(DeviceLostInfo) + Send>;
+type OomWaiter = oneshot::Sender<String>;
+
+fn format_adapter_name(info: &wgpu::AdapterInfo) -> String {
+    let trimmed = info.name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    let parts: Vec<&str> = [info.driver.trim(), info.driver_info.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !parts.is_empty() {
+        return parts.join(" ");
+    }
+    String::new()
+}
 
 /// Shared `wgpu` device, queue, adapter limits, and helper utilities.
 ///
@@ -17,6 +43,10 @@ pub struct GpuContext {
     pub has_timestamp_query: bool,
     pub dummy_storage: wgpu::Buffer,
     pub dummy_storage_rw: wgpu::Buffer,
+    lost_info: Arc<Mutex<Option<DeviceLostInfo>>>,
+    lost_callbacks: Arc<Mutex<Vec<LostCallback>>>,
+    last_oom: Arc<Mutex<Option<String>>>,
+    oom_waiters: Arc<Mutex<Vec<OomWaiter>>>,
 }
 
 impl GpuContext {
@@ -73,6 +103,82 @@ impl GpuContext {
             .await
             .map_err(|e| MelatoninError::GpuInit(format!("request_device failed: {e}")))?;
 
+        let lost_info: Arc<Mutex<Option<DeviceLostInfo>>> = Arc::new(Mutex::new(None));
+        let lost_callbacks: Arc<Mutex<Vec<LostCallback>>> = Arc::new(Mutex::new(Vec::new()));
+        let last_oom: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let oom_waiters: Arc<Mutex<Vec<OomWaiter>>> = Arc::new(Mutex::new(Vec::new()));
+
+        {
+            let lost_slot = Arc::clone(&lost_info);
+            let cbs_slot = Arc::clone(&lost_callbacks);
+            let oom_waiters_slot = Arc::clone(&oom_waiters);
+            device.set_device_lost_callback(move |reason, message| {
+                let reason_str = match reason {
+                    wgpu::DeviceLostReason::Destroyed => "destroyed",
+                    wgpu::DeviceLostReason::Unknown => "unknown",
+                }
+                .to_owned();
+                let info = DeviceLostInfo {
+                    reason: reason_str,
+                    message,
+                };
+                if let Ok(mut guard) = lost_slot.lock() {
+                    *guard = Some(info.clone());
+                }
+                let callbacks: Vec<LostCallback> = cbs_slot
+                    .lock()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                for cb in callbacks {
+                    cb(info.clone());
+                }
+                // Drop pending OOM waiters so they resolve cleanly on device loss.
+                if let Ok(mut g) = oom_waiters_slot.lock() {
+                    g.clear();
+                }
+            });
+        }
+
+        {
+            let oom_slot = Arc::clone(&last_oom);
+            let waiters_slot = Arc::clone(&oom_waiters);
+            device.on_uncaptured_error(Arc::new(move |err| match err {
+                wgpu::Error::OutOfMemory { source } => {
+                    let msg = source.to_string();
+                    if let Ok(mut guard) = oom_slot.lock() {
+                        *guard = Some(msg.clone());
+                    }
+                    let waiters: Vec<OomWaiter> = waiters_slot
+                        .lock()
+                        .map(|mut g| std::mem::take(&mut *g))
+                        .unwrap_or_default();
+                    for tx in waiters {
+                        let _ = tx.send(msg.clone());
+                    }
+                }
+                wgpu::Error::Internal {
+                    source,
+                    description,
+                } => {
+                    let lower = description.to_ascii_lowercase();
+                    if lower.contains("out of memory") || lower.contains("oom") {
+                        let msg = format!("{description}: {source}");
+                        if let Ok(mut guard) = oom_slot.lock() {
+                            *guard = Some(msg.clone());
+                        }
+                        let waiters: Vec<OomWaiter> = waiters_slot
+                            .lock()
+                            .map(|mut g| std::mem::take(&mut *g))
+                            .unwrap_or_default();
+                        for tx in waiters {
+                            let _ = tx.send(msg.clone());
+                        }
+                    }
+                }
+                wgpu::Error::Validation { .. } => {}
+            }));
+        }
+
         let limits = device.limits();
         let dummy_storage = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("melatonin-dummy-storage"),
@@ -89,10 +195,14 @@ impl GpuContext {
             device,
             queue,
             limits,
-            adapter_name: adapter_info.name,
+            adapter_name: format_adapter_name(&adapter_info),
             has_timestamp_query,
             dummy_storage,
             dummy_storage_rw,
+            lost_info,
+            lost_callbacks,
+            last_oom,
+            oom_waiters,
         }))
     }
 
@@ -100,6 +210,119 @@ impl GpuContext {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_blocking() -> Result<Arc<Self>> {
         pollster::block_on(Self::new_async())
+    }
+
+    /// Returns device-lost details if this device has been lost or destroyed.
+    pub fn device_lost_info(&self) -> Option<DeviceLostInfo> {
+        self.lost_info.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns `true` if the underlying WebGPU device has been lost or destroyed.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost_info().is_some()
+    }
+
+    /// Returns the most recent uncaptured out-of-memory error message, if any.
+    pub fn last_oom_error(&self) -> Option<String> {
+        self.last_oom.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Consume and return the most recent uncaptured out-of-memory error message, if any.
+    pub fn take_last_oom_error(&self) -> Option<String> {
+        self.last_oom.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Fail fast with a typed `MelatoninError::DeviceLost` if the device is already lost.
+    pub fn check_not_lost(&self) -> Result<()> {
+        if let Some(info) = self.device_lost_info() {
+            return Err(MelatoninError::DeviceLost {
+                reason: info.reason,
+                message: info.message,
+            });
+        }
+        Ok(())
+    }
+
+    /// Register a one-shot callback fired when the device is lost (or immediately if already lost).
+    pub fn on_device_lost<F>(&self, cb: F)
+    where
+        F: FnOnce(DeviceLostInfo) + Send + 'static,
+    {
+        if let Some(info) = self.device_lost_info() {
+            cb(info);
+            return;
+        }
+        if let Ok(mut guard) = self.lost_callbacks.lock() {
+            // Re-check under the lock in case the device was lost concurrently.
+            if let Some(info) = self.device_lost_info() {
+                drop(guard);
+                cb(info);
+                return;
+            }
+            guard.push(Box::new(cb));
+        }
+    }
+
+    /// Wait asynchronously until the device is lost and return its `DeviceLostInfo`.
+    pub async fn wait_device_lost_async(&self) -> DeviceLostInfo {
+        if let Some(info) = self.device_lost_info() {
+            return info;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.on_device_lost(move |info| {
+            let _ = tx.send(info);
+        });
+        rx.await.unwrap_or(DeviceLostInfo {
+            reason: "unknown".to_owned(),
+            message: "device lost channel closed".to_owned(),
+        })
+    }
+
+    /// Wait asynchronously for the next uncaptured out-of-memory error (`None` if device is lost).
+    pub async fn wait_next_oom_async(&self) -> Option<String> {
+        if self.is_device_lost() {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut guard) = self.oom_waiters.lock() {
+            if self.is_device_lost() {
+                return None;
+            }
+            guard.push(tx);
+        }
+        rx.await.ok()
+    }
+
+    /// Explicitly destroy the underlying GPU device (triggers `device_lost` callbacks).
+    pub fn destroy(&self) {
+        self.device.destroy();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
+    }
+
+    fn classify_map_error(&self, raw: String) -> MelatoninError {
+        if let Some(info) = self.device_lost_info() {
+            return MelatoninError::DeviceLost {
+                reason: info.reason,
+                message: info.message,
+            };
+        }
+        if let Some(oom) = self.take_last_oom_error() {
+            return MelatoninError::OutOfMemory(oom);
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("device") && lower.contains("lost") {
+            return MelatoninError::DeviceLost {
+                reason: "unknown".to_owned(),
+                message: raw,
+            };
+        }
+        if lower.contains("out of memory") || lower.contains("oom") {
+            return MelatoninError::OutOfMemory(raw);
+        }
+        MelatoninError::BufferMap(raw)
     }
 
     pub fn create_storage_buffer(&self, label: &str, size_bytes: u64) -> wgpu::Buffer {
@@ -118,14 +341,25 @@ impl GpuContext {
         if bytes.is_empty() {
             return self.create_storage_buffer(label, 4);
         }
-        self.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-            })
+        let unpadded = bytes.len() as u64;
+        let align_mask = wgpu::COPY_BUFFER_ALIGNMENT - 1;
+        let padded = ((unpadded + align_mask) & !align_mask).max(wgpu::COPY_BUFFER_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: padded,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        // Guard against `mapped_at_creation` failures if the device was just lost or hit OOM,
+        // avoiding `wgpu::util::DeviceExt::create_buffer_init`'s `.expect(...)` panic.
+        if let Ok(mut view) = buffer.get_mapped_range_mut(..) {
+            view.slice(..bytes.len()).copy_from_slice(bytes);
+            drop(view);
+            buffer.unmap();
+        }
+        buffer
     }
 
     pub fn create_staging_read_buffer(&self, label: &str, size_bytes: u64) -> wgpu::Buffer {
@@ -144,6 +378,7 @@ impl GpuContext {
         staging: &wgpu::Buffer,
         num_elems: usize,
     ) -> Result<Vec<f32>> {
+        self.check_not_lost()?;
         if num_elems == 0 {
             return Ok(Vec::new());
         }
@@ -159,11 +394,11 @@ impl GpuContext {
         }
         let map_res = rx
             .await
-            .map_err(|_| MelatoninError::BufferMap("map_async channel dropped".into()))?;
-        map_res.map_err(|e| MelatoninError::BufferMap(format!("{e:?}")))?;
+            .map_err(|_| self.classify_map_error("map_async channel dropped".into()))?;
+        map_res.map_err(|e| self.classify_map_error(format!("{e:?}")))?;
         let mapped = slice
             .get_mapped_range()
-            .map_err(|e| MelatoninError::BufferMap(format!("{e:?}")))?;
+            .map_err(|e| self.classify_map_error(format!("{e:?}")))?;
         let data: Vec<f32> = bytemuck::cast_slice(&mapped).to_vec();
         drop(mapped);
         staging.unmap();
@@ -176,6 +411,7 @@ impl GpuContext {
         staging: &wgpu::Buffer,
         num_elems: usize,
     ) -> Result<Vec<u32>> {
+        self.check_not_lost()?;
         if num_elems == 0 {
             return Ok(Vec::new());
         }
@@ -191,11 +427,11 @@ impl GpuContext {
         }
         let map_res = rx
             .await
-            .map_err(|_| MelatoninError::BufferMap("map_async channel dropped".into()))?;
-        map_res.map_err(|e| MelatoninError::BufferMap(format!("{e:?}")))?;
+            .map_err(|_| self.classify_map_error("map_async channel dropped".into()))?;
+        map_res.map_err(|e| self.classify_map_error(format!("{e:?}")))?;
         let mapped = slice
             .get_mapped_range()
-            .map_err(|e| MelatoninError::BufferMap(format!("{e:?}")))?;
+            .map_err(|e| self.classify_map_error(format!("{e:?}")))?;
         let data: Vec<u32> = bytemuck::cast_slice(&mapped).to_vec();
         drop(mapped);
         staging.unmap();

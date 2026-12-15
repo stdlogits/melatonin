@@ -179,6 +179,7 @@ impl Tensor {
         shape: Vec<usize>,
         data: &[f32],
     ) -> Result<Self> {
+        ctx.check_not_lost()?;
         let numel: usize = shape.iter().product();
         if numel != data.len() {
             return Err(MelatoninError::ShapeMismatch(format!(
@@ -202,6 +203,7 @@ impl Tensor {
         shape: Vec<usize>,
         data: &[u32],
     ) -> Result<Self> {
+        ctx.check_not_lost()?;
         let numel: usize = shape.iter().product();
         if numel != data.len() {
             return Err(MelatoninError::ShapeMismatch(format!(
@@ -314,6 +316,7 @@ impl Matrix {
         cols: usize,
         data: &[f32],
     ) -> Result<Self> {
+        ctx.check_not_lost()?;
         if rows * cols != data.len() {
             return Err(MelatoninError::ShapeMismatch(format!(
                 "matrix {label} shape [{rows}, {cols}] expects {}, got {}",
@@ -371,6 +374,7 @@ impl Matrix {
         cols: usize,
         packed: &[u32],
     ) -> Result<Self> {
+        ctx.check_not_lost()?;
         let k_packed = cols.div_ceil(2);
         if rows * k_packed != packed.len() {
             return Err(MelatoninError::ShapeMismatch(format!(
@@ -432,6 +436,7 @@ impl Matrix {
         q_weight: &[u32],
         q_scale: &[f32],
     ) -> Result<Self> {
+        ctx.check_not_lost()?;
         if cols == 0 || !cols.is_multiple_of(32) {
             return Err(MelatoninError::ShapeMismatch(format!(
                 "q4f32 matrix {label} cols {cols} must be a positive multiple of 32"

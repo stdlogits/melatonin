@@ -17,7 +17,7 @@ use crate::hooks::{ForwardOutput, HookProgram, LogitsMode, PreparedHookProgram};
 use crate::ops::Ops;
 use crate::ops::interp::{
     FootprintReadResult, LensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
-    TopUnitsResult,
+    TopKLogitsOptions, TopKLogitsResult, TopUnitsResult,
 };
 use crate::site::SiteDescriptor;
 #[cfg(not(target_arch = "wasm32"))]
@@ -108,6 +108,37 @@ pub struct HeadWeights {
     pub v: Vec<f32>,
     /// `[n_ids, head_dim, d_model]` output write columns `W_O^h` transposed to `[head_dim, d_model]`.
     pub o: Vec<f32>,
+}
+
+/// Normalization op family applied at a norm site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormKind {
+    RmsNorm,
+    LayerNorm,
+}
+
+impl NormKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NormKind::RmsNorm => "rms_norm",
+            NormKind::LayerNorm => "layer_norm",
+        }
+    }
+}
+
+/// Effective normalization parameters as applied during `forward` (exact f32).
+///
+/// For zero-centered RMSNorms (Gemma 3/4 and Qwen3.5 safetensors), `weight` already includes
+/// the `+ 1.0` offset (`1 + w`). For MLC pre-offset Q4 norms and standard RMSNorms/LayerNorms,
+/// `weight` is the stored gain directly. For weightless RMSNorms (Gemma 4 `v_norm`), `weight`
+/// is an all-ones vector of length `head_dim`.
+#[derive(Debug, Clone)]
+pub struct NormWeights {
+    pub kind: NormKind,
+    pub weight: Vec<f32>,
+    pub bias: Option<Vec<f32>>,
+    pub eps: f32,
 }
 
 /// Basic architectural metadata reported by any loaded model.
@@ -308,6 +339,7 @@ impl LoadedModel {
         hooks: &HookProgram,
         logits_mode: &LogitsMode,
     ) -> Result<ForwardOutput> {
+        self.ctx().check_not_lost()?;
         match self {
             LoadedModel::Qwen3(m) => {
                 m.forward_with_logits_async(input_ids, batch_size, session, hooks, logits_mode)
@@ -449,6 +481,7 @@ impl LoadedModel {
         prepared: &PreparedHookProgram,
         logits_mode: &LogitsMode,
     ) -> Result<(ForwardOutput, usize)> {
+        self.ctx().check_not_lost()?;
         match self {
             LoadedModel::Qwen3(m) => {
                 m.forward_prepared_with_logits_async(
@@ -1421,6 +1454,317 @@ impl LoadedModel {
         pollster::block_on(self.head_weights_async(layer, head_ids))
     }
 
+    /// List canonical norm site names available on this model for `norm_weights_async`.
+    pub fn norm_sites(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match self {
+            LoadedModel::Qwen3(m) => {
+                for l in 0..m.info().num_layers {
+                    out.push(format!("blocks.{l}.ln1"));
+                    out.push(format!("blocks.{l}.attn.q_norm"));
+                    out.push(format!("blocks.{l}.attn.k_norm"));
+                    out.push(format!("blocks.{l}.ln2"));
+                }
+                out.push("norm_final".to_owned());
+            }
+            LoadedModel::Decoder(m) => {
+                if m.embed_norm.is_some() {
+                    out.push("embed_norm".to_owned());
+                }
+                if m.ple.is_some() {
+                    out.push("ple.projection_norm".to_owned());
+                }
+                for (l, blk) in m.blocks.iter().enumerate() {
+                    if blk.n1.is_some() {
+                        out.push(format!("blocks.{l}.ln1"));
+                    }
+                    match &blk.mixer {
+                        decoder::MixerLayer::SoftmaxAttn(a) => {
+                            if a.q_norm.is_some() {
+                                out.push(format!("blocks.{l}.attn.q_norm"));
+                            }
+                            if a.k_norm.is_some() {
+                                out.push(format!("blocks.{l}.attn.k_norm"));
+                            }
+                            if a.v_norm.is_some() {
+                                out.push(format!("blocks.{l}.attn.v_norm"));
+                            }
+                        }
+                        decoder::MixerLayer::GatedDeltaNet(_) => {
+                            out.push(format!("blocks.{l}.attn.o_norm"));
+                        }
+                    }
+                    if blk.post1.is_some() {
+                        out.push(format!("blocks.{l}.attn.post_norm"));
+                    }
+                    if blk.n2.is_some() {
+                        out.push(format!("blocks.{l}.ln2"));
+                    }
+                    if blk.post2.is_some() {
+                        out.push(format!("blocks.{l}.mlp.post_norm"));
+                    }
+                    if blk.ple.is_some() {
+                        out.push(format!("blocks.{l}.ple.post_norm"));
+                    }
+                }
+                out.push("norm_final".to_owned());
+            }
+        }
+        out
+    }
+
+    async fn read_norm_layer_async(
+        &self,
+        norm: &decoder::NormLayer,
+        fallback_dim: usize,
+    ) -> Result<NormWeights> {
+        let ctx = self.ctx();
+        match norm {
+            decoder::NormLayer::Rms { weight, eps, mode } => {
+                let effective = match mode {
+                    crate::ops::norm::RmsNormMode::Standard => {
+                        let w = weight.as_ref().ok_or_else(|| {
+                            MelatoninError::WeightLoad("standard RMSNorm missing weight".into())
+                        })?;
+                        w.to_vec_f32_async(ctx).await?
+                    }
+                    crate::ops::norm::RmsNormMode::ZeroCentered => {
+                        let w = weight.as_ref().ok_or_else(|| {
+                            MelatoninError::WeightLoad(
+                                "zero-centered RMSNorm missing weight".into(),
+                            )
+                        })?;
+                        let mut v = w.to_vec_f32_async(ctx).await?;
+                        for x in &mut v {
+                            *x += 1.0;
+                        }
+                        v
+                    }
+                    crate::ops::norm::RmsNormMode::Weightless => vec![1.0f32; fallback_dim],
+                };
+                Ok(NormWeights {
+                    kind: NormKind::RmsNorm,
+                    weight: effective,
+                    bias: None,
+                    eps: *eps,
+                })
+            }
+            decoder::NormLayer::LayerNorm { weight, bias, eps } => {
+                let w = weight.to_vec_f32_async(ctx).await?;
+                let b = match bias {
+                    Some(bt) => Some(bt.to_vec_f32_async(ctx).await?),
+                    None => None,
+                };
+                Ok(NormWeights {
+                    kind: NormKind::LayerNorm,
+                    weight: w,
+                    bias: b,
+                    eps: *eps,
+                })
+            }
+        }
+    }
+
+    /// Read the effective f32 gain vector (and optional LayerNorm bias) of any norm site,
+    /// matching the exact scale applied in `forward` (folding Gemma/Qwen3.5 `1 + w` offsets,
+    /// MLC pre-offset norms, and weightless norms).
+    pub async fn norm_weights_async(&self, site: &str) -> Result<NormWeights> {
+        let d_model = self.info().hidden_size;
+        let ctx = self.ctx();
+
+        if site == "norm_final" || site == "norm_final.out" {
+            return match self {
+                LoadedModel::Qwen3(m) => {
+                    let (w, eps) = m.norm_final();
+                    Ok(NormWeights {
+                        kind: NormKind::RmsNorm,
+                        weight: w.to_vec_f32_async(ctx).await?,
+                        bias: None,
+                        eps,
+                    })
+                }
+                LoadedModel::Decoder(m) => self.read_norm_layer_async(&m.norm_final, d_model).await,
+            };
+        }
+        if site == "embed_norm" || site == "embed_norm.out" {
+            if let LoadedModel::Decoder(m) = self
+                && let Some(n) = &m.embed_norm
+            {
+                return self.read_norm_layer_async(n, d_model).await;
+            }
+            return Err(MelatoninError::InvalidSite(format!(
+                "model has no norm site '{site}'"
+            )));
+        }
+        if site == "ple.projection_norm" {
+            if let LoadedModel::Decoder(m) = self
+                && let Some(ple) = &m.ple
+            {
+                return self
+                    .read_norm_layer_async(&ple.projection_norm, ple.ple_dim)
+                    .await;
+            }
+            return Err(MelatoninError::InvalidSite(format!(
+                "model has no norm site '{site}'"
+            )));
+        }
+
+        let Some(rest) = site.strip_prefix("blocks.") else {
+            return Err(MelatoninError::InvalidSite(format!(
+                "unknown norm site '{site}'"
+            )));
+        };
+        let Some((layer_str, suffix)) = rest.split_once('.') else {
+            return Err(MelatoninError::InvalidSite(format!(
+                "unknown norm site '{site}'"
+            )));
+        };
+        let layer: usize = layer_str.parse().map_err(|_| {
+            MelatoninError::InvalidSite(format!("invalid layer index in norm site '{site}'"))
+        })?;
+
+        match self {
+            LoadedModel::Qwen3(m) => {
+                let (ln1, ln2, qn, kn, eps) = m.layer_norms(layer)?;
+                let tensor = match suffix {
+                    "ln1" | "ln1.out" | "input_layernorm" => ln1,
+                    "ln2" | "ln2.out" | "pre_feedforward_layernorm" => ln2,
+                    "attn.q_norm" => qn,
+                    "attn.k_norm" => kn,
+                    _ => {
+                        return Err(MelatoninError::InvalidSite(format!(
+                            "qwen3 has no norm site '{site}'"
+                        )));
+                    }
+                };
+                Ok(NormWeights {
+                    kind: NormKind::RmsNorm,
+                    weight: tensor.to_vec_f32_async(ctx).await?,
+                    bias: None,
+                    eps,
+                })
+            }
+            LoadedModel::Decoder(m) => {
+                let blk = m.blocks.get(layer).ok_or_else(|| {
+                    MelatoninError::ShapeMismatch(format!(
+                        "layer {layer} out of range (num_layers={})",
+                        m.blocks.len()
+                    ))
+                })?;
+                match suffix {
+                    "ln1" | "ln1.out" | "input_layernorm" => {
+                        let n = blk.n1.as_ref().ok_or_else(|| {
+                            MelatoninError::InvalidSite(format!(
+                                "block {layer} has no input norm ('{site}')"
+                            ))
+                        })?;
+                        self.read_norm_layer_async(n, d_model).await
+                    }
+                    "attn.post_norm" | "post_attn_norm" | "post_attention_layernorm" => {
+                        let n = blk.post1.as_ref().ok_or_else(|| {
+                            MelatoninError::InvalidSite(format!(
+                                "block {layer} has no post-attention residual norm ('{site}')"
+                            ))
+                        })?;
+                        self.read_norm_layer_async(n, d_model).await
+                    }
+                    "ln2" | "ln2.out" | "pre_feedforward_layernorm" => {
+                        let n = blk.n2.as_ref().ok_or_else(|| {
+                            MelatoninError::InvalidSite(format!(
+                                "block {layer} has no MLP input norm ('{site}')"
+                            ))
+                        })?;
+                        self.read_norm_layer_async(n, d_model).await
+                    }
+                    "mlp.post_norm" | "post_mlp_norm" | "post_feedforward_layernorm" => {
+                        let n = blk.post2.as_ref().ok_or_else(|| {
+                            MelatoninError::InvalidSite(format!(
+                                "block {layer} has no post-feedforward residual norm ('{site}')"
+                            ))
+                        })?;
+                        self.read_norm_layer_async(n, d_model).await
+                    }
+                    "attn.q_norm" => match &blk.mixer {
+                        decoder::MixerLayer::SoftmaxAttn(a) => {
+                            let (n, full_width) = a.q_norm.as_ref().ok_or_else(|| {
+                                MelatoninError::InvalidSite(format!(
+                                    "block {layer} has no q_norm ('{site}')"
+                                ))
+                            })?;
+                            let dim = if *full_width {
+                                a.n_heads * a.head_dim
+                            } else {
+                                a.head_dim
+                            };
+                            self.read_norm_layer_async(n, dim).await
+                        }
+                        decoder::MixerLayer::GatedDeltaNet(_) => Err(MelatoninError::InvalidSite(
+                            format!("block {layer} is Gated DeltaNet and has no q_norm"),
+                        )),
+                    },
+                    "attn.k_norm" => match &blk.mixer {
+                        decoder::MixerLayer::SoftmaxAttn(a) => {
+                            let (n, full_width) = a.k_norm.as_ref().ok_or_else(|| {
+                                MelatoninError::InvalidSite(format!(
+                                    "block {layer} has no k_norm ('{site}')"
+                                ))
+                            })?;
+                            let dim = if *full_width {
+                                a.n_kv_heads * a.head_dim
+                            } else {
+                                a.head_dim
+                            };
+                            self.read_norm_layer_async(n, dim).await
+                        }
+                        decoder::MixerLayer::GatedDeltaNet(_) => Err(MelatoninError::InvalidSite(
+                            format!("block {layer} is Gated DeltaNet and has no k_norm"),
+                        )),
+                    },
+                    "attn.v_norm" => match &blk.mixer {
+                        decoder::MixerLayer::SoftmaxAttn(a) => {
+                            let n = a.v_norm.as_ref().ok_or_else(|| {
+                                MelatoninError::InvalidSite(format!(
+                                    "block {layer} has no v_norm ('{site}')"
+                                ))
+                            })?;
+                            self.read_norm_layer_async(n, a.head_dim).await
+                        }
+                        decoder::MixerLayer::GatedDeltaNet(_) => Err(MelatoninError::InvalidSite(
+                            format!("block {layer} is Gated DeltaNet and has no v_norm"),
+                        )),
+                    },
+                    "attn.o_norm" => match &blk.mixer {
+                        decoder::MixerLayer::GatedDeltaNet(dn) => Ok(NormWeights {
+                            kind: NormKind::RmsNorm,
+                            weight: dn.o_norm_weight.to_vec_f32_async(ctx).await?,
+                            bias: None,
+                            eps: dn.o_norm_eps,
+                        }),
+                        decoder::MixerLayer::SoftmaxAttn(_) => Err(MelatoninError::InvalidSite(
+                            format!("block {layer} is softmax attention and has no o_norm"),
+                        )),
+                    },
+                    "ple.post_norm" => {
+                        let ple = blk.ple.as_ref().ok_or_else(|| {
+                            MelatoninError::InvalidSite(format!(
+                                "block {layer} has no ple.post_norm ('{site}')"
+                            ))
+                        })?;
+                        self.read_norm_layer_async(&ple.post_norm, d_model).await
+                    }
+                    _ => Err(MelatoninError::InvalidSite(format!(
+                        "unknown norm site '{site}'"
+                    ))),
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn norm_weights_blocking(&self, site: &str) -> Result<NormWeights> {
+        pollster::block_on(self.norm_weights_async(site))
+    }
+
     /// Sample one next token on GPU from an existing logits tensor.
     pub async fn sample_from_logits_async(
         &self,
@@ -1462,5 +1806,54 @@ impl LoadedModel {
         params: SampleParams,
     ) -> Result<(SampleResult, ForwardOutput)> {
         pollster::block_on(self.sample_next_async(input_ids, session, hooks, prepared, params))
+    }
+
+    /// Exact device-side top-K selection directly on a GPU logits tensor (with optional sparse
+    /// presence/frequency penalties and additive logit bias).
+    pub async fn top_k_logits_async(
+        &self,
+        logits: &Tensor,
+        k: usize,
+        opts: &TopKLogitsOptions,
+    ) -> Result<TopKLogitsResult> {
+        self.ops().top_k_logits_async(logits, k, opts).await
+    }
+
+    /// Run one forward step (`LogitsMode::Last`) and compute exact device-side top-K logits
+    /// directly on the GPU-resident logits row without transferring `[V]` to the host.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_top_k_async(
+        &self,
+        input_ids: &[u32],
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+        prepared: Option<&PreparedHookProgram>,
+        k: usize,
+        opts: &TopKLogitsOptions,
+    ) -> Result<(TopKLogitsResult, ForwardOutput)> {
+        let out = if let Some(prep) = prepared {
+            self.forward_prepared_with_logits_async(input_ids, 1, session, prep, &LogitsMode::Last)
+                .await?
+                .0
+        } else {
+            self.forward_with_logits_async(input_ids, 1, session, hooks, &LogitsMode::Last)
+                .await?
+        };
+        let topk = self.ops().top_k_logits_async(&out.logits, k, opts).await?;
+        Ok((topk, out))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_top_k_blocking(
+        &self,
+        input_ids: &[u32],
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+        prepared: Option<&PreparedHookProgram>,
+        k: usize,
+        opts: &TopKLogitsOptions,
+    ) -> Result<(TopKLogitsResult, ForwardOutput)> {
+        pollster::block_on(self.forward_top_k_async(input_ids, session, hooks, prepared, k, opts))
     }
 }

@@ -295,6 +295,29 @@ impl Qwen3Model {
         &self.lm_head
     }
 
+    pub(crate) fn norm_final(&self) -> (&Tensor, f32) {
+        (&self.norm, self.config.rms_norm_eps)
+    }
+
+    pub(crate) fn layer_norms(
+        &self,
+        layer: usize,
+    ) -> Result<(&Tensor, &Tensor, &Tensor, &Tensor, f32)> {
+        let l = self.layers.get(layer).ok_or_else(|| {
+            MelatoninError::ShapeMismatch(format!(
+                "layer {layer} out of range (num_layers={})",
+                self.layers.len()
+            ))
+        })?;
+        Ok((
+            &l.input_layernorm,
+            &l.post_attention_layernorm,
+            &l.q_norm,
+            &l.k_norm,
+            self.config.rms_norm_eps,
+        ))
+    }
+
     /// Total unique GPU weight bytes held by this model (deduplicating tied embeddings).
     pub fn weight_bytes(&self) -> u64 {
         let mut seen = std::collections::HashSet::<usize>::new();
