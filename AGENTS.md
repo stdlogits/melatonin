@@ -117,7 +117,7 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
 - `crates/melatonin-wasm/`: `wasm-bindgen` browser crate exposing `WasmGpuContext`, `WasmWeightBuilder`, `WasmModel`, `WasmSession`, `WasmPreparedHookProgram`, and `WasmSae`.
 - `js/src/`: TypeScript API for `@stdlogits/melatonin` (`index.ts`, `weights.ts` with `WeightSource` / `HttpRangeWeightSource` / `InMemoryWeightSource`, `tokenizer.ts` zero-dep HF `tokenizer.json` BPE tokenizer).
 - `dist/`: committed compiled JS, `.d.ts`, and `dist/wasm/melatonin_wasm_bg.wasm` for tag-pinned npm installs (`github:stdlogits/melatonin#vX.Y.Z`, Ledger pattern).
-- `python/melatonin/`: thin Python wrapper (`Model`, `Session`, `HookProgram`, `PreparedHookProgram`, `Sae`, `ForwardOutput`, `GpuTensor`, `HOOK_PROGRAM_WIRE_VERSION`).
+- `python/melatonin/`: thin Python wrapper (`Model`, `Session`, `HookProgram`, `PreparedHookProgram`, `Sae`, `ForwardOutput`, `GpuTensor`, `HOOK_PROGRAM_WIRE_VERSION`, `HOOK_FLAG_COLD`, `run_custom_wgsl`).
 - `scripts/`: `build_py.sh` (builds `python/build/melatonin_native.so`), `build_wasm.sh` (builds `dist/`), `check_wasm_dist.sh` (verifies committed `dist/` is current), `make_fixtures.py` (generates deterministic tiny random checkpoints into `fixtures/`, gitignored), and `bench_real_models.mjs` (side-by-side Browser WebGPU vs Native Metal benchmark harness).
 - `tests/`: live parity suite against HF `transformers` and `neuron-lens` (`_parity_helpers.py`, `test_qwen3_parity.py`, `test_qwen3_5_parity.py`, `test_olmo_parity.py`, `test_moe_parity.py`, `test_gemma_parity.py`, `test_gpt_parity.py`, `test_interp_ops_parity.py`), `browser_smoke.mjs` (headless Chromium WebGPU smoke test vs native `melatonin`), and `browser_real_models.mjs` (real cached HF checkpoint verification in headless Chromium WebGPU).
 
@@ -126,7 +126,8 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
 When running inside a sandbox where `~/.cargo` or `~/.npm` is read-only, prefix cargo with `export CARGO_HOME=$PWD/.cargo-home` and npm with `export npm_config_cache=$PWD/.npm-cache`.
 
 ```bash
-# Rust checks (lint, GPU unit tests, browser wasm32 targets)
+# Rust checks (format, lint, GPU unit tests, browser wasm32 targets)
+cargo fmt --all -- --check
 PYO3_PYTHON=/Users/a9lim/.venv/bin/python cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p melatonin-core
 cargo check -p melatonin-core --target wasm32-unknown-unknown

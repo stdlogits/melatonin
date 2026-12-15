@@ -102,7 +102,12 @@ Inside `forward_pass`, the model executes its op sequence and calls `hook_runner
 
 ### 2.5 Runtime Hook API (`hooks.rs`, `ops/hook_ops.rs`, `wire.rs`)
 
-A `HookProgram` maps `SiteId -> Vec<SiteAction>`. Every registered action receives a sequential global `action_id: usize` (`0..program.action_count()`) in registration (or wire `actions` array) order. Actions on a site execute in exact registration order, so reads can inspect pre-intervention values, post-intervention values, or both.
+A `HookProgram` maps `SiteId -> Vec<SiteAction>` and optionally declares persistent `StateBank` slots (`state_slots: BTreeMap<String, usize>`). Every registered action receives a sequential global `action_id: usize` (`0..program.action_count()`) in registration (or wire `actions` array) order.
+
+#### Per-Site Execution Ordering (`before_writes`)
+
+- By default (`before_writes: false`), actions on a site execute in exact registration order, so a read registered before a write sees the pre-write activation and a read registered after a write sees the post-write activation.
+- Setting `before_writes: true` on a `Read`, `ReadUnits`, or `CacheToGpu` action forces it to run in a pre-write pass before any write on that site, even when appended after writes (e.g., appending diagnostic reads to a wire program without shifting existing write `action_id`s used by `PreparedHookProgram::set_active`). Within each pass (pre-write, then normal), actions execute in registration order.
 
 Every action carries:
 - **`positions: PositionSpec`**: `All`, `Last`, `Range { start, end }`, `Indices(Vec<u32>)` (relative to the current pass's `0..T`), `Absolute(Vec<u32>)` (matched against `pos_offset + t`), or `FromAbsolute(usize)` (matches every position with `pos_offset + t >= start`, e.g., `FromAbsolute(1)` skips attention-sink position 0 during prefill and matches every decode step).
@@ -119,6 +124,8 @@ Each `PreparedHookProgram` maintains a per-action `active: Vec<bool>` mask index
 - `num_actions(&self) -> usize`, `active(&self) -> &[bool]`, `is_active(&self, action_id: usize) -> bool`
 
 `HookRunner::has_site(site)` and `HookRunner::has_write(site)` return `true` **only** if at least one action on `site` is active (`active[id] == true`), matches the current `RunContext` (`phase.matches(ctx.phase, ctx.step)`), **and** selects at least one position (`positions.has_any(ctx.seq_len, ctx.pos_offset)`). Expensive derived sites — such as sparse MoE dense `blocks.{L}.mlp.act` (`[B, T, E*I + I_sh]`), MoE `mlp.expert_norm`, and Gated DeltaNet `attn.query_key` / `attn.query_read` — are therefore skipped completely when their hooks are disabled or phase-filtered (for instance, keeping an MoE `mlp.act` hook inactive or `DecodeOnly` during a long prefill avoids exceeding WebGPU's 128 MiB storage-binding limit).
+
+Moreover, when a sparse MoE `blocks.{L}.mlp.act` site has **only** active read/cache actions (no active write) selecting a strict subset of sequence positions (`HookRunner::read_only_positions`, e.g., `PositionSpec::Last` for a gate read during a long prefill), `melatonin` materializes only the compact `[B, n_sel_pos, E*I + I_sh]` slice via `moe_dense_act_scatter_positions` (passing `single_pos` inline in the uniform for 1-position reads with zero position uploads) instead of the full `[B, T, E*I + I_sh]` buffer.
 
 #### Reads
 
@@ -146,7 +153,7 @@ All write ops execute in-place on the site's GPU storage buffer via WGSL compute
    Computes each requested unit's mean across all `(batch, position)` rows of the current pass directly on the GPU, then overwrites the selected positions with that mean (zero host round trip).
 6. **`Patch { source, alpha }`**:
    Replaces (or blends with `alpha`: `x = (1 - alpha) * x + alpha * src`) selected positions/units from a GPU-resident cached tensor (`ActivationCache` or uploaded buffer).
-7. **`CustomWgsl { source, entry_point, params, state_slot, workgroups }`**:
+7. **`CustomWgsl { source, entry_point, params, uniforms, state_slot, workgroups }`**:
    Runs an arbitrary user-supplied WGSL compute shader cached in `KernelCache`, bound through a fixed `@group(0)` ABI:
    ```wgsl
    struct HookContext {
@@ -161,7 +168,10 @@ All write ops execute in-place on the site's GPU storage buffer via WGSL compute
        n_pos: u32,        // number of resolved positions in @binding(4)
        n_rows: u32,       // batch * n_pos (total selected rows)
        grid_x: u32,       // X dimension of the dispatched workgroup grid
-       _pad: u32,
+       flags: u32,        // bit 0 (HOOK_FLAG_COLD = 1u): 1 on cold sequence start, 0 on continuation
+       // Bytes 48..80: 8 user uniform u32 scalars (declare as u0..u7: u32 OR uniforms: array<vec4<u32>, 2>)
+       u0: u32, u1: u32, u2: u32, u3: u32,
+       u4: u32, u5: u32, u6: u32, u7: u32,
    };
 
    @group(0) @binding(0) var<storage, read_write> site_data: array<f32>;
@@ -170,6 +180,8 @@ All write ops execute in-place on the site's GPU storage buffer via WGSL compute
    @group(0) @binding(3) var<storage, read_write> state: array<f32>;
    @group(0) @binding(4) var<storage, read> positions: array<u32>;
    ```
+   - **Uniform scalars (`uniforms: [u32; 8]`):** Carried in `var<uniform>` (`HookContext` bytes 48..80), so WGSL uniformity analysis (Naga/Metal and Tint/WebGPU) treats them as uniform across invocations. Kernels can use `ctx.u0`..`ctx.u7` (or `array<vec4<u32>, 2>`) as loop bounds or branch conditions around `workgroupBarrier()` without fixed-count tile padding, and `bitcast<f32>(ctx.u*)` for uniform float scalars.
+   - **Cold sequence hint (`flags` bit 0, `HOOK_FLAG_COLD = 1`):** Set to `1` when a forward starts a new sequence (`phase == Prefill && pos_offset == 0`, or explicit `cold = true` in standalone dispatch) and `0` when continuing a sequence (`phase == Decode` or `pos_offset > 0`), so kernels need not guess cold vs warm from `seq_len == 1 && n_rows == 1`.
    - **Workgroup dispatch (`CustomWorkgroups`):**
      - `Auto`: `dispatch_2d(batch * seq_len * dim, 256)` — one thread per element for flat elementwise kernels.
      - `PerRow`: `dispatch_rows(batch * n_pos)` — **exactly one workgroup per selected `(batch, pos)` row**, flattened over a 2D grid (`grid_x <= 65,535`, `grid_y = ceil(n_rows / grid_x)`, `grid_z = 1`). Kernels recover the row and position via:
@@ -182,7 +194,8 @@ All write ops execute in-place on the site's GPU storage buffer via WGSL compute
        ```
        Unlike `Auto`, `PerRow` works cleanly when `dim < 256` and when `n_rows > 65,535`, and visits only exact resolved positions (including non-contiguous `PositionSpec::Indices`).
      - `Explicit([x, y, z])`: caller-specified 3D workgroup counts (validated against adapter limits).
-   - **Dummy fallbacks & backward compatibility:** When `params` is empty, `@binding(2)` binds a read-only dummy storage buffer; when `state_slot` is `None`, `@binding(3)` binds a separate read-write dummy storage buffer so WebGPU usage validation never sees a conflicting read+write alias. Legacy shaders declaring only the first 8 `HookContext` fields (32 bytes) and bindings `0..=3` remain valid.
+   - **Standalone model-free dispatch:** `Ops::run_custom_wgsl_async` / `run_custom_wgsl_blocking` (Rust) and `melatonin.run_custom_wgsl(source, data, ...)` (Python, using a lazily cached `Ops` / `KernelCache`) dispatch a `CustomWgsl` kernel directly on any `[rows, d]` or `[B, T, d]` float32 tensor with given `params`, `uniforms`, `state`, `positions`, `workgroups`, and `cold` hint through the exact same `HookRunner` ABI — no model fixture required.
+   - **Dummy fallbacks & backward compatibility:** When `params` is empty, `@binding(2)` binds a read-only dummy storage buffer; when `state_slot` is `None`, `@binding(3)` binds a separate read-write dummy storage buffer so WebGPU usage validation never sees a conflicting read+write alias. Legacy shaders declaring only the first 8 `HookContext` fields (32 bytes) or 12 fields (48 bytes) and bindings `0..=3` remain valid because the dynamic uniform binding window is 256 bytes.
 
 #### 2.5.1 HookProgram Wire Format Contract (v1)
 
@@ -192,11 +205,13 @@ External engines (such as `drowse-core`) drive `melatonin` without linking `mela
   ```json
   {
     "format": 1,
+    "state_slots": { "foot_0": 5 },
     "actions": [ ... ]
   }
   ```
+  `state_slots` is optional (default `{}` and omitted when empty); each value must be an integer `>= 1` giving the `f32` length of a persistent `StateBank` slot auto-allocated on first use and zeroed in place across `Session::reset`.
 - **Versioning & strictness:**
-  - `HOOK_PROGRAM_WIRE_VERSION = 1`. Decoders strictly require `"format": 1` and return an error for any missing or unknown version.
+  - `HOOK_PROGRAM_WIRE_VERSION = 1`. Decoders strictly require `"format": 1` and return an error for any missing or unknown version. All v0.3 additions (`state_slots`, `before_writes`, `custom_wgsl.uniforms`) are backward-compatible optional fields whose omission preserves exact v0.2 meaning.
   - All structs enforce `deny_unknown_fields` — misspelled or unrecognized keys fail decoding immediately.
   - Binary payloads travel out-of-band in a parallel list of `f32` arrays (`buffers: &[&[f32]]` in Rust, `Float32Array[]` in JS, `list[np.ndarray]` in Python) referenced by 0-based `*_buf_idx` fields. Out-of-range indices fail decoding.
   - **Action ID contract:** `actions[i]` is registered with `action_id = i` (`0..actions.len()`), matching `PreparedHookProgram::set_active(&[bool])` index `i` 1-to-1.
@@ -221,16 +236,16 @@ External engines (such as `drowse-core`) drive `melatonin` without linking `mela
 
 | `"op"` | Required fields | Optional fields (default) |
 |---|---|---|
-| `"read"` | `site` | `tag` (`null` -> `site`) |
-| `"read_units"` | `site`, `indices` | `tag` (`null` -> `site`), `unit_width` (`1`) |
-| `"cache"` | `site`, `slot` | — |
+| `"read"` | `site` | `tag` (`null` -> `site`), `before_writes` (`false`) |
+| `"read_units"` | `site`, `indices` | `tag` (`null` -> `site`), `unit_width` (`1`), `before_writes` (`false`) |
+| `"cache"` | `site`, `slot` | `before_writes` (`false`) |
 | `"add"` | `site`, `buf_idx` | `scale` (`1.0`) |
 | `"project_out"` | `site`, `read_buf_idx`, `write_buf_idx`, `rank`, `dim` | `scale` (`1.0`); both buffers must have length `rank * dim` |
 | `"set_units"` | `site`, `indices`, `val_buf_idx` | `unit_width` (`1`) |
 | `"scale_shift_units"` | `site`, `indices`, `scale_buf_idx`, `shift_buf_idx` | `unit_width` (`1`) |
 | `"mean_ablate_units"` | `site`, `indices` | `unit_width` (`1`) |
 | `"patch"` | `site`, and **exactly one** of `buf_idx` or `cache_slot` | `shape` (`null` -> `[buf.len()]`), `alpha` (`1.0`) |
-| `"custom_wgsl"` | `site`, `source` | `entry_point` (`"main"`), `params_buf_idx` (`null`), `state_slot` (`null`), `workgroups` (`{"kind": "auto"}`) |
+| `"custom_wgsl"` | `site`, `source` | `entry_point` (`"main"`), `params_buf_idx` (`null`), `uniforms` (`[]`, max 8 `u32`s zero-padded to `[u32; 8]`), `state_slot` (`null`), `workgroups` (`{"kind": "auto"}`) |
 
 ### 2.6 Caches, Decode State, and Persistent GPU Hook State (`cache.rs`)
 
@@ -253,10 +268,10 @@ pub enum LayerCache {
 ```
 
 - **`StateBank`:** Maps user-named slots (`String -> Tensor`) to persistent GPU storage buffers that survive across decode steps without host round trips and bind to `CustomWgsl` at `@binding(3)`:
-  - **Allocating:** `create_zeros(ctx, name, len)` and `set_f32(ctx, name, data)` allocate/replace a slot's GPU buffer.
-  - **In-place (zero reallocation):** `write_f32(ctx, name, data)` (`Session::write_state`), `zero_slot(ctx, name)` (`Session::zero_state`), and `zero_all(ctx)` (`Session::zero_all_state`) overwrite existing slot buffers via `queue.write_buffer` without reallocating.
-  - **Lifecycle:** `Session::reset(ctx)` resets `pos = 0`, `step = 0`, zeroes all recurrent `DeltaNetCache` buffers, and **clears `state_bank`** so stale steering/probe state never leaks into a new generation.
-- **Position- and phase-dependent programs:** Every forward pass constructs a `RunContext { phase, pos_offset, step, batch, seq_len }`. `PhaseFilter` and `PositionSpec::Absolute` gate hook execution without mutating the `HookProgram`, and `HookContext` passes `pos_offset`, `phase`, `step`, `n_pos`, `n_rows`, and `grid_x` into every custom GPU hook shader.
+  - **Declared (persistent) slots:** Registered on a `HookProgram` via `declare_state(name, len)` / wire `"state_slots"` or directly via `Session::declare_state(ctx, name, len)`. Forward passes call `Session::ensure_state_slots` automatically to zero-allocate any missing declared slot (validating length if already present). `Session::reset(ctx)` **zeroes declared slots in place** (`queue.write_buffer`) without reallocating their GPU buffers, so reused `PreparedHookProgram`s need zero host bookkeeping across generations.
+  - **Ad-hoc slots:** Created via `create_zeros(ctx, name, len)` / `set_f32(ctx, name, data)` without declaration. `Session::reset(ctx)` drops ad-hoc slots.
+  - **In-place updates & explicit clear:** `write_f32(ctx, name, data)` (`Session::write_state`), `zero_slot(ctx, name)` (`Session::zero_state`), and `zero_all(ctx)` (`Session::zero_all_state`) overwrite existing slot buffers in place; `Session::clear_state()` (`StateBank::clear()`) explicitly drops every slot, including declared ones.
+- **Position- and phase-dependent programs:** Every forward pass constructs a `RunContext { phase, pos_offset, step, batch, seq_len }`. `PhaseFilter` and `PositionSpec::Absolute` gate hook execution without mutating the `HookProgram`, and `HookContext` passes `pos_offset`, `phase`, `step`, `n_pos`, `n_rows`, `grid_x`, `flags` (`HOOK_FLAG_COLD`), and `uniforms: [u32; 8]` into every custom GPU hook shader.
 
 ### 2.7 Native vs. `wasm32-unknown-unknown`
 
@@ -441,7 +456,8 @@ Used by: `qwen3_moe`, `qwen3_5_moe`, `gemma4` (when `enable_moe_block = true`).
    - **GPU sampling (`sample_next`):** Temperature (`<= 0` greedy argmax), top-k, top-p nucleus filtering, deterministic murmur3-seeded draw, exact full-vocab `entropy` and `logprob`, plus top-k alternatives and simultaneous hook reads.
    - **Prepared hook programs (`PreparedHookProgram`):** Pre-uploads all static hook payloads and pre-compiles custom WGSL shaders once; decode steps execute with zero payload allocations/uploads.
 
-### Phase D — Next (drowse.ai Integration & Performance Pass)
+### Phase D — drowse.ai Integration & Performance Pass
 1. **Engine contract v0.2 (Complete):** Per-forward `PreparedHookProgram` active masks gating `has_site`/`has_write` (preventing dense MoE `mlp.act` materialization when inactive or phase-filtered), sparse `ScaleShiftUnits`, versioned HookProgram wire format v1 (`wire.rs`, shared across Rust/Python/WASM), `CustomWorkgroups::PerRow` + `@binding(4)` resolved positions, and `Session::reset` clearing `StateBank` plus in-place `write_state`/`zero_state`.
-2. **`drowse-core` integration:** `drowse-core` emits melatonin's v1 wire format as data plus a `PerRow` custom WGSL kernel for curved-manifold steering whose foot lives in `StateBank`.
-3. **Quantization & kernel optimization pass:** Q4_K / Q8_0 weights for 4B–12B browser models, subgroup-accelerated GEMM/GEMV, FlashAttention for long prefills, and fused residual+norm kernels — all confined behind `ops/` and `weights.rs`.
+2. **Engine contract v0.3 (Complete):** Declared persistent `StateBank` slots (`state_slots` in wire v1, auto-allocated on forward and zeroed in place across `Session::reset`, with explicit `clear_state()`), 8 user `u32` uniform scalars + `HOOK_FLAG_COLD` in `HookContext` for WGSL uniform-control-flow barrier loops, standalone model-free custom kernel dispatch (`Ops::run_custom_wgsl_*` / `melatonin.run_custom_wgsl`), compact selected-position read-only MoE `mlp.act` materialization, and `before_writes` pre-write read/cache ordering.
+3. **`drowse-core` integration:** `drowse-core` emits melatonin's v1 wire format as data plus a `PerRow` custom WGSL kernel for curved-manifold steering whose foot lives in `StateBank`.
+4. **Quantization & kernel optimization pass:** Q4_K / Q8_0 weights for 4B–12B browser models, subgroup-accelerated GEMM/GEMV, FlashAttention for long prefills, and fused residual+norm kernels — all confined behind `ops/` and `weights.rs`.
