@@ -136,6 +136,27 @@ function isUnusedMultimodalTensor(name) {
         name.includes("embed_audio."));
 }
 /**
+ * Skip safetensors entries that the engine never uses so they are never fetched over HTTP Range
+ * or decoded into memory:
+ * - multimodal vision/audio weights;
+ * - non-float buffers (e.g. Pythia / GPT-NeoX `U8` causal attention masks);
+ * - static causal attention mask buffers (`*.attention.bias` / `*.attn.bias` of rank >= 2,
+ *   and `*.attention.masked_bias` / `*.attn.masked_bias`).
+ */
+function isSkippedSafetensorsEntry(name, entry) {
+    if (isUnusedMultimodalTensor(name))
+        return true;
+    if (entry.dtype !== "F32" && entry.dtype !== "F16" && entry.dtype !== "BF16")
+        return true;
+    if (name.endsWith(".attention.masked_bias") || name.endsWith(".attn.masked_bias"))
+        return true;
+    if (entry.shape.length >= 2 &&
+        (name.endsWith(".attention.bias") || name.endsWith(".attn.bias"))) {
+        return true;
+    }
+    return false;
+}
+/**
  * Stream an MLC `q4f32_1` checkpoint (`tensor-cache.json` + `params_shard_*.bin`) from any
  * `WeightSource` (HTTP Range, in-memory, or OPFS Blob) straight into a `WasmWeightBuilder`,
  * fetching one tensor / Q4 pair at a time via `readRange`.
@@ -265,7 +286,7 @@ export async function streamWeightsToBuilder(source, addTensor, onProgress) {
     let totalBytes = 0;
     for (const shard of parsedShards) {
         for (const [name, entry] of Object.entries(shard.tensors)) {
-            if (isUnusedMultimodalTensor(name))
+            if (isSkippedSafetensorsEntry(name, entry))
                 continue;
             const [relStart, relEnd] = entry.data_offsets;
             const absStart = shard.dataStart + relStart;

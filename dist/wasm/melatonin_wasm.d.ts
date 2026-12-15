@@ -10,9 +10,16 @@ export class WasmGpuContext {
     [Symbol.dispose](): void;
     adapter_name(): string;
     /**
+     * Explicitly destroy the underlying WebGPU device (triggers `wait_device_lost`).
+     */
+    destroy(): void;
+    device_lost_info(): any;
+    /**
      * Request a WebGPU adapter and device (`navigator.gpu`).
      */
     static init(): Promise<WasmGpuContext>;
+    is_device_lost(): boolean;
+    last_oom_error(): string | undefined;
     max_buffer_size(): number;
     max_storage_buffer_binding_size(): number;
     /**
@@ -20,6 +27,19 @@ export class WasmGpuContext {
      * float32 buffer without loading a model, returning `{ data: Float32Array, shape: number[], state: Float32Array | null }`.
      */
     run_custom_wgsl(source: string, data: Float32Array | number[], shape: Uint32Array | number[], entry_point?: string | null, params?: Float32Array | null, uniforms?: Uint32Array | null, state?: Float32Array | null, positions_json?: string | null, workgroups_json?: string | null, pos_offset?: number | null, phase?: string | null, step?: number | null, cold?: boolean | null): Promise<any>;
+    /**
+     * Exact device-side top-K selection over a `[V]` float32 logits row, with optional sparse
+     * presence/frequency penalties and additive logit bias.
+     */
+    top_k_logits(logits: Float32Array | number[], k: number, bias_ids: Uint32Array | null | undefined, bias_vals: Float32Array | null | undefined, presence: number, frequency: number, pen_ids?: Uint32Array | null, pen_counts?: Uint32Array | null): Promise<any>;
+    /**
+     * Resolves with `{ reason, message }` when the underlying WebGPU device is lost.
+     */
+    wait_device_lost(): Promise<any>;
+    /**
+     * Resolves with the next uncaptured WebGPU out-of-memory error message, or `undefined` if lost.
+     */
+    wait_next_oom(): Promise<string | undefined>;
 }
 
 /**
@@ -50,6 +70,9 @@ export class WasmModel {
     forward(tokens: Uint32Array | number[], batch_size: number, hooks_json?: string | null, hook_buffers?: Array<any> | null, logits_mode?: string | null): Promise<any>;
     forward_prepared(tokens: Uint32Array | number[], batch_size: number, prepared: WasmPreparedHookProgram, logits_mode?: string | null): Promise<any>;
     forward_prepared_with_session(tokens: Uint32Array | number[], batch_size: number, session: WasmSession, prepared: WasmPreparedHookProgram, logits_mode?: string | null): Promise<any>;
+    forward_top_k(tokens: Uint32Array | number[], k: number, bias_ids: Uint32Array | null | undefined, bias_vals: Float32Array | null | undefined, presence: number, frequency: number, pen_ids?: Uint32Array | null, pen_counts?: Uint32Array | null, hooks_json?: string | null, hook_buffers?: Array<any> | null): Promise<any>;
+    forward_top_k_prepared_with_session(tokens: Uint32Array | number[], session: WasmSession, prepared: WasmPreparedHookProgram, k: number, bias_ids: Uint32Array | null | undefined, bias_vals: Float32Array | null | undefined, presence: number, frequency: number, pen_ids?: Uint32Array | null, pen_counts?: Uint32Array | null): Promise<any>;
+    forward_top_k_with_session(tokens: Uint32Array | number[], session: WasmSession, k: number, bias_ids: Uint32Array | null | undefined, bias_vals: Float32Array | null | undefined, presence: number, frequency: number, pen_ids?: Uint32Array | null, pen_counts?: Uint32Array | null, hooks_json?: string | null, hook_buffers?: Array<any> | null): Promise<any>;
     /**
      * Run a stateful forward pass using a persistent KV/recurrent `WasmSession`.
      */
@@ -70,6 +93,14 @@ export class WasmModel {
     memory_stats_with_session(session: WasmSession): any;
     neuron_weights(layer: number, neuron_ids: Uint32Array | number[]): Promise<any>;
     new_session(max_seq: number): WasmSession;
+    /**
+     * List canonical norm site names available on this model for `norm_weights`.
+     */
+    norm_sites(): any;
+    /**
+     * Read effective f32 norm gain (and optional LayerNorm bias) for `site` exactly as applied in forward.
+     */
+    norm_weights(site: string): Promise<any>;
     prepare_hooks(hooks_json?: string | null, hook_buffers?: Array<any> | null): WasmPreparedHookProgram;
     read_attn_rows(tokens: Uint32Array | number[], batch_size: number, layer: number, heads: Uint32Array | number[], positions: Uint32Array | number[]): Promise<any>;
     reset_pool_peak(): void;
@@ -83,6 +114,11 @@ export class WasmModel {
     sample_next_with_session(tokens: Uint32Array | number[], session: WasmSession, temperature: number, top_k: number, top_p: number, seed: number, return_top_k: number, hooks_json?: string | null, hook_buffers?: Array<any> | null): Promise<any>;
     site_names(): Array<any>;
     sites(): any;
+    /**
+     * Exact device-side top-K selection over a `[V]` float32 logits row, with optional sparse
+     * presence/frequency penalties and additive logit bias.
+     */
+    top_k_logits(logits: Float32Array | number[], k: number, bias_ids: Uint32Array | null | undefined, bias_vals: Float32Array | null | undefined, presence: number, frequency: number, pen_ids?: Uint32Array | null, pen_counts?: Uint32Array | null): Promise<any>;
     top_units(acts: Float32Array | number[], n_rows: number, scale_pos: Float32Array | number[], scale_neg: Float32Array | null | undefined, top_k: number): Promise<any>;
     unembed_rows(token_ids: Uint32Array | number[]): Promise<Float32Array>;
 }
@@ -155,7 +191,9 @@ export class WasmWeightBuilder {
     add_mlc_tensor_bytes(mlc_name: string, dtype: string, format: string, shape: Uint32Array | number[], raw: Uint8Array | number[]): void;
     /**
      * Decode and upload one safetensors tensor straight into GPU memory (2D matrices -> `Matrix`,
-     * 1D non-scalar vectors -> `Tensor`, scalars & >=3D tensors -> compact CPU f32).
+     * 1D non-scalar vectors & 2D positional embeddings -> `Tensor`, scalars & >=3D tensors ->
+     * compact CPU f32). Non-float buffers (e.g. GPT-NeoX `U8` causal masks) and unused static
+     * causal-mask buffers (`*.attn.bias` / `*.attention.bias` >= 2D, `*.masked_bias`) are skipped.
      */
     add_tensor_bytes(name: string, dtype: string, shape: Uint32Array | number[], raw: Uint8Array | number[]): void;
     /**
@@ -187,10 +225,17 @@ export interface InitOutput {
     readonly __wbg_wasmweightbuilder_free: (a: number, b: number) => void;
     readonly hook_program_wire_version: () => number;
     readonly wasmgpucontext_adapter_name: (a: number) => [number, number];
+    readonly wasmgpucontext_destroy: (a: number) => void;
+    readonly wasmgpucontext_device_lost_info: (a: number) => [number, number, number];
     readonly wasmgpucontext_init: () => any;
+    readonly wasmgpucontext_is_device_lost: (a: number) => number;
+    readonly wasmgpucontext_last_oom_error: (a: number) => [number, number];
     readonly wasmgpucontext_max_buffer_size: (a: number) => number;
     readonly wasmgpucontext_max_storage_buffer_binding_size: (a: number) => number;
     readonly wasmgpucontext_run_custom_wgsl: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number, u: number) => any;
+    readonly wasmgpucontext_top_k_logits: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => any;
+    readonly wasmgpucontext_wait_device_lost: (a: number) => any;
+    readonly wasmgpucontext_wait_next_oom: (a: number) => any;
     readonly wasmlensmatrix_byte_size: (a: number) => number;
     readonly wasmlensmatrix_d_model: (a: number) => number;
     readonly wasmlensmatrix_num_layers: (a: number) => number;
@@ -200,6 +245,9 @@ export interface InitOutput {
     readonly wasmmodel_forward: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
     readonly wasmmodel_forward_prepared: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
     readonly wasmmodel_forward_prepared_with_session: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
+    readonly wasmmodel_forward_top_k: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => any;
+    readonly wasmmodel_forward_top_k_prepared_with_session: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => any;
+    readonly wasmmodel_forward_top_k_with_session: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => any;
     readonly wasmmodel_forward_with_session: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => any;
     readonly wasmmodel_from_safetensors: (a: number, b: number, c: number, d: any, e: number, f: number) => [number, number, number];
     readonly wasmmodel_generate_greedy: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
@@ -211,6 +259,8 @@ export interface InitOutput {
     readonly wasmmodel_memory_stats_with_session: (a: number, b: number) => [number, number, number];
     readonly wasmmodel_neuron_weights: (a: number, b: number, c: number, d: number) => any;
     readonly wasmmodel_new_session: (a: number, b: number) => number;
+    readonly wasmmodel_norm_sites: (a: number) => [number, number, number];
+    readonly wasmmodel_norm_weights: (a: number, b: number, c: number) => any;
     readonly wasmmodel_prepare_hooks: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmmodel_read_attn_rows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
     readonly wasmmodel_reset_pool_peak: (a: number) => void;
@@ -224,6 +274,7 @@ export interface InitOutput {
     readonly wasmmodel_sample_next_with_session: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => any;
     readonly wasmmodel_site_names: (a: number) => any;
     readonly wasmmodel_sites: (a: number) => [number, number, number];
+    readonly wasmmodel_top_k_logits: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => any;
     readonly wasmmodel_top_units: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
     readonly wasmmodel_unembed_rows: (a: number, b: number, c: number) => any;
     readonly wasmpreparedhookprogram_active: (a: number) => any;
@@ -257,8 +308,10 @@ export interface InitOutput {
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__72: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__73: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__87: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__88: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true__86: (a: number, b: number, c: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

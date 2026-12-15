@@ -9,6 +9,195 @@ export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamMlcWeight
 export const HOOK_PROGRAM_WIRE_VERSION = 1;
 /** Bitmask flag in `HookContext::flags` indicating a cold sequence start (`pos_offset == 0 && phase == prefill`). */
 export const HOOK_FLAG_COLD = 1;
+/**
+ * Typed error raised when a WebGPU operation fails due to a lost device, out-of-memory
+ * allocation, or GPU runtime failure.
+ */
+export class MelatoninGpuError extends Error {
+    code;
+    reason;
+    constructor(code, message, opts) {
+        super(message);
+        this.name = "MelatoninGpuError";
+        this.code = code;
+        if (opts?.reason !== undefined) {
+            this.reason = opts.reason;
+        }
+        if (opts?.cause !== undefined) {
+            this.cause = opts.cause;
+        }
+    }
+    static isDeviceLost(err) {
+        return err instanceof MelatoninGpuError && err.code === "DEVICE_LOST";
+    }
+    static isOutOfMemory(err) {
+        return err instanceof MelatoninGpuError && err.code === "OUT_OF_MEMORY";
+    }
+}
+function classifyGpuError(err, ctx) {
+    if (err instanceof MelatoninGpuError)
+        return err;
+    const obj = typeof err === "object" && err !== null ? err : null;
+    const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err);
+    const code = obj && typeof obj.code === "string" ? obj.code : undefined;
+    const reason = obj && typeof obj.reason === "string" ? obj.reason : undefined;
+    if (code === "DEVICE_LOST") {
+        return new MelatoninGpuError("DEVICE_LOST", msg, { reason, cause: err });
+    }
+    if (code === "OUT_OF_MEMORY") {
+        return new MelatoninGpuError("OUT_OF_MEMORY", msg, { cause: err });
+    }
+    if (ctx?.isDeviceLost) {
+        const info = ctx.deviceLostInfo;
+        return new MelatoninGpuError("DEVICE_LOST", info?.message ? `GPU device lost (${info.reason}): ${info.message}` : msg, { reason: info?.reason ?? reason, cause: err });
+    }
+    const oom = ctx?.lastOomError;
+    if (oom) {
+        return new MelatoninGpuError("OUT_OF_MEMORY", `GPU out of memory: ${oom}`, { cause: err });
+    }
+    if (code === "GPU_ERROR") {
+        const lower = msg.toLowerCase();
+        if (lower.includes("device") && lower.includes("lost")) {
+            return new MelatoninGpuError("DEVICE_LOST", msg, { reason: reason ?? "unknown", cause: err });
+        }
+        if (lower.includes("out of memory") || lower.includes("oom")) {
+            return new MelatoninGpuError("OUT_OF_MEMORY", msg, { cause: err });
+        }
+        return new MelatoninGpuError("GPU_ERROR", msg, { cause: err });
+    }
+    return err;
+}
+async function wrapGpuCall(ctx, fn) {
+    try {
+        return await fn();
+    }
+    catch (err) {
+        throw classifyGpuError(err, ctx);
+    }
+}
+function formatAdapterInfo(rawName, info) {
+    const vendor = (info?.vendor ?? "").trim();
+    const architecture = (info?.architecture ?? "").trim();
+    const device = (info?.device ?? "").trim();
+    const description = (info?.description ?? "").trim();
+    const wgpuName = rawName.trim();
+    let name = description || wgpuName;
+    if (!name) {
+        const parts = [];
+        for (const part of [vendor, architecture, device]) {
+            if (part && !parts.includes(part)) {
+                parts.push(part);
+            }
+        }
+        name = parts.join(" ");
+    }
+    return { name, vendor, architecture, device, description };
+}
+async function probeBrowserAdapterInfo(wgpuName) {
+    try {
+        const nav = globalThis.navigator;
+        const gpu = nav?.gpu;
+        if (gpu && typeof gpu.requestAdapter === "function") {
+            const adapter = (await gpu.requestAdapter({ powerPreference: "high-performance" }));
+            if (adapter) {
+                let info = adapter.info;
+                if (!info && typeof adapter.requestAdapterInfo === "function") {
+                    info = await adapter.requestAdapterInfo();
+                }
+                if (info) {
+                    return formatAdapterInfo(wgpuName, info);
+                }
+            }
+        }
+    }
+    catch {
+        // Ignore probe errors; fall back to wgpu's adapter_name.
+    }
+    return formatAdapterInfo(wgpuName);
+}
+function encodeSparseFloatMap(map) {
+    if (!map)
+        return { ids: undefined, vals: undefined };
+    if ("ids" in map && "values" in map) {
+        const ids = map.ids instanceof Uint32Array ? map.ids : Uint32Array.from(map.ids);
+        const vals = toF32(map.values);
+        return { ids, vals };
+    }
+    if (map instanceof Map) {
+        const ids = new Uint32Array(map.size);
+        const vals = new Float32Array(map.size);
+        let i = 0;
+        for (const [k, v] of map.entries()) {
+            ids[i] = k;
+            vals[i] = v;
+            i++;
+        }
+        return { ids, vals };
+    }
+    if (Array.isArray(map)) {
+        const ids = new Uint32Array(map.length);
+        const vals = new Float32Array(map.length);
+        for (let i = 0; i < map.length; i++) {
+            ids[i] = map[i][0];
+            vals[i] = map[i][1];
+        }
+        return { ids, vals };
+    }
+    const entries = Object.entries(map);
+    const ids = new Uint32Array(entries.length);
+    const vals = new Float32Array(entries.length);
+    for (let i = 0; i < entries.length; i++) {
+        ids[i] = Number(entries[i][0]);
+        vals[i] = entries[i][1];
+    }
+    return { ids, vals };
+}
+function encodeSparsePenalties(pen) {
+    if (!pen || !pen.counts) {
+        return {
+            presence: pen?.presence ?? 0,
+            frequency: pen?.frequency ?? 0,
+            ids: undefined,
+            counts: undefined,
+        };
+    }
+    const presence = pen.presence ?? 0;
+    const frequency = pen.frequency ?? 0;
+    const map = pen.counts;
+    if ("ids" in map && "counts" in map) {
+        const ids = map.ids instanceof Uint32Array ? map.ids : Uint32Array.from(map.ids);
+        const counts = map.counts instanceof Uint32Array ? map.counts : Uint32Array.from(map.counts);
+        return { presence, frequency, ids, counts };
+    }
+    if (map instanceof Map) {
+        const ids = new Uint32Array(map.size);
+        const counts = new Uint32Array(map.size);
+        let i = 0;
+        for (const [k, v] of map.entries()) {
+            ids[i] = k;
+            counts[i] = v;
+            i++;
+        }
+        return { presence, frequency, ids, counts };
+    }
+    if (Array.isArray(map)) {
+        const ids = new Uint32Array(map.length);
+        const counts = new Uint32Array(map.length);
+        for (let i = 0; i < map.length; i++) {
+            ids[i] = map[i][0];
+            counts[i] = map[i][1];
+        }
+        return { presence, frequency, ids, counts };
+    }
+    const entries = Object.entries(map);
+    const ids = new Uint32Array(entries.length);
+    const counts = new Uint32Array(entries.length);
+    for (let i = 0; i < entries.length; i++) {
+        ids[i] = Number(entries[i][0]);
+        counts[i] = entries[i][1];
+    }
+    return { presence, frequency, ids, counts };
+}
 let wasmInitialized = false;
 let defaultContext = null;
 /** Initialize the wasm module and request a WebGPU adapter & device. */
@@ -17,26 +206,119 @@ export async function initMelatonin(wasmModuleOrUrl) {
         await initWasm(wasmModuleOrUrl ? { module_or_path: wasmModuleOrUrl } : undefined);
         wasmInitialized = true;
     }
-    const inner = await WasmGpuContext.init();
-    const ctx = new MelatoninContext(inner);
-    if (!defaultContext)
+    let inner;
+    try {
+        inner = await WasmGpuContext.init();
+    }
+    catch (err) {
+        throw classifyGpuError(err);
+    }
+    const adapterInfo = await probeBrowserAdapterInfo(inner.adapter_name());
+    const ctx = new MelatoninContext(inner, adapterInfo);
+    if (!defaultContext || defaultContext.isDeviceLost)
         defaultContext = ctx;
     return ctx;
 }
 export class MelatoninContext {
     /** @internal */
     _inner;
-    constructor(inner) {
+    adapterInfo;
+    /** Resolves once with `{ reason, message }` when the underlying WebGPU device is lost. */
+    deviceLost;
+    _lostInfo = null;
+    _lostListeners = new Set();
+    _oomListeners = new Set();
+    _oomPumpActive = false;
+    constructor(inner, adapterInfo) {
         this._inner = inner;
+        this.adapterInfo = adapterInfo ?? formatAdapterInfo(inner.adapter_name());
+        this.deviceLost = inner.wait_device_lost().then((info) => {
+            this._lostInfo = info;
+            for (const cb of this._lostListeners) {
+                try {
+                    cb(info);
+                }
+                catch {
+                    // Ignore listener exceptions.
+                }
+            }
+            this._lostListeners.clear();
+            return info;
+        });
     }
     get adapterName() {
-        return this._inner.adapter_name();
+        return this.adapterInfo.name;
     }
     get maxStorageBufferBindingSize() {
         return this._inner.max_storage_buffer_binding_size();
     }
     get maxBufferSize() {
         return this._inner.max_buffer_size();
+    }
+    get isDeviceLost() {
+        return this._lostInfo !== null || this._inner.is_device_lost();
+    }
+    get deviceLostInfo() {
+        if (this._lostInfo)
+            return this._lostInfo;
+        return this._inner.device_lost_info() ?? null;
+    }
+    get lastOomError() {
+        return this._inner.last_oom_error() ?? null;
+    }
+    /** Register a callback invoked once when the device is lost (or immediately if already lost). Returns an unsubscribe function. */
+    onDeviceLost(cb) {
+        const existing = this.deviceLostInfo;
+        if (existing) {
+            queueMicrotask(() => cb(existing));
+            return () => { };
+        }
+        this._lostListeners.add(cb);
+        return () => {
+            this._lostListeners.delete(cb);
+        };
+    }
+    /** Register a callback invoked whenever WebGPU surfaces an uncaptured out-of-memory error. Returns an unsubscribe function. */
+    onOutOfMemory(cb) {
+        this._oomListeners.add(cb);
+        this._ensureOomPump();
+        return () => {
+            this._oomListeners.delete(cb);
+        };
+    }
+    _ensureOomPump() {
+        if (this._oomPumpActive)
+            return;
+        this._oomPumpActive = true;
+        const step = () => {
+            if (this.isDeviceLost || this._oomListeners.size === 0) {
+                this._oomPumpActive = false;
+                return;
+            }
+            this._inner.wait_next_oom().then((msg) => {
+                if (msg === undefined) {
+                    this._oomPumpActive = false;
+                    return;
+                }
+                const err = new MelatoninGpuError("OUT_OF_MEMORY", `GPU out of memory: ${msg}`);
+                for (const cb of this._oomListeners) {
+                    try {
+                        cb(err);
+                    }
+                    catch {
+                        // Ignore listener exceptions.
+                    }
+                }
+                step();
+            }, () => {
+                this._oomPumpActive = false;
+            });
+        };
+        step();
+    }
+    /** Explicitly destroy the underlying WebGPU device (triggers `deviceLost`). */
+    destroy() {
+        this._inner.destroy();
     }
     /**
      * Dispatch a standalone `CustomWgsl` compute shader on a `[rows, dim]` or `[batch, seqLen, dim]`
@@ -61,15 +343,39 @@ export class MelatoninContext {
         const wgJson = options.workgroups !== undefined
             ? JSON.stringify(encodeWorkgroups(options.workgroups))
             : undefined;
-        return (await this._inner.run_custom_wgsl(source, dataArr, shapeArr, options.entryPoint, paramsArr, uniformsArr, stateArr, posJson, wgJson, options.posOffset, options.phase, options.step, options.cold));
+        return wrapGpuCall(this, async () => {
+            return (await this._inner.run_custom_wgsl(source, dataArr, shapeArr, options.entryPoint, paramsArr, uniformsArr, stateArr, posJson, wgJson, options.posOffset, options.phase, options.step, options.cold));
+        });
+    }
+    /**
+     * Exact device-side top-K selection over a `[V]` float32 logits row, optionally applying sparse
+     * presence/frequency penalties followed by additive logit bias. Returns `{ ids, logits }` in
+     * descending order with ties broken by lower token ID.
+     */
+    async topK(logitsRow, k, options = {}) {
+        const row = toF32(logitsRow);
+        const bias = encodeSparseFloatMap(options.bias);
+        const pen = encodeSparsePenalties(options.penalties);
+        return wrapGpuCall(this, async () => {
+            return (await this._inner.top_k_logits(row, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts));
+        });
     }
 }
 /**
  * Convenience wrapper for `ctx.runCustomWgsl(...)` using the default (or provided) `MelatoninContext`.
  */
 export async function runCustomWgsl(source, data, options) {
-    const ctx = options.context ?? defaultContext ?? (await initMelatonin());
+    const ctx = options.context ??
+        (defaultContext && !defaultContext.isDeviceLost ? defaultContext : await initMelatonin());
     return ctx.runCustomWgsl(source, data, options);
+}
+/**
+ * Convenience wrapper for `ctx.topK(...)` using the default (or provided) `MelatoninContext`.
+ */
+export async function topK(logitsRow, k, options = {}) {
+    const ctx = options.context ??
+        (defaultContext && !defaultContext.isDeviceLost ? defaultContext : await initMelatonin());
+    return ctx.topK(logitsRow, k, options);
 }
 function encodeLogitsMode(mode) {
     if (mode === undefined || mode === "all")
@@ -490,9 +796,11 @@ export class MelatoninSession {
 }
 export class MelatoninModel {
     inner;
+    ctx;
     info;
-    constructor(inner) {
+    constructor(inner, ctx) {
         this.inner = inner;
+        this.ctx = ctx;
         this.info = inner.info();
     }
     /**
@@ -504,7 +812,8 @@ export class MelatoninModel {
      * (`config.json` + `*.safetensors`). Safetensors checkpoints default to packed f16 (`"f16"`).
      */
     static async load(source, options = {}) {
-        const ctx = options.context ?? defaultContext ?? (await initMelatonin());
+        const ctx = options.context ??
+            (defaultContext && !defaultContext.isDeviceLost ? defaultContext : await initMelatonin());
         let isMlc = false;
         let preloadedCacheJson;
         if (source.hasFile) {
@@ -523,13 +832,15 @@ export class MelatoninModel {
             const mlcChatConfigJson = await source.readText("mlc-chat-config.json");
             const builder = WasmWeightBuilder.from_mlc(ctx._inner, mlcChatConfigJson);
             try {
-                await streamMlcWeightsToBuilder(source, (name, dtype, format, shape, raw) => {
-                    builder.add_mlc_tensor_bytes(name, dtype, format, shape, raw);
-                }, (baseName, totalRows, cols, qWeightRaw, qScaleRaw, scaleDtype, scaleFormat) => {
-                    builder.add_mlc_q4_pair(baseName, totalRows, cols, qWeightRaw, qScaleRaw, scaleDtype, scaleFormat);
-                }, options.onProgress, preloadedCacheJson);
-                const model = builder.build();
-                return new MelatoninModel(model);
+                return await wrapGpuCall(ctx, async () => {
+                    await streamMlcWeightsToBuilder(source, (name, dtype, format, shape, raw) => {
+                        builder.add_mlc_tensor_bytes(name, dtype, format, shape, raw);
+                    }, (baseName, totalRows, cols, qWeightRaw, qScaleRaw, scaleDtype, scaleFormat) => {
+                        builder.add_mlc_q4_pair(baseName, totalRows, cols, qWeightRaw, qScaleRaw, scaleDtype, scaleFormat);
+                    }, options.onProgress, preloadedCacheJson);
+                    const model = builder.build();
+                    return new MelatoninModel(model, ctx);
+                });
             }
             finally {
                 builder.free();
@@ -539,11 +850,13 @@ export class MelatoninModel {
         const configJson = await source.readText("config.json");
         const builder = new WasmWeightBuilder(ctx._inner, configJson, weightDtype);
         try {
-            await streamWeightsToBuilder(source, (name, dtype, shape, raw) => {
-                builder.add_tensor_bytes(name, dtype, shape, raw);
-            }, options.onProgress);
-            const model = builder.build();
-            return new MelatoninModel(model);
+            return await wrapGpuCall(ctx, async () => {
+                await streamWeightsToBuilder(source, (name, dtype, shape, raw) => {
+                    builder.add_tensor_bytes(name, dtype, shape, raw);
+                }, options.onProgress);
+                const model = builder.build();
+                return new MelatoninModel(model, ctx);
+            });
         }
         finally {
             builder.free();
@@ -559,6 +872,16 @@ export class MelatoninModel {
     }
     sites() {
         return this.inner.sites();
+    }
+    /** List canonical norm site names readable via `normWeights(site)`. */
+    normSites() {
+        return this.inner.norm_sites();
+    }
+    /** Read the effective f32 norm gain (and optional LayerNorm bias) for `site` as applied by `forward`. */
+    async normWeights(site) {
+        return wrapGpuCall(this.ctx, async () => {
+            return (await this.inner.norm_weights(site));
+        });
     }
     newSession(maxSeq) {
         return new MelatoninSession(this.inner.new_session(maxSeq));
@@ -583,22 +906,24 @@ export class MelatoninModel {
         const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
         const batchSize = options.batchSize ?? 1;
         const logitsMode = encodeLogitsMode(options.logits);
-        if (options.hooks instanceof PreparedHookProgram) {
-            if (options.session) {
-                return (await this.inner.forward_prepared_with_session(tokArr, batchSize, options.session._inner, options.hooks._inner, logitsMode));
+        return wrapGpuCall(this.ctx, async () => {
+            if (options.hooks instanceof PreparedHookProgram) {
+                if (options.session) {
+                    return (await this.inner.forward_prepared_with_session(tokArr, batchSize, options.session._inner, options.hooks._inner, logitsMode));
+                }
+                return (await this.inner.forward_prepared(tokArr, batchSize, options.hooks._inner, logitsMode));
             }
-            return (await this.inner.forward_prepared(tokArr, batchSize, options.hooks._inner, logitsMode));
-        }
-        const ser = options.hooks ? options.hooks._serialize() : null;
-        if (options.session) {
-            return (await this.inner.forward_with_session(tokArr, batchSize, options.session._inner, ser?.json, ser?.buffers, logitsMode));
-        }
-        return (await this.inner.forward(tokArr, batchSize, ser?.json, ser?.buffers, logitsMode));
+            const ser = options.hooks ? options.hooks._serialize() : null;
+            if (options.session) {
+                return (await this.inner.forward_with_session(tokArr, batchSize, options.session._inner, ser?.json, ser?.buffers, logitsMode));
+            }
+            return (await this.inner.forward(tokArr, batchSize, ser?.json, ser?.buffers, logitsMode));
+        });
     }
     async generateGreedy(prompt, maxNewTokens, hooks) {
         const tokArr = prompt instanceof Uint32Array ? prompt : Uint32Array.from(prompt);
         const ser = hooks ? hooks._serialize() : null;
-        return this.inner.generate_greedy(tokArr, maxNewTokens, ser?.json, ser?.buffers);
+        return wrapGpuCall(this.ctx, () => this.inner.generate_greedy(tokArr, maxNewTokens, ser?.json, ser?.buffers));
     }
     /**
      * Upload a `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens projection matrix
@@ -680,17 +1005,54 @@ export class MelatoninModel {
         const topP = opts.topP ?? 1.0;
         const seed = opts.seed ?? 0;
         const retTopK = opts.returnTopK ?? 8;
-        if (opts.hooks instanceof PreparedHookProgram) {
-            if (!opts.session) {
-                throw new Error("sampleNext with PreparedHookProgram requires a MelatoninSession");
+        return wrapGpuCall(this.ctx, async () => {
+            if (opts.hooks instanceof PreparedHookProgram) {
+                if (!opts.session) {
+                    throw new Error("sampleNext with PreparedHookProgram requires a MelatoninSession");
+                }
+                return (await this.inner.sample_next_prepared_with_session(tokArr, opts.session._inner, opts.hooks._inner, temp, topK, topP, seed, retTopK));
             }
-            return (await this.inner.sample_next_prepared_with_session(tokArr, opts.session._inner, opts.hooks._inner, temp, topK, topP, seed, retTopK));
-        }
-        const ser = opts.hooks ? opts.hooks._serialize() : null;
-        if (opts.session) {
-            return (await this.inner.sample_next_with_session(tokArr, opts.session._inner, temp, topK, topP, seed, retTopK, ser?.json, ser?.buffers));
-        }
-        return (await this.inner.sample_next(tokArr, temp, topK, topP, seed, retTopK, ser?.json, ser?.buffers));
+            const ser = opts.hooks ? opts.hooks._serialize() : null;
+            if (opts.session) {
+                return (await this.inner.sample_next_with_session(tokArr, opts.session._inner, temp, topK, topP, seed, retTopK, ser?.json, ser?.buffers));
+            }
+            return (await this.inner.sample_next(tokArr, temp, topK, topP, seed, retTopK, ser?.json, ser?.buffers));
+        });
+    }
+    /**
+     * Exact device-side top-K selection over a `[V]` float32 logits row, optionally applying sparse
+     * presence/frequency penalties followed by additive logit bias. Returns `{ ids, logits }` in
+     * descending order with ties broken by lower token ID.
+     */
+    async topK(logitsRow, k, options = {}) {
+        const row = toF32(logitsRow);
+        const bias = encodeSparseFloatMap(options.bias);
+        const pen = encodeSparsePenalties(options.penalties);
+        return wrapGpuCall(this.ctx, async () => {
+            return (await this.inner.top_k_logits(row, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts));
+        });
+    }
+    /**
+     * Run one forward step (`logits: "last"`) and compute exact device-side top-K candidates
+     * directly on the GPU-resident logits row without transferring the full vocabulary row to JS.
+     */
+    async forwardTopK(tokens, k, options = {}) {
+        const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
+        const bias = encodeSparseFloatMap(options.bias);
+        const pen = encodeSparsePenalties(options.penalties);
+        return wrapGpuCall(this.ctx, async () => {
+            if (options.hooks instanceof PreparedHookProgram) {
+                if (!options.session) {
+                    throw new Error("forwardTopK with PreparedHookProgram requires a MelatoninSession");
+                }
+                return (await this.inner.forward_top_k_prepared_with_session(tokArr, options.session._inner, options.hooks._inner, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts));
+            }
+            const ser = options.hooks ? options.hooks._serialize() : null;
+            if (options.session) {
+                return (await this.inner.forward_top_k_with_session(tokArr, options.session._inner, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts, ser?.json, ser?.buffers));
+            }
+            return (await this.inner.forward_top_k(tokArr, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts, ser?.json, ser?.buffers));
+        });
     }
     free() {
         this.inner.free();

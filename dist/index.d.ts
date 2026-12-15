@@ -144,6 +144,70 @@ export interface HeadWeights {
     v: Float32Array;
     o: Float32Array;
 }
+export type NormKind = "rms_norm" | "layer_norm";
+export interface NormWeights {
+    kind: NormKind;
+    /** Effective per-coordinate multiplicative gain exactly as applied by `forward` (folding Gemma/Qwen3.5 `1 + w` and MLC pre-offset norms). */
+    weight: Float32Array;
+    /** Additive bias for LayerNorm when present; `null` for RMSNorm. */
+    bias: Float32Array | null;
+    eps: number;
+}
+export type SparseFloatMap = Map<number, number> | Record<number, number> | Array<[number, number]> | {
+    ids: Uint32Array | number[];
+    values: Float32Array | number[];
+};
+export type SparseCountMap = Map<number, number> | Record<number, number> | Array<[number, number]> | {
+    ids: Uint32Array | number[];
+    counts: Uint32Array | number[];
+};
+export interface SparseLogitPenalties {
+    presence?: number;
+    frequency?: number;
+    counts?: SparseCountMap;
+}
+export interface TopKOptions {
+    bias?: SparseFloatMap;
+    penalties?: SparseLogitPenalties;
+}
+export interface TopKResult {
+    ids: Uint32Array;
+    logits: Float32Array;
+}
+export interface ForwardTopKOptions extends TopKOptions {
+    session?: MelatoninSession;
+    hooks?: HookProgram | PreparedHookProgram;
+}
+export interface ForwardTopKResult extends TopKResult {
+    reads: Record<string, TensorRead>;
+}
+export type MelatoninGpuErrorCode = "DEVICE_LOST" | "OUT_OF_MEMORY" | "GPU_ERROR";
+export interface DeviceLostInfo {
+    reason: "destroyed" | "unknown" | string;
+    message: string;
+}
+export interface AdapterInfo {
+    /** Human-readable adapter label constructed from description/vendor/architecture/device. */
+    name: string;
+    vendor: string;
+    architecture: string;
+    device: string;
+    description: string;
+}
+/**
+ * Typed error raised when a WebGPU operation fails due to a lost device, out-of-memory
+ * allocation, or GPU runtime failure.
+ */
+export declare class MelatoninGpuError extends Error {
+    readonly code: MelatoninGpuErrorCode;
+    readonly reason?: string;
+    constructor(code: MelatoninGpuErrorCode, message: string, opts?: {
+        reason?: string;
+        cause?: unknown;
+    });
+    static isDeviceLost(err: unknown): err is MelatoninGpuError;
+    static isOutOfMemory(err: unknown): err is MelatoninGpuError;
+}
 export interface SampleOptions {
     session?: MelatoninSession;
     hooks?: HookProgram | PreparedHookProgram;
@@ -166,15 +230,38 @@ export declare function initMelatonin(wasmModuleOrUrl?: URL | string | BufferSou
 export declare class MelatoninContext {
     /** @internal */
     readonly _inner: WasmGpuContext;
-    constructor(inner: WasmGpuContext);
+    readonly adapterInfo: AdapterInfo;
+    /** Resolves once with `{ reason, message }` when the underlying WebGPU device is lost. */
+    readonly deviceLost: Promise<DeviceLostInfo>;
+    private _lostInfo;
+    private readonly _lostListeners;
+    private readonly _oomListeners;
+    private _oomPumpActive;
+    constructor(inner: WasmGpuContext, adapterInfo?: AdapterInfo);
     get adapterName(): string;
     get maxStorageBufferBindingSize(): number;
     get maxBufferSize(): number;
+    get isDeviceLost(): boolean;
+    get deviceLostInfo(): DeviceLostInfo | null;
+    get lastOomError(): string | null;
+    /** Register a callback invoked once when the device is lost (or immediately if already lost). Returns an unsubscribe function. */
+    onDeviceLost(cb: (info: DeviceLostInfo) => void): () => void;
+    /** Register a callback invoked whenever WebGPU surfaces an uncaptured out-of-memory error. Returns an unsubscribe function. */
+    onOutOfMemory(cb: (err: MelatoninGpuError) => void): () => void;
+    private _ensureOomPump;
+    /** Explicitly destroy the underlying WebGPU device (triggers `deviceLost`). */
+    destroy(): void;
     /**
      * Dispatch a standalone `CustomWgsl` compute shader on a `[rows, dim]` or `[batch, seqLen, dim]`
      * float32 buffer without loading a model, using the exact same `@group(0)` hook ABI.
      */
     runCustomWgsl(source: string, data: Float32Array | number[], options: CustomWgslOptions): Promise<CustomWgslResult>;
+    /**
+     * Exact device-side top-K selection over a `[V]` float32 logits row, optionally applying sparse
+     * presence/frequency penalties followed by additive logit bias. Returns `{ ids, logits }` in
+     * descending order with ties broken by lower token ID.
+     */
+    topK(logitsRow: Float32Array | number[], k: number, options?: TopKOptions): Promise<TopKResult>;
 }
 /**
  * Convenience wrapper for `ctx.runCustomWgsl(...)` using the default (or provided) `MelatoninContext`.
@@ -182,6 +269,12 @@ export declare class MelatoninContext {
 export declare function runCustomWgsl(source: string, data: Float32Array | number[], options: CustomWgslOptions & {
     context?: MelatoninContext;
 }): Promise<CustomWgslResult>;
+/**
+ * Convenience wrapper for `ctx.topK(...)` using the default (or provided) `MelatoninContext`.
+ */
+export declare function topK(logitsRow: Float32Array | number[], k: number, options?: TopKOptions & {
+    context?: MelatoninContext;
+}): Promise<TopKResult>;
 /**
  * Runtime hook program defining site reads and in-place GPU write interventions.
  * Installing or swapping a `HookProgram` between forward passes or decode steps never rebuilds the model.
@@ -319,6 +412,7 @@ export declare class MelatoninSession {
 }
 export declare class MelatoninModel {
     private readonly inner;
+    private readonly ctx;
     readonly info: ModelInfo;
     private constructor();
     /**
@@ -337,6 +431,10 @@ export declare class MelatoninModel {
     }): Promise<MelatoninModel>;
     siteNames(): string[];
     sites(): SiteDescriptor[];
+    /** List canonical norm site names readable via `normWeights(site)`. */
+    normSites(): string[];
+    /** Read the effective f32 norm gain (and optional LayerNorm bias) for `site` as applied by `forward`. */
+    normWeights(site: string): Promise<NormWeights>;
     newSession(maxSeq: number): MelatoninSession;
     memoryStats(session?: MelatoninSession): MemoryStats;
     resetPoolPeak(): void;
@@ -393,5 +491,16 @@ export declare class MelatoninModel {
     neuronWeights(layer: number, neuronIds: number[] | Uint32Array): Promise<NeuronWeights>;
     headWeights(layer: number, headIds: number[] | Uint32Array): Promise<HeadWeights>;
     sampleNext(tokens: number[] | Uint32Array, opts?: SampleOptions): Promise<SampleResult>;
+    /**
+     * Exact device-side top-K selection over a `[V]` float32 logits row, optionally applying sparse
+     * presence/frequency penalties followed by additive logit bias. Returns `{ ids, logits }` in
+     * descending order with ties broken by lower token ID.
+     */
+    topK(logitsRow: Float32Array | number[], k: number, options?: TopKOptions): Promise<TopKResult>;
+    /**
+     * Run one forward step (`logits: "last"`) and compute exact device-side top-K candidates
+     * directly on the GPU-resident logits row without transferring the full vocabulary row to JS.
+     */
+    forwardTopK(tokens: number[] | Uint32Array, k: number, options?: ForwardTopKOptions): Promise<ForwardTopKResult>;
     free(): void;
 }
