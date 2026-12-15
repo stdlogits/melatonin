@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array, Uint32Array};
 use melatonin_core::{
-    GpuContext, HOOK_PROGRAM_WIRE_VERSION, HookProgram, InMemorySafetensors, LoadedModel, Matrix,
+    CustomWgslCall, CustomWorkgroups, GpuContext, HOOK_PROGRAM_WIRE_VERSION, HookProgram,
+    InMemorySafetensors, LensMatrix, LoadedModel, LogitsMode, Matrix, Ops, Phase, PositionSpec,
     PreloadedWeightSource, PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor,
-    WeightDtype, decode_hook_program_wire, decode_raw_f16_packed, decode_raw_f32,
+    WeightDtype, WirePositionSpec, WireWorkgroups, decode_hook_program_wire, decode_raw_f16_packed,
+    decode_raw_f32,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 /// Current supported `HookProgram` wire format version.
@@ -30,10 +32,36 @@ fn parse_weight_dtype(s: Option<&str>) -> Result<WeightDtype, JsValue> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireLogitsPositions {
+    positions: Vec<u32>,
+}
+
+fn parse_logits_mode(s: Option<String>) -> Result<LogitsMode, JsValue> {
+    let Some(raw) = s else {
+        return Ok(LogitsMode::All);
+    };
+    match raw.as_str() {
+        "all" => Ok(LogitsMode::All),
+        "last" => Ok(LogitsMode::Last),
+        "none" => Ok(LogitsMode::None),
+        _ => {
+            let parsed: WireLogitsPositions = serde_json::from_str(&raw).map_err(|e| {
+                js_err(format!(
+                    "invalid logits mode '{raw}' (expected 'all', 'last', 'none', or {{\"positions\":[...]}}): {e}"
+                ))
+            })?;
+            Ok(LogitsMode::Positions(parsed.positions))
+        }
+    }
+}
+
 /// Shared WebGPU device & adapter context for browser `melatonin`.
 #[wasm_bindgen]
 pub struct WasmGpuContext {
     inner: Arc<GpuContext>,
+    ops: Arc<Ops>,
 }
 
 #[wasm_bindgen]
@@ -41,7 +69,8 @@ impl WasmGpuContext {
     /// Request a WebGPU adapter and device (`navigator.gpu`).
     pub async fn init() -> Result<WasmGpuContext, JsValue> {
         let inner = GpuContext::new_async().await.map_err(js_err)?;
-        Ok(Self { inner })
+        let ops = Ops::new(Arc::clone(&inner));
+        Ok(Self { inner, ops })
     }
 
     pub fn adapter_name(&self) -> String {
@@ -54,6 +83,102 @@ impl WasmGpuContext {
 
     pub fn max_buffer_size(&self) -> f64 {
         self.inner.limits.max_buffer_size as f64
+    }
+
+    /// Dispatch a standalone `CustomWgsl` compute shader on a `[rows, dim]` or `[batch, seq_len, dim]`
+    /// float32 buffer without loading a model, returning `{ data: Float32Array, shape: number[], state: Float32Array | null }`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_custom_wgsl(
+        &self,
+        source: &str,
+        data: &[f32],
+        shape: &[usize],
+        entry_point: Option<String>,
+        params: Option<Float32Array>,
+        uniforms: Option<Uint32Array>,
+        state: Option<Float32Array>,
+        positions_json: Option<String>,
+        workgroups_json: Option<String>,
+        pos_offset: Option<usize>,
+        phase: Option<String>,
+        step: Option<usize>,
+        cold: Option<bool>,
+    ) -> Result<JsValue, JsValue> {
+        let ep = entry_point.unwrap_or_else(|| "main".to_owned());
+        let param_vec = params.map(|p| p.to_vec()).unwrap_or_default();
+        let mut u_arr = [0u32; 8];
+        if let Some(u) = uniforms {
+            let v = u.to_vec();
+            if v.len() > 8 {
+                return Err(js_err(format!(
+                    "custom_wgsl uniforms accepts at most 8 u32 values, got {}",
+                    v.len()
+                )));
+            }
+            for (dst, src) in u_arr.iter_mut().zip(v.iter()) {
+                *dst = *src;
+            }
+        }
+        let state_vec = state.map(|s| s.to_vec());
+        let positions: PositionSpec = match positions_json {
+            Some(ref s) => serde_json::from_str::<WirePositionSpec>(s)
+                .map_err(|e| js_err(format!("invalid positions JSON: {e}")))?
+                .into(),
+            None => PositionSpec::All,
+        };
+        let workgroups: CustomWorkgroups = match workgroups_json {
+            Some(ref s) => serde_json::from_str::<WireWorkgroups>(s)
+                .map_err(|e| js_err(format!("invalid workgroups JSON: {e}")))?
+                .into(),
+            None => CustomWorkgroups::Auto,
+        };
+        let run_phase = match phase.as_deref().unwrap_or("prefill") {
+            "prefill" => Phase::Prefill,
+            "decode" => Phase::Decode,
+            other => {
+                return Err(js_err(format!(
+                    "unknown phase '{other}' (expected 'prefill' or 'decode')"
+                )));
+            }
+        };
+
+        let out = self
+            .ops
+            .run_custom_wgsl_async(CustomWgslCall {
+                source,
+                entry_point: &ep,
+                data,
+                shape,
+                params: &param_vec,
+                uniforms: u_arr,
+                state: state_vec.as_deref(),
+                positions,
+                workgroups,
+                pos_offset: pos_offset.unwrap_or(0),
+                phase: run_phase,
+                step: step.unwrap_or(0),
+                cold,
+            })
+            .await
+            .map_err(js_err)?;
+
+        let result = Object::new();
+        Reflect::set(
+            &result,
+            &JsValue::from_str("data"),
+            &Float32Array::from(out.data.as_slice()),
+        )?;
+        let shape_arr = Array::new();
+        for &d in &out.shape {
+            shape_arr.push(&JsValue::from_f64(d as f64));
+        }
+        Reflect::set(&result, &JsValue::from_str("shape"), &shape_arr)?;
+        let state_val = match out.state {
+            Some(v) => Float32Array::from(v.as_slice()).into(),
+            None => JsValue::NULL,
+        };
+        Reflect::set(&result, &JsValue::from_str("state"), &state_val)?;
+        Ok(result.into())
     }
 }
 
@@ -197,6 +322,15 @@ impl WasmSession {
         self.gpu_cache.clear();
     }
 
+    pub fn truncate(&mut self, new_len: usize) -> Result<(), JsValue> {
+        let old_pos = self.inner.pos;
+        self.inner.truncate(&self.ctx, new_len).map_err(js_err)?;
+        if new_len < old_pos {
+            self.gpu_cache.clear();
+        }
+        Ok(())
+    }
+
     pub fn clear_state(&mut self) {
         self.inner.clear_state();
     }
@@ -308,6 +442,27 @@ impl WasmPreparedHookProgram {
             .state_slots()
             .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
             .map_err(js_err)
+    }
+}
+
+/// GPU-resident `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens projection matrix.
+#[wasm_bindgen]
+pub struct WasmLensMatrix {
+    inner: LensMatrix,
+}
+
+#[wasm_bindgen]
+impl WasmLensMatrix {
+    pub fn d_model(&self) -> usize {
+        self.inner.d_model()
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.inner.num_layers()
+    }
+
+    pub fn byte_size(&self) -> f64 {
+        self.inner.byte_size() as f64
     }
 }
 
@@ -445,13 +600,17 @@ impl WasmModel {
         &self,
         out: melatonin_core::ForwardOutput,
     ) -> Result<JsValue, JsValue> {
-        let logits_vec = out
-            .logits
-            .to_vec_f32_async(&self.ctx)
-            .await
-            .map_err(js_err)?;
+        let logits_arr = if out.logits.numel() == 0 {
+            Float32Array::new_with_length(0)
+        } else {
+            let logits_vec = out
+                .logits
+                .to_vec_f32_async(&self.ctx)
+                .await
+                .map_err(js_err)?;
+            Float32Array::from(logits_vec.as_slice())
+        };
         let result = Object::new();
-        let logits_arr = Float32Array::from(logits_vec.as_slice());
         let logits_shape = Array::new();
         for &d in out.logits.shape() {
             logits_shape.push(&JsValue::from_f64(d as f64));
@@ -483,11 +642,13 @@ impl WasmModel {
         batch_size: usize,
         hooks_json: Option<String>,
         hook_buffers: Option<Array>,
+        logits_mode: Option<String>,
     ) -> Result<JsValue, JsValue> {
         let prog = decode_hook_program(hooks_json, hook_buffers, None)?;
+        let mode = parse_logits_mode(logits_mode)?;
         let out = self
             .model
-            .forward_async(tokens, batch_size, None, &prog)
+            .forward_with_logits_async(tokens, batch_size, None, &prog, &mode)
             .await
             .map_err(js_err)?;
         self.build_forward_js(out).await
@@ -501,11 +662,13 @@ impl WasmModel {
         session: &mut WasmSession,
         hooks_json: Option<String>,
         hook_buffers: Option<Array>,
+        logits_mode: Option<String>,
     ) -> Result<JsValue, JsValue> {
         let prog = decode_hook_program(hooks_json, hook_buffers, Some(&session.gpu_cache))?;
+        let mode = parse_logits_mode(logits_mode)?;
         let out = self
             .model
-            .forward_async(tokens, batch_size, Some(&mut session.inner), &prog)
+            .forward_with_logits_async(tokens, batch_size, Some(&mut session.inner), &prog, &mode)
             .await
             .map_err(js_err)?;
         for (slot, tensor) in &out.gpu_cache {
@@ -550,10 +713,12 @@ impl WasmModel {
         tokens: &[u32],
         batch_size: usize,
         prepared: &WasmPreparedHookProgram,
+        logits_mode: Option<String>,
     ) -> Result<JsValue, JsValue> {
+        let mode = parse_logits_mode(logits_mode)?;
         let (out, _uploads) = self
             .model
-            .forward_prepared_async(tokens, batch_size, None, &prepared.inner)
+            .forward_prepared_with_logits_async(tokens, batch_size, None, &prepared.inner, &mode)
             .await
             .map_err(js_err)?;
         self.build_forward_js(out).await
@@ -565,14 +730,17 @@ impl WasmModel {
         batch_size: usize,
         session: &mut WasmSession,
         prepared: &WasmPreparedHookProgram,
+        logits_mode: Option<String>,
     ) -> Result<JsValue, JsValue> {
+        let mode = parse_logits_mode(logits_mode)?;
         let (out, _uploads) = self
             .model
-            .forward_prepared_async(
+            .forward_prepared_with_logits_async(
                 tokens,
                 batch_size,
                 Some(&mut session.inner),
                 &prepared.inner,
+                &mode,
             )
             .await
             .map_err(js_err)?;
@@ -582,20 +750,12 @@ impl WasmModel {
         self.build_forward_js(out).await
     }
 
-    pub async fn lens_read(
-        &self,
-        vectors: &[f32],
-        n_rows: usize,
-        lens_matrix: Option<Float32Array>,
-        top_k: usize,
-        probe_token_ids: &[u32],
-    ) -> Result<JsValue, JsValue> {
-        let mat_vec = lens_matrix.map(|m| m.to_vec());
-        let res = self
-            .model
-            .lens_read_async(vectors, n_rows, mat_vec.as_deref(), top_k, probe_token_ids)
-            .await
-            .map_err(js_err)?;
+    pub fn create_lens_matrix(&self, data: &[f32]) -> Result<WasmLensMatrix, JsValue> {
+        let inner = self.model.create_lens_matrix(data).map_err(js_err)?;
+        Ok(WasmLensMatrix { inner })
+    }
+
+    fn build_lens_read_js(res: melatonin_core::LensReadResult) -> Result<JsValue, JsValue> {
         let obj = Object::new();
         Reflect::set(
             &obj,
@@ -626,6 +786,71 @@ impl WasmModel {
             &obj,
             &JsValue::from_str("logsumexp"),
             &Float32Array::from(res.logsumexp.as_slice()),
+        )?;
+        Ok(obj.into())
+    }
+
+    pub async fn lens_read(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        lens_matrix: Option<Float32Array>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<JsValue, JsValue> {
+        let mat_vec = lens_matrix.map(|m| m.to_vec());
+        let res = self
+            .model
+            .lens_read_async(vectors, n_rows, mat_vec.as_deref(), top_k, probe_token_ids)
+            .await
+            .map_err(js_err)?;
+        Self::build_lens_read_js(res)
+    }
+
+    pub async fn lens_read_with_matrix(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        lens_matrix: &WasmLensMatrix,
+        layer: usize,
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<JsValue, JsValue> {
+        let mat = lens_matrix.inner.layer(layer).map_err(js_err)?;
+        let res = self
+            .model
+            .lens_read_with_matrix_async(vectors, n_rows, Some(mat), top_k, probe_token_ids)
+            .await
+            .map_err(js_err)?;
+        Self::build_lens_read_js(res)
+    }
+
+    fn build_footprint_js(res: melatonin_core::FootprintReadResult) -> Result<JsValue, JsValue> {
+        let obj = Object::new();
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("nRows"),
+            &JsValue::from_f64(res.n_rows as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topK"),
+            &JsValue::from_f64(res.top_k as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topIds"),
+            &Uint32Array::from(res.top_ids.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topScores"),
+            &Float32Array::from(res.top_scores.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("probeScores"),
+            &Float32Array::from(res.probe_scores.as_slice()),
         )?;
         Ok(obj.into())
     }
@@ -664,33 +889,45 @@ impl WasmModel {
             )
             .await
             .map_err(js_err)?;
-        let obj = Object::new();
-        Reflect::set(
-            &obj,
-            &JsValue::from_str("nRows"),
-            &JsValue::from_f64(res.n_rows as f64),
-        )?;
-        Reflect::set(
-            &obj,
-            &JsValue::from_str("topK"),
-            &JsValue::from_f64(res.top_k as f64),
-        )?;
-        Reflect::set(
-            &obj,
-            &JsValue::from_str("topIds"),
-            &Uint32Array::from(res.top_ids.as_slice()),
-        )?;
-        Reflect::set(
-            &obj,
-            &JsValue::from_str("topScores"),
-            &Float32Array::from(res.top_scores.as_slice()),
-        )?;
-        Reflect::set(
-            &obj,
-            &JsValue::from_str("probeScores"),
-            &Float32Array::from(res.probe_scores.as_slice()),
-        )?;
-        Ok(obj.into())
+        Self::build_footprint_js(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn s_lens_footprint_with_matrix(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        mean_e: &[f32],
+        k_matrix: &WasmLensMatrix,
+        layer: usize,
+        neutral_mean: Option<Float32Array>,
+        cov_e: Option<Float32Array>,
+        var_u: Option<Float32Array>,
+        mask_ids: &[u32],
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<JsValue, JsValue> {
+        let mat = k_matrix.inner.layer(layer).map_err(js_err)?;
+        let nm = neutral_mean.map(|a| a.to_vec());
+        let ce = cov_e.map(|a| a.to_vec());
+        let vu = var_u.map(|a| a.to_vec());
+        let res = self
+            .model
+            .s_lens_footprint_with_matrix_async(
+                vectors,
+                n_rows,
+                Some(mat),
+                nm.as_deref(),
+                mean_e,
+                ce.as_deref(),
+                vu.as_deref(),
+                mask_ids,
+                top_k,
+                probe_token_ids,
+            )
+            .await
+            .map_err(js_err)?;
+        Self::build_footprint_js(res)
     }
 
     #[allow(clippy::too_many_arguments)]

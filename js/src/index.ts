@@ -4,6 +4,7 @@
 
 import initWasm, {
   WasmGpuContext,
+  WasmLensMatrix,
   WasmModel,
   WasmPreparedHookProgram,
   WasmSae,
@@ -104,10 +105,35 @@ export interface LoadModelOptions {
   onProgress?: (progress: LoadProgress) => void;
 }
 
+export type LogitsMode = "all" | "last" | "none" | { positions: number[] };
+
 export interface ForwardOptions {
   batchSize?: number;
   session?: MelatoninSession;
   hooks?: HookProgram | PreparedHookProgram;
+  /** Which token positions to compute `lm_head` logits for (`"all"` default, `"last"`, `"none"`, or `{ positions }`). */
+  logits?: LogitsMode;
+}
+
+export interface CustomWgslOptions {
+  /** Shape of `data`: `[rows, dim]` or `[batch, seqLen, dim]`. */
+  shape: [number, number] | [number, number, number];
+  entryPoint?: string;
+  params?: Float32Array | number[];
+  uniforms?: Uint32Array | number[];
+  state?: Float32Array | number[];
+  positions?: PositionSpec;
+  workgroups?: CustomWorkgroups;
+  posOffset?: number;
+  phase?: "prefill" | "decode";
+  step?: number;
+  cold?: boolean;
+}
+
+export interface CustomWgslResult {
+  data: Float32Array;
+  shape: number[];
+  state: Float32Array | null;
 }
 
 export interface LensReadResult {
@@ -214,6 +240,72 @@ export class MelatoninContext {
   get maxBufferSize(): number {
     return this._inner.max_buffer_size();
   }
+
+  /**
+   * Dispatch a standalone `CustomWgsl` compute shader on a `[rows, dim]` or `[batch, seqLen, dim]`
+   * float32 buffer without loading a model, using the exact same `@group(0)` hook ABI.
+   */
+  async runCustomWgsl(
+    source: string,
+    data: Float32Array | number[],
+    options: CustomWgslOptions,
+  ): Promise<CustomWgslResult> {
+    const dataArr = toF32(data);
+    const shapeArr = Uint32Array.from(options.shape);
+    const paramsArr = options.params ? toF32(options.params) : undefined;
+    let uniformsArr: Uint32Array | undefined;
+    if (options.uniforms && options.uniforms.length > 0) {
+      if (options.uniforms.length > 8) {
+        throw new Error(
+          `runCustomWgsl uniforms accepts at most 8 u32 values, got ${options.uniforms.length}`,
+        );
+      }
+      uniformsArr =
+        options.uniforms instanceof Uint32Array
+          ? options.uniforms
+          : Uint32Array.from(options.uniforms);
+    }
+    const stateArr = options.state ? toF32(options.state) : undefined;
+    const posJson =
+      options.positions !== undefined ? JSON.stringify(encodePos(options.positions)) : undefined;
+    const wgJson =
+      options.workgroups !== undefined
+        ? JSON.stringify(encodeWorkgroups(options.workgroups))
+        : undefined;
+    return (await this._inner.run_custom_wgsl(
+      source,
+      dataArr,
+      shapeArr,
+      options.entryPoint,
+      paramsArr,
+      uniformsArr,
+      stateArr,
+      posJson,
+      wgJson,
+      options.posOffset,
+      options.phase,
+      options.step,
+      options.cold,
+    )) as CustomWgslResult;
+  }
+}
+
+/**
+ * Convenience wrapper for `ctx.runCustomWgsl(...)` using the default (or provided) `MelatoninContext`.
+ */
+export async function runCustomWgsl(
+  source: string,
+  data: Float32Array | number[],
+  options: CustomWgslOptions & { context?: MelatoninContext },
+): Promise<CustomWgslResult> {
+  const ctx = options.context ?? defaultContext ?? (await initMelatonin());
+  return ctx.runCustomWgsl(source, data, options);
+}
+
+function encodeLogitsMode(mode?: LogitsMode): string | undefined {
+  if (mode === undefined || mode === "all") return undefined;
+  if (mode === "last" || mode === "none") return mode;
+  return JSON.stringify({ positions: mode.positions });
 }
 
 function encodePos(pos: PositionSpec = "all"): Record<string, unknown> {
@@ -611,6 +703,31 @@ export class PreparedHookProgram {
   }
 }
 
+export class MelatoninLensMatrix {
+  /** @internal */
+  readonly _inner: WasmLensMatrix;
+
+  constructor(inner: WasmLensMatrix) {
+    this._inner = inner;
+  }
+
+  get dModel(): number {
+    return this._inner.d_model();
+  }
+
+  get numLayers(): number {
+    return this._inner.num_layers();
+  }
+
+  get byteSize(): number {
+    return this._inner.byte_size();
+  }
+
+  free(): void {
+    this._inner.free();
+  }
+}
+
 export class MelatoninSae {
   /** @internal */
   readonly _inner: WasmSae;
@@ -674,6 +791,10 @@ export class MelatoninSession {
 
   reset(): void {
     this._inner.reset();
+  }
+
+  truncate(length: number): void {
+    this._inner.truncate(length);
   }
 
   clearState(): void {
@@ -807,6 +928,7 @@ export class MelatoninModel {
   ): Promise<ForwardOutput> {
     const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
     const batchSize = options.batchSize ?? 1;
+    const logitsMode = encodeLogitsMode(options.logits);
     if (options.hooks instanceof PreparedHookProgram) {
       if (options.session) {
         return (await this.inner.forward_prepared_with_session(
@@ -814,12 +936,14 @@ export class MelatoninModel {
           batchSize,
           options.session._inner,
           options.hooks._inner,
+          logitsMode,
         )) as ForwardOutput;
       }
       return (await this.inner.forward_prepared(
         tokArr,
         batchSize,
         options.hooks._inner,
+        logitsMode,
       )) as ForwardOutput;
     }
     const ser = options.hooks ? options.hooks._serialize() : null;
@@ -830,6 +954,7 @@ export class MelatoninModel {
         options.session._inner,
         ser?.json,
         ser?.buffers,
+        logitsMode,
       )) as ForwardOutput;
     }
     return (await this.inner.forward(
@@ -837,6 +962,7 @@ export class MelatoninModel {
       batchSize,
       ser?.json,
       ser?.buffers,
+      logitsMode,
     )) as ForwardOutput;
   }
 
@@ -850,28 +976,48 @@ export class MelatoninModel {
     return this.inner.generate_greedy(tokArr, maxNewTokens, ser?.json, ser?.buffers);
   }
 
+  /**
+   * Upload a `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens projection matrix
+   * once onto WebGPU for zero-upload reuse in `lensRead` and `sLensFootprint`.
+   */
+  createLensMatrix(data: Float32Array | number[]): MelatoninLensMatrix {
+    return new MelatoninLensMatrix(this.inner.create_lens_matrix(toF32(data)));
+  }
+
   async lensRead(
     vectors: Float32Array | number[],
     opts: {
       nRows?: number;
-      lensMatrix?: Float32Array | number[];
+      lensMatrix?: MelatoninLensMatrix | Float32Array | number[];
+      lensLayer?: number;
       topK?: number;
       probeTokenIds?: number[] | Uint32Array;
     } = {},
   ): Promise<LensReadResult> {
     const vecArr = toF32(vectors);
     const nRows = opts.nRows ?? Math.floor(vecArr.length / this.info.hidden_size);
-    const mat = opts.lensMatrix ? toF32(opts.lensMatrix) : undefined;
     const probes = opts.probeTokenIds
       ? opts.probeTokenIds instanceof Uint32Array
         ? opts.probeTokenIds
         : Uint32Array.from(opts.probeTokenIds)
       : new Uint32Array(0);
+    const topK = opts.topK ?? 10;
+    if (opts.lensMatrix instanceof MelatoninLensMatrix) {
+      return (await this.inner.lens_read_with_matrix(
+        vecArr,
+        nRows,
+        opts.lensMatrix._inner,
+        opts.lensLayer ?? 0,
+        topK,
+        probes,
+      )) as LensReadResult;
+    }
+    const mat = opts.lensMatrix ? toF32(opts.lensMatrix) : undefined;
     return (await this.inner.lens_read(
       vecArr,
       nRows,
       mat,
-      opts.topK ?? 10,
+      topK,
       probes,
     )) as LensReadResult;
   }
@@ -881,7 +1027,8 @@ export class MelatoninModel {
     meanE: Float32Array | number[],
     opts: {
       nRows?: number;
-      kMatrix?: Float32Array | number[];
+      kMatrix?: MelatoninLensMatrix | Float32Array | number[];
+      kLayer?: number;
       neutralMean?: Float32Array | number[];
       covE?: Float32Array | number[];
       varU?: Float32Array | number[];
@@ -902,6 +1049,22 @@ export class MelatoninModel {
         ? opts.probeTokenIds
         : Uint32Array.from(opts.probeTokenIds)
       : new Uint32Array(0);
+    const topK = opts.topK ?? 10;
+    if (opts.kMatrix instanceof MelatoninLensMatrix) {
+      return (await this.inner.s_lens_footprint_with_matrix(
+        vecArr,
+        nRows,
+        toF32(meanE),
+        opts.kMatrix._inner,
+        opts.kLayer ?? 0,
+        opts.neutralMean ? toF32(opts.neutralMean) : undefined,
+        opts.covE ? toF32(opts.covE) : undefined,
+        opts.varU ? toF32(opts.varU) : undefined,
+        masks,
+        topK,
+        probes,
+      )) as FootprintReadResult;
+    }
     return (await this.inner.s_lens_footprint(
       vecArr,
       nRows,
@@ -911,7 +1074,7 @@ export class MelatoninModel {
       opts.covE ? toF32(opts.covE) : undefined,
       opts.varU ? toF32(opts.varU) : undefined,
       masks,
-      opts.topK ?? 10,
+      topK,
       probes,
     )) as FootprintReadResult;
   }

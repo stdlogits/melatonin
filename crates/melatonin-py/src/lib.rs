@@ -3,9 +3,9 @@ use std::sync::{Arc, OnceLock};
 
 use melatonin_core::{
     CustomWgslCall, CustomWorkgroups, GpuContext, HOOK_FLAG_COLD, HOOK_PROGRAM_WIRE_VERSION,
-    HookProgram, LoadedModel, Ops, PatchSource, Phase, PhaseFilter, PositionSpec,
-    PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, WeightDtype, WriteOp,
-    decode_hook_program_wire, encode_hook_program_wire,
+    HookProgram, LensMatrix, LoadedModel, LogitsMode, Ops, PatchSource, Phase, PhaseFilter,
+    PositionSpec, PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, WeightDtype,
+    WriteOp, decode_hook_program_wire, encode_hook_program_wire,
 };
 use numpy::{IntoPyArray, PyArrayDyn, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -14,6 +14,56 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 
 fn to_py_err(e: melatonin_core::MelatoninError) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
+}
+
+fn parse_logits_mode(
+    logits: Option<&Bound<'_, PyAny>>,
+    return_logits: bool,
+    logits_hooked: bool,
+) -> PyResult<(LogitsMode, bool)> {
+    let Some(obj) = logits else {
+        return if return_logits {
+            Ok((LogitsMode::All, true))
+        } else if logits_hooked {
+            Ok((LogitsMode::All, false))
+        } else {
+            Ok((LogitsMode::None, false))
+        };
+    };
+    if obj.is_none() {
+        return if return_logits {
+            Ok((LogitsMode::All, true))
+        } else if logits_hooked {
+            Ok((LogitsMode::All, false))
+        } else {
+            Ok((LogitsMode::None, false))
+        };
+    }
+    if let Ok(s) = obj.extract::<String>() {
+        return match s.as_str() {
+            "all" => Ok((LogitsMode::All, true)),
+            "last" => Ok((LogitsMode::Last, true)),
+            "none" => Ok((LogitsMode::None, false)),
+            other => Err(PyValueError::new_err(format!(
+                "unknown logits mode '{other}' (expected 'all', 'last', 'none', list[int], or {{'positions': [...]}})"
+            ))),
+        };
+    }
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        if let Some(pos_obj) = dict.get_item("positions")? {
+            let positions: Vec<u32> = pos_obj.extract()?;
+            return Ok((LogitsMode::Positions(positions), true));
+        }
+        return Err(PyValueError::new_err(
+            "logits dict must contain a 'positions' list of integers",
+        ));
+    }
+    if let Ok(positions) = obj.extract::<Vec<u32>>() {
+        return Ok((LogitsMode::Positions(positions), true));
+    }
+    Err(PyValueError::new_err(
+        "logits must be 'all', 'last', 'none', list[int], or {'positions': [...]}",
+    ))
 }
 
 fn parse_positions(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PositionSpec> {
@@ -282,6 +332,31 @@ impl PySae {
     }
 }
 
+/// GPU-resident `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens matrix.
+#[pyclass(name = "LensMatrix")]
+#[derive(Clone)]
+pub struct PyLensMatrix {
+    inner: LensMatrix,
+}
+
+#[pymethods]
+impl PyLensMatrix {
+    #[getter]
+    fn d_model(&self) -> usize {
+        self.inner.d_model()
+    }
+
+    #[getter]
+    fn num_layers(&self) -> usize {
+        self.inner.num_layers()
+    }
+
+    #[getter]
+    fn byte_size(&self) -> u64 {
+        self.inner.byte_size()
+    }
+}
+
 /// Opaque GPU-resident activation handle returned by `cache_to_gpu` hooks and passable to `patch_gpu`.
 #[pyclass(name = "GpuTensor")]
 #[derive(Clone)]
@@ -327,6 +402,10 @@ impl PySession {
 
     fn reset(&mut self) {
         self.inner.reset(&self.ctx);
+    }
+
+    fn truncate(&mut self, length: usize) -> PyResult<()> {
+        self.inner.truncate(&self.ctx, length).map_err(to_py_err)
     }
 
     fn clear_state(&mut self) {
@@ -924,7 +1003,7 @@ impl PyModel {
         }
     }
 
-    #[pyo3(signature = (input_ids, session=None, hooks=None, return_logits=true))]
+    #[pyo3(signature = (input_ids, session=None, hooks=None, return_logits=true, logits=None))]
     fn forward<'py>(
         &self,
         py: Python<'py>,
@@ -932,32 +1011,53 @@ impl PyModel {
         session: Option<&mut PySession>,
         hooks: Option<&Bound<'py, PyAny>>,
         return_logits: bool,
+        logits: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyForwardOutput> {
         let (batch, ids) = parse_input_ids(input_ids)?;
         let sess = session.map(|s| &mut s.inner);
+
+        let logits_hooked = match hooks {
+            Some(obj) if !obj.is_none() => {
+                if let Ok(prep) = obj.extract::<PyRef<'_, PyPreparedHookProgram>>() {
+                    prep.inner.program().has_site("logits")
+                } else if let Ok(prog) = obj.extract::<PyRef<'_, PyHookProgram>>() {
+                    prog.inner.has_site("logits")
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        let (logits_mode, want_logits) = parse_logits_mode(logits, return_logits, logits_hooked)?;
 
         let out = match hooks {
             None => {
                 let empty = HookProgram::new();
                 self.inner
-                    .forward_blocking(&ids, batch, sess, &empty)
+                    .forward_with_logits_blocking(&ids, batch, sess, &empty, &logits_mode)
                     .map_err(to_py_err)?
             }
             Some(obj) if obj.is_none() => {
                 let empty = HookProgram::new();
                 self.inner
-                    .forward_blocking(&ids, batch, sess, &empty)
+                    .forward_with_logits_blocking(&ids, batch, sess, &empty, &logits_mode)
                     .map_err(to_py_err)?
             }
             Some(obj) => {
                 if let Ok(prep) = obj.extract::<PyRef<'_, PyPreparedHookProgram>>() {
                     self.inner
-                        .forward_prepared_blocking(&ids, batch, sess, &prep.inner)
+                        .forward_prepared_with_logits_blocking(
+                            &ids,
+                            batch,
+                            sess,
+                            &prep.inner,
+                            &logits_mode,
+                        )
                         .map_err(to_py_err)?
                         .0
                 } else if let Ok(prog) = obj.extract::<PyRef<'_, PyHookProgram>>() {
                     self.inner
-                        .forward_blocking(&ids, batch, sess, &prog.inner)
+                        .forward_with_logits_blocking(&ids, batch, sess, &prog.inner, &logits_mode)
                         .map_err(to_py_err)?
                 } else {
                     return Err(PyValueError::new_err(
@@ -967,7 +1067,7 @@ impl PyModel {
             }
         };
 
-        self.wrap_forward_output(py, out, return_logits)
+        self.wrap_forward_output(py, out, want_logits)
     }
 
     fn prepare_hooks(&self, hooks: &PyHookProgram) -> PyResult<PyPreparedHookProgram> {
@@ -988,7 +1088,7 @@ impl PyModel {
         Ok(PyPreparedHookProgram { inner })
     }
 
-    #[pyo3(signature = (input_ids, prepared, session=None, return_logits=true))]
+    #[pyo3(signature = (input_ids, prepared, session=None, return_logits=true, logits=None))]
     fn forward_prepared<'py>(
         &self,
         py: Python<'py>,
@@ -996,14 +1096,34 @@ impl PyModel {
         prepared: &PyPreparedHookProgram,
         session: Option<&mut PySession>,
         return_logits: bool,
+        logits: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(PyForwardOutput, usize)> {
         let (batch, ids) = parse_input_ids(input_ids)?;
         let sess = session.map(|s| &mut s.inner);
+        let logits_hooked = prepared.inner.program().has_site("logits");
+        let (logits_mode, want_logits) = parse_logits_mode(logits, return_logits, logits_hooked)?;
         let (out, uploads) = self
             .inner
-            .forward_prepared_blocking(&ids, batch, sess, &prepared.inner)
+            .forward_prepared_with_logits_blocking(&ids, batch, sess, &prepared.inner, &logits_mode)
             .map_err(to_py_err)?;
-        Ok((self.wrap_forward_output(py, out, return_logits)?, uploads))
+        Ok((self.wrap_forward_output(py, out, want_logits)?, uploads))
+    }
+
+    fn create_lens_matrix(&self, matrix: &Bound<'_, PyAny>) -> PyResult<PyLensMatrix> {
+        let (shape, data) = extract_f32_array(matrix)?;
+        let d = self.inner.info().hidden_size;
+        let valid = match shape.as_slice() {
+            [r, c] => *r == d && *c == d,
+            [l, r, c] => *l > 0 && *r == d && *c == d,
+            _ => false,
+        };
+        if !valid {
+            return Err(PyValueError::new_err(format!(
+                "lens matrix must have shape [{d}, {d}] or [L, {d}, {d}], got {shape:?}"
+            )));
+        }
+        let inner = self.inner.create_lens_matrix(&data).map_err(to_py_err)?;
+        Ok(PyLensMatrix { inner })
     }
 
     #[pyo3(signature = (prompt_ids, max_new_tokens, hooks=None))]
@@ -1026,7 +1146,7 @@ impl PyModel {
             .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (vectors, lens_matrix=None, top_k=10, probe_token_ids=None))]
+    #[pyo3(signature = (vectors, lens_matrix=None, top_k=10, probe_token_ids=None, lens_layer=0))]
     fn lens_read<'py>(
         &self,
         py: Python<'py>,
@@ -1034,6 +1154,7 @@ impl PyModel {
         lens_matrix: Option<&Bound<'py, PyAny>>,
         top_k: usize,
         probe_token_ids: Option<Vec<u32>>,
+        lens_layer: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (v_shape, v_data) = extract_f32_array(vectors)?;
         let d = self.inner.info().hidden_size;
@@ -1046,15 +1167,26 @@ impl PyModel {
                 )));
             }
         };
-        let mat_data = match lens_matrix {
-            Some(m) if !m.is_none() => Some(extract_f32_array(m)?.1),
-            _ => None,
-        };
         let probes = probe_token_ids.unwrap_or_default();
-        let res = self
-            .inner
-            .lens_read_blocking(&v_data, n_rows, mat_data.as_deref(), top_k, &probes)
-            .map_err(to_py_err)?;
+        let res = match lens_matrix {
+            Some(m) if !m.is_none() => {
+                if let Ok(resident) = m.extract::<PyRef<'_, PyLensMatrix>>() {
+                    let mat = resident.inner.layer(lens_layer).map_err(to_py_err)?;
+                    self.inner
+                        .lens_read_with_matrix_blocking(&v_data, n_rows, Some(mat), top_k, &probes)
+                        .map_err(to_py_err)?
+                } else {
+                    let mat_data = extract_f32_array(m)?.1;
+                    self.inner
+                        .lens_read_blocking(&v_data, n_rows, Some(&mat_data), top_k, &probes)
+                        .map_err(to_py_err)?
+                }
+            }
+            _ => self
+                .inner
+                .lens_read_with_matrix_blocking(&v_data, n_rows, None, top_k, &probes)
+                .map_err(to_py_err)?,
+        };
         let dict = PyDict::new(py);
         dict.set_item(
             "top_ids",
@@ -1072,7 +1204,7 @@ impl PyModel {
         Ok(dict)
     }
 
-    #[pyo3(signature = (vectors, mean_e, k_matrix=None, neutral_mean=None, cov_e=None, var_u=None, mask_ids=None, top_k=10, probe_token_ids=None))]
+    #[pyo3(signature = (vectors, mean_e, k_matrix=None, neutral_mean=None, cov_e=None, var_u=None, mask_ids=None, top_k=10, probe_token_ids=None, k_layer=0))]
     #[allow(clippy::too_many_arguments)]
     fn s_lens_footprint<'py>(
         &self,
@@ -1086,6 +1218,7 @@ impl PyModel {
         mask_ids: Option<Vec<u32>>,
         top_k: usize,
         probe_token_ids: Option<Vec<u32>>,
+        k_layer: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (v_shape, v_data) = extract_f32_array(vectors)?;
         let d = self.inner.info().hidden_size;
@@ -1099,10 +1232,6 @@ impl PyModel {
             }
         };
         let (_, me_data) = extract_f32_array(mean_e)?;
-        let km = match k_matrix {
-            Some(m) if !m.is_none() => Some(extract_f32_array(m)?.1),
-            _ => None,
-        };
         let nm = match neutral_mean {
             Some(m) if !m.is_none() => Some(extract_f32_array(m)?.1),
             _ => None,
@@ -1117,21 +1246,58 @@ impl PyModel {
         };
         let masks = mask_ids.unwrap_or_default();
         let probes = probe_token_ids.unwrap_or_default();
-        let res = self
-            .inner
-            .s_lens_footprint_blocking(
-                &v_data,
-                n_rows,
-                km.as_deref(),
-                nm.as_deref(),
-                &me_data,
-                ce.as_deref(),
-                vu.as_deref(),
-                &masks,
-                top_k,
-                &probes,
-            )
-            .map_err(to_py_err)?;
+        let res = match k_matrix {
+            Some(m) if !m.is_none() => {
+                if let Ok(resident) = m.extract::<PyRef<'_, PyLensMatrix>>() {
+                    let mat = resident.inner.layer(k_layer).map_err(to_py_err)?;
+                    self.inner
+                        .s_lens_footprint_with_matrix_blocking(
+                            &v_data,
+                            n_rows,
+                            Some(mat),
+                            nm.as_deref(),
+                            &me_data,
+                            ce.as_deref(),
+                            vu.as_deref(),
+                            &masks,
+                            top_k,
+                            &probes,
+                        )
+                        .map_err(to_py_err)?
+                } else {
+                    let km = extract_f32_array(m)?.1;
+                    self.inner
+                        .s_lens_footprint_blocking(
+                            &v_data,
+                            n_rows,
+                            Some(&km),
+                            nm.as_deref(),
+                            &me_data,
+                            ce.as_deref(),
+                            vu.as_deref(),
+                            &masks,
+                            top_k,
+                            &probes,
+                        )
+                        .map_err(to_py_err)?
+                }
+            }
+            _ => self
+                .inner
+                .s_lens_footprint_with_matrix_blocking(
+                    &v_data,
+                    n_rows,
+                    None,
+                    nm.as_deref(),
+                    &me_data,
+                    ce.as_deref(),
+                    vu.as_deref(),
+                    &masks,
+                    top_k,
+                    &probes,
+                )
+                .map_err(to_py_err)?,
+        };
         let dict = PyDict::new(py);
         dict.set_item(
             "top_ids",
@@ -1593,6 +1759,7 @@ fn melatonin_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHookProgram>()?;
     m.add_class::<PyPreparedHookProgram>()?;
     m.add_class::<PySae>()?;
+    m.add_class::<PyLensMatrix>()?;
     m.add_class::<PyForwardOutput>()?;
     m.add_class::<PyGpuTensor>()?;
     Ok(())
