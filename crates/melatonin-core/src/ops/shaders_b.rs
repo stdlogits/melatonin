@@ -50,6 +50,7 @@ fn main(
         stride = stride >> 1u;
     }
     let mean = smem[0] / f32(u.dim);
+    workgroupBarrier();
 
     var sum_sq: f32 = 0.0;
     i = tid;

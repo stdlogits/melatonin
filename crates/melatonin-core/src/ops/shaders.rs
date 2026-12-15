@@ -595,6 +595,7 @@ fn main(
         stride = stride >> 1u;
     }
     let row_max = smem[0];
+    workgroupBarrier();
 
     // Pass 2: exp + sum
     var local_sum: f32 = 0.0;
