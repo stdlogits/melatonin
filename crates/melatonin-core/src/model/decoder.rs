@@ -8,7 +8,9 @@ use std::sync::Arc;
 use crate::cache::{DeltaNetCache, KvCache, LayerCache, Session};
 use crate::device::{GpuContext, UniformArena};
 use crate::error::{MelatoninError, Result};
-use crate::hooks::{ForwardOutput, HookProgram, Phase, PreparedHookProgram, RunContext};
+use crate::hooks::{
+    ForwardOutput, HookProgram, LogitsMode, Phase, PreparedHookProgram, RunContext,
+};
 use crate::model::ModelInfo;
 use crate::ops::Ops;
 use crate::ops::hook_ops::HookRunner;
@@ -417,6 +419,7 @@ impl DecoderModel {
         session: Option<&mut Session>,
         hooks: &'a HookProgram,
         prepared: Option<&'a PreparedHookProgram>,
+        logits_mode: &LogitsMode,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformArena,
     ) -> Result<(Tensor, HookRunner<'a>)> {
@@ -714,18 +717,149 @@ impl DecoderModel {
                 local_runner.visit(&format!("blocks.{l}.resid_post"), &x, encoder, uniforms)?;
             }
 
-            let norm_final = self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
-            drop(x);
-            local_runner.visit("norm_final", &norm_final, encoder, uniforms)?;
-
-            let mut logits =
-                self.ops
-                    .linear(encoder, uniforms, &norm_final, &self.lm_head, None)?;
-            drop(norm_final);
-            if let Some(cap) = self.final_logit_softcapping {
-                logits = self.ops.softcap(encoder, uniforms, &logits, cap)?;
+            let logits_hooked = local_runner.has_site("logits");
+            let norm_final_hooked = local_runner.has_site("norm_final");
+            if let LogitsMode::Positions(ref positions) = *logits_mode {
+                for &p in positions {
+                    if (p as usize) >= seq_len {
+                        return Err(MelatoninError::ShapeMismatch(format!(
+                            "logits position {p} out of range for seq_len {seq_len}"
+                        )));
+                    }
+                }
             }
-            local_runner.visit("logits", &logits, encoder, uniforms)?;
+            if logits_hooked && matches!(logits_mode, LogitsMode::None) {
+                return Err(MelatoninError::InvalidHook(
+                    "cannot skip logits (LogitsMode::None) while site 'logits' has an active hook"
+                        .to_owned(),
+                ));
+            }
+
+            let logits = if !logits_hooked {
+                match logits_mode {
+                    LogitsMode::None => {
+                        if norm_final_hooked {
+                            let norm_final =
+                                self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
+                            drop(x);
+                            local_runner.visit("norm_final", &norm_final, encoder, uniforms)?;
+                        } else {
+                            drop(x);
+                        }
+                        Tensor::unpooled(
+                            &self.ops.ctx,
+                            "logits-empty",
+                            vec![batch_size, 0, self.info.vocab_size],
+                            DType::F32,
+                        )
+                    }
+                    LogitsMode::All => {
+                        let norm_final = self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
+                        drop(x);
+                        local_runner.visit("norm_final", &norm_final, encoder, uniforms)?;
+                        let mut logits =
+                            self.ops
+                                .linear(encoder, uniforms, &norm_final, &self.lm_head, None)?;
+                        drop(norm_final);
+                        if let Some(cap) = self.final_logit_softcapping {
+                            logits = self.ops.softcap(encoder, uniforms, &logits, cap)?;
+                        }
+                        logits
+                    }
+                    LogitsMode::Last => {
+                        let last_pos = [(seq_len - 1) as u32];
+                        let h_sel = if norm_final_hooked {
+                            let norm_final =
+                                self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
+                            drop(x);
+                            local_runner.visit("norm_final", &norm_final, encoder, uniforms)?;
+                            self.ops
+                                .gather_token_rows(encoder, uniforms, &norm_final, &last_pos)?
+                        } else {
+                            let x_sel = self
+                                .ops
+                                .gather_token_rows(encoder, uniforms, &x, &last_pos)?;
+                            drop(x);
+                            self.norm_final
+                                .apply(&self.ops, encoder, uniforms, &x_sel)?
+                        };
+                        let mut logits =
+                            self.ops
+                                .linear(encoder, uniforms, &h_sel, &self.lm_head, None)?;
+                        drop(h_sel);
+                        if let Some(cap) = self.final_logit_softcapping {
+                            logits = self.ops.softcap(encoder, uniforms, &logits, cap)?;
+                        }
+                        logits
+                    }
+                    LogitsMode::Positions(pos) if pos.is_empty() => {
+                        if norm_final_hooked {
+                            let norm_final =
+                                self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
+                            drop(x);
+                            local_runner.visit("norm_final", &norm_final, encoder, uniforms)?;
+                        } else {
+                            drop(x);
+                        }
+                        Tensor::unpooled(
+                            &self.ops.ctx,
+                            "logits-empty",
+                            vec![batch_size, 0, self.info.vocab_size],
+                            DType::F32,
+                        )
+                    }
+                    LogitsMode::Positions(pos) => {
+                        let h_sel = if norm_final_hooked {
+                            let norm_final =
+                                self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
+                            drop(x);
+                            local_runner.visit("norm_final", &norm_final, encoder, uniforms)?;
+                            self.ops
+                                .gather_token_rows(encoder, uniforms, &norm_final, pos)?
+                        } else {
+                            let x_sel = self.ops.gather_token_rows(encoder, uniforms, &x, pos)?;
+                            drop(x);
+                            self.norm_final
+                                .apply(&self.ops, encoder, uniforms, &x_sel)?
+                        };
+                        let mut logits =
+                            self.ops
+                                .linear(encoder, uniforms, &h_sel, &self.lm_head, None)?;
+                        drop(h_sel);
+                        if let Some(cap) = self.final_logit_softcapping {
+                            logits = self.ops.softcap(encoder, uniforms, &logits, cap)?;
+                        }
+                        logits
+                    }
+                }
+            } else {
+                let norm_final = self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
+                drop(x);
+                local_runner.visit("norm_final", &norm_final, encoder, uniforms)?;
+
+                let mut full_logits =
+                    self.ops
+                        .linear(encoder, uniforms, &norm_final, &self.lm_head, None)?;
+                drop(norm_final);
+                if let Some(cap) = self.final_logit_softcapping {
+                    full_logits = self.ops.softcap(encoder, uniforms, &full_logits, cap)?;
+                }
+                local_runner.visit("logits", &full_logits, encoder, uniforms)?;
+
+                match logits_mode {
+                    LogitsMode::All => full_logits,
+                    LogitsMode::Last => {
+                        let last_pos = [(seq_len - 1) as u32];
+                        self.ops
+                            .gather_token_rows(encoder, uniforms, &full_logits, &last_pos)?
+                    }
+                    LogitsMode::Positions(pos) => {
+                        self.ops
+                            .gather_token_rows(encoder, uniforms, &full_logits, pos)?
+                    }
+                    LogitsMode::None => unreachable!("checked above"),
+                }
+            };
 
             (
                 logits,
@@ -1317,6 +1451,18 @@ impl DecoderModel {
         session: Option<&mut Session>,
         hooks: &HookProgram,
     ) -> Result<ForwardOutput> {
+        self.forward_with_logits_async(input_ids, batch_size, session, hooks, &LogitsMode::All)
+            .await
+    }
+
+    pub async fn forward_with_logits_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+        logits_mode: &LogitsMode,
+    ) -> Result<ForwardOutput> {
         let mut uniforms = self.ops.new_uniform_arena();
         let mut encoder =
             self.ops
@@ -1332,6 +1478,7 @@ impl DecoderModel {
             session,
             hooks,
             None,
+            logits_mode,
             &mut encoder,
             &mut uniforms,
         )?;
@@ -1354,6 +1501,24 @@ impl DecoderModel {
         session: Option<&mut Session>,
         prepared: &PreparedHookProgram,
     ) -> Result<(ForwardOutput, usize)> {
+        self.forward_prepared_with_logits_async(
+            input_ids,
+            batch_size,
+            session,
+            prepared,
+            &LogitsMode::All,
+        )
+        .await
+    }
+
+    pub async fn forward_prepared_with_logits_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        prepared: &PreparedHookProgram,
+        logits_mode: &LogitsMode,
+    ) -> Result<(ForwardOutput, usize)> {
         let mut uniforms = self.ops.new_uniform_arena();
         let mut encoder =
             self.ops
@@ -1369,6 +1534,7 @@ impl DecoderModel {
             session,
             prepared.program(),
             Some(prepared),
+            logits_mode,
             &mut encoder,
             &mut uniforms,
         )?;
@@ -1425,6 +1591,7 @@ impl DecoderModel {
                 Some(&mut session),
                 prepared.program(),
                 Some(&prepared),
+                &LogitsMode::Last,
                 &mut encoder,
                 &mut uniforms,
             )?;

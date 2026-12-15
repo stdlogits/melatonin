@@ -342,6 +342,58 @@ impl Session {
         self.state_bank.reset_declared(ctx);
     }
 
+    /// Truncate the session's cached sequence back to `new_len` tokens (`0 <= new_len <= self.pos`)
+    /// so a regenerate or fork reuses the prefix KV cache without re-prefilling.
+    ///
+    /// Behavior per cache layout:
+    /// - **Dense `KvCache` (`sliding_window: None`)**: O(1), zero GPU work — keys/values are stored
+    ///   linearly in `0..max_seq`, so positions `0..new_len` remain intact and future forwards
+    ///   overwrite `new_len..`.
+    /// - **Sliding-window `KvCache` (`sliding_window: Some(w)`)**: O(1), zero GPU work — melatonin
+    ///   currently stores linear `[B, n_kv_heads, max_seq, head_dim]` buffers and applies the
+    ///   window mask in `ATTN_SCORES_SOFTMAX_WGSL`, so all prefix positions `0..new_len` remain
+    ///   intact.
+    /// - **`SharedKv`**: O(1), zero GPU work — shares the source layer's linear `KvCache`.
+    /// - **`Recurrent` (Gated DeltaNet: Qwen3.5, Qwen3.5-MoE, Olmo Hybrid, Olmicro)**: `new_len == 0`
+    ///   succeeds (equivalent to `reset`) and `new_len == self.pos` is a no-op; any
+    ///   `0 < new_len < self.pos` returns `MelatoninError::Unsupported` because fast-weight
+    ///   recurrent state and causal conv tails are updated in place and cannot be rewound.
+    ///
+    /// When `new_len < self.pos`, `step` is wound back by `old_pos - new_len` (saturating at `0`)
+    /// and `StateBank` is reset via `reset_declared(ctx)` (zeroing declared slots in place and
+    /// dropping ad-hoc slots) so stateful hooks do not reuse state from the discarded suffix.
+    /// Call `write_state` afterward if the host snapshotted custom state at `new_len`.
+    pub fn truncate(&mut self, ctx: &GpuContext, new_len: usize) -> Result<()> {
+        if new_len > self.pos {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "cannot truncate session to {new_len}: current pos is {}",
+                self.pos
+            )));
+        }
+        if new_len == self.pos {
+            return Ok(());
+        }
+        if new_len == 0 {
+            self.reset(ctx);
+            return Ok(());
+        }
+        let has_recurrent = self
+            .layers
+            .iter()
+            .any(|layer| matches!(layer, LayerCache::Recurrent(_)));
+        if has_recurrent {
+            return Err(MelatoninError::Unsupported(format!(
+                "cannot truncate session to non-zero length {new_len} (from pos={}): model contains recurrent Gated DeltaNet layers whose fast-weight state and causal conv tail cannot be rewound; call reset() and re-prefill instead",
+                self.pos
+            )));
+        }
+        let delta = self.pos - new_len;
+        self.pos = new_len;
+        self.step = self.step.saturating_sub(delta);
+        self.state_bank.reset_declared(ctx);
+        Ok(())
+    }
+
     /// Explicitly drop all `StateBank` slots (including declared/persistent ones).
     pub fn clear_state(&mut self) {
         self.state_bank.clear();

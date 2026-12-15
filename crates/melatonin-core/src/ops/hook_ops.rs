@@ -2151,6 +2151,107 @@ pub struct CustomWgslOutput {
 }
 
 impl Ops {
+    /// Gather selected token positions `pos` (relative indices in `0..seq_len`) from a 3D
+    /// `[batch, seq_len, dim]` tensor into a pooled `[batch, pos.len(), dim]` tensor.
+    pub fn gather_token_rows(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        tensor: &Tensor,
+        pos: &[u32],
+    ) -> Result<Tensor> {
+        let s = tensor.shape();
+        if s.len() != 3 {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "gather_token_rows expects 3D [batch, seq_len, dim], got {s:?}"
+            )));
+        }
+        let (batch, seq_len, dim) = (s[0], s[1], s[2]);
+        for &p in pos {
+            if (p as usize) >= seq_len {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "logits position {p} out of range for seq_len {seq_len}"
+                )));
+            }
+        }
+        if pos.is_empty() {
+            return Ok(Tensor::unpooled(
+                &self.ctx,
+                "gather-token-rows-empty",
+                vec![batch, 0, dim],
+                DType::F32,
+            ));
+        }
+        let out = self.alloc_tensor("gather-token-rows", vec![batch, pos.len(), dim], DType::F32);
+        // Fast path for single-batch single-row gather (e.g. LogitsMode::Last in prefill):
+        // direct buffer copy with zero shader dispatch or position buffer upload.
+        if batch == 1 && pos.len() == 1 {
+            let row_bytes = (dim * std::mem::size_of::<f32>()) as u64;
+            let src_offset = (pos[0] as u64) * row_bytes;
+            if row_bytes > 0 {
+                encoder.copy_buffer_to_buffer(
+                    tensor.buffer(),
+                    src_offset,
+                    out.buffer(),
+                    0,
+                    row_bytes,
+                );
+            }
+            return Ok(out);
+        }
+        let pos_buf = Tensor::from_u32_slice(&self.ctx, "gather-token-pos", vec![pos.len()], pos)?;
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, false),
+        ];
+        let cached = self.kernels.get_or_compile_with_layout(
+            "hook-gather-rows",
+            HOOK_GATHER_ROWS_WGSL,
+            "main",
+            &entries,
+        );
+        let u = GatherRowsUniforms {
+            batch: batch as u32,
+            seq_len: seq_len as u32,
+            dim: dim as u32,
+            n_pos: pos.len() as u32,
+        };
+        let (u_chunk, u_off) = uniforms.push(&u);
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gather-token-rows"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: tensor.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: pos_buf.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
+        let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
+        let mut pass = self.begin_pass(encoder, "gather-token-rows");
+        pass.set_pipeline(&cached.pipeline);
+        pass.set_bind_group(0, &bg, &[u_off]);
+        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        Ok(out)
+    }
+
     /// Dispatch a `CustomWgsl` kernel directly on a host-provided `[rows, d]` or `[B, T, d]`
     /// tensor using the exact same `@group(0)` ABI, `HookContext`, `positions` binding, and
     /// `PerRow` 2D flattening as live model execution — without loading a model.

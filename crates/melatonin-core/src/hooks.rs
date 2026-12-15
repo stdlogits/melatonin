@@ -14,6 +14,22 @@ pub enum Phase {
     Decode = 1,
 }
 
+/// Which sequence positions should have `lm_head` logits computed and returned by `forward`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LogitsMode {
+    /// Compute logits for every token position (`[batch, seq_len, vocab_size]`). Default.
+    #[default]
+    All,
+    /// Compute logits only for the final token position (`[batch, 1, vocab_size]`).
+    Last,
+    /// Skip `lm_head` completely; returns an empty `[batch, 0, vocab_size]` tensor without
+    /// allocating logits scratch.
+    None,
+    /// Compute logits only for the specified relative token positions in `0..seq_len`
+    /// (`[batch, positions.len(), vocab_size]`).
+    Positions(Vec<u32>),
+}
+
 /// Filter determining which phases/steps a hook fires on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PhaseFilter {

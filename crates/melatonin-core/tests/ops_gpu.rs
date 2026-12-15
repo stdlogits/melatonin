@@ -2077,3 +2077,436 @@ fn test_v03_read_before_writes_ordering_and_wire() {
         0.0
     );
 }
+
+fn build_tiny_qwen3_source(
+    vocab: usize,
+    d: usize,
+    inter: usize,
+    n_layers: usize,
+) -> melatonin_core::PreloadedWeightSource {
+    use melatonin_core::{PreloadedWeightSource, WeightDtype};
+    let n_heads = 2usize;
+    let n_kv = 2usize;
+    let head_dim = d / n_heads;
+    let config = format!(
+        r#"{{
+            "model_type": "qwen3",
+            "vocab_size": {vocab},
+            "hidden_size": {d},
+            "intermediate_size": {inter},
+            "num_hidden_layers": {n_layers},
+            "num_attention_heads": {n_heads},
+            "num_key_value_heads": {n_kv},
+            "head_dim": {head_dim},
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true
+        }}"#
+    );
+    let mut src = PreloadedWeightSource::new(config, WeightDtype::F32);
+    let fill = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i.wrapping_mul(37) + seed) % 29) as f32 - 14.0) * 0.015)
+            .collect()
+    };
+    src.insert_f32(
+        "model.embed_tokens.weight".into(),
+        vec![vocab, d],
+        fill(vocab * d, 1),
+    );
+    src.insert_f32("model.norm.weight".into(), vec![d], vec![1.0; d]);
+    for l in 0..n_layers {
+        let lp = format!("model.layers.{l}");
+        src.insert_f32(
+            format!("{lp}.input_layernorm.weight"),
+            vec![d],
+            vec![1.0; d],
+        );
+        src.insert_f32(
+            format!("{lp}.post_attention_layernorm.weight"),
+            vec![d],
+            vec![1.0; d],
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.q_proj.weight"),
+            vec![n_heads * head_dim, d],
+            fill(n_heads * head_dim * d, 3 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.k_proj.weight"),
+            vec![n_kv * head_dim, d],
+            fill(n_kv * head_dim * d, 5 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.v_proj.weight"),
+            vec![n_kv * head_dim, d],
+            fill(n_kv * head_dim * d, 7 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.o_proj.weight"),
+            vec![d, n_heads * head_dim],
+            fill(d * n_heads * head_dim, 11 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.q_norm.weight"),
+            vec![head_dim],
+            vec![1.0; head_dim],
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.k_norm.weight"),
+            vec![head_dim],
+            vec![1.0; head_dim],
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.gate_proj.weight"),
+            vec![inter, d],
+            fill(inter * d, 13 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.up_proj.weight"),
+            vec![inter, d],
+            fill(inter * d, 17 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.down_proj.weight"),
+            vec![d, inter],
+            fill(d * inter, 23 + l),
+        );
+    }
+    src
+}
+
+#[test]
+fn test_v031_logits_mode_none_last_positions_and_hook_guard() {
+    use melatonin_core::{LoadedModel, LogitsMode, MelatoninError};
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    // Big vocab so full [1, 64, 16384] logits = 4 MiB while the rest of the tiny model is < 100 KiB.
+    let vocab = 16_384usize;
+    let d = 32usize;
+    let seq = 64usize;
+    let src = build_tiny_qwen3_source(vocab, d, 64, 2);
+    let model = LoadedModel::load(ctx.clone(), &src).expect("load qwen3");
+
+    let tokens: Vec<u32> = (0..seq).map(|i| (i * 17 % vocab) as u32).collect();
+    let empty = HookProgram::new();
+
+    // 1. None & Last BEFORE any All pass so BufferPool peak proves logits scratch is never allocated
+    model.reset_pool_peak();
+    let out_none = model
+        .forward_with_logits_blocking(&tokens, 1, None, &empty, &LogitsMode::None)
+        .unwrap();
+    let peak_none = model.memory_stats(None).pool_peak_allocated_bytes;
+    assert_eq!(out_none.logits.shape(), &[1, 0, vocab]);
+    assert!(
+        out_none
+            .logits
+            .to_vec_f32_blocking(&ctx)
+            .unwrap()
+            .is_empty()
+    );
+
+    model.reset_pool_peak();
+    let out_last = model
+        .forward_with_logits_blocking(&tokens, 1, None, &empty, &LogitsMode::Last)
+        .unwrap();
+    let peak_last = model.memory_stats(None).pool_peak_allocated_bytes;
+    assert_eq!(out_last.logits.shape(), &[1, 1, vocab]);
+
+    let out_pos = model
+        .forward_with_logits_blocking(
+            &tokens,
+            1,
+            None,
+            &empty,
+            &LogitsMode::Positions(vec![0, 17, 63]),
+        )
+        .unwrap();
+    assert_eq!(out_pos.logits.shape(), &[1, 3, vocab]);
+
+    // Now run All and compare peaks + exact values
+    model.reset_pool_peak();
+    let out_all = model
+        .forward_with_logits_blocking(&tokens, 1, None, &empty, &LogitsMode::All)
+        .unwrap();
+    let peak_all = model.memory_stats(None).pool_peak_allocated_bytes;
+    let full_logits_bytes = (seq * vocab * 4) as u64;
+    assert!(
+        peak_all.saturating_sub(peak_none) >= full_logits_bytes - 256 * 1024,
+        "LogitsMode::None should avoid ~4 MiB logits scratch: none={peak_none}, all={peak_all}"
+    );
+    assert!(
+        peak_all.saturating_sub(peak_last) >= full_logits_bytes - 512 * 1024,
+        "LogitsMode::Last should avoid ~4 MiB logits scratch: last={peak_last}, all={peak_all}"
+    );
+
+    let all_v = out_all.logits.to_vec_f32_blocking(&ctx).unwrap();
+    let last_v = out_last.logits.to_vec_f32_blocking(&ctx).unwrap();
+    let pos_v = out_pos.logits.to_vec_f32_blocking(&ctx).unwrap();
+    assert!(
+        max_abs_diff(&last_v, &all_v[(seq - 1) * vocab..]) < 1e-5,
+        "Last logits diverged from All"
+    );
+    for (k, &p) in [0usize, 17, 63].iter().enumerate() {
+        assert!(
+            max_abs_diff(
+                &pos_v[k * vocab..(k + 1) * vocab],
+                &all_v[p * vocab..(p + 1) * vocab]
+            ) < 1e-5,
+            "Positions[{k}] (pos={p}) logits diverged from All"
+        );
+    }
+
+    // 2. Active hook on "logits" + LogitsMode::None must fail with InvalidHook
+    let mut hooked_logits = HookProgram::new();
+    hooked_logits.write(
+        "logits",
+        WriteOp::Add {
+            vector: vec![1.0; vocab],
+            scale: 0.5,
+        },
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
+    let err = model
+        .forward_with_logits_blocking(&tokens, 1, None, &hooked_logits, &LogitsMode::None)
+        .err()
+        .expect("LogitsMode::None must reject active 'logits' hook");
+    assert!(matches!(err, MelatoninError::InvalidHook(_)));
+
+    // 3. Active hook on "logits" + LogitsMode::Last must apply the write and return shifted last row
+    let out_hook_last = model
+        .forward_with_logits_blocking(&tokens, 1, None, &hooked_logits, &LogitsMode::Last)
+        .unwrap();
+    let hook_last_v = out_hook_last.logits.to_vec_f32_blocking(&ctx).unwrap();
+    let expected_shifted: Vec<f32> = all_v[(seq - 1) * vocab..]
+        .iter()
+        .map(|&v| v + 0.5)
+        .collect();
+    assert!(max_abs_diff(&hook_last_v, &expected_shifted) < 1e-5);
+
+    // 4. Out-of-range position fails with ShapeMismatch
+    let err_oob = model
+        .forward_with_logits_blocking(
+            &tokens,
+            1,
+            None,
+            &empty,
+            &LogitsMode::Positions(vec![seq as u32]),
+        )
+        .err()
+        .expect("OOB position must fail");
+    assert!(matches!(err_oob, MelatoninError::ShapeMismatch(_)));
+}
+
+#[test]
+fn test_v031_resident_lens_matrix_single_and_stacked() {
+    use melatonin_core::LoadedModel;
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let vocab = 128usize;
+    let d = 32usize;
+    let src = build_tiny_qwen3_source(vocab, d, 64, 2);
+    let model = LoadedModel::load(ctx.clone(), &src).expect("load qwen3");
+
+    let n_rows = 3usize;
+    let vecs: Vec<f32> = (0..n_rows * d)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.1)
+        .collect();
+    let mat0: Vec<f32> = (0..d * d)
+        .map(|i| {
+            if i / d == i % d {
+                1.0
+            } else {
+                ((i % 7) as f32 - 3.0) * 0.02
+            }
+        })
+        .collect();
+    let mat1: Vec<f32> = (0..d * d)
+        .map(|i| {
+            if i / d == i % d {
+                0.8
+            } else {
+                ((i % 11) as f32 - 5.0) * 0.015
+            }
+        })
+        .collect();
+    let mut stacked = Vec::with_capacity(2 * d * d);
+    stacked.extend_from_slice(&mat0);
+    stacked.extend_from_slice(&mat1);
+
+    let single_handle = model.create_lens_matrix(&mat0).unwrap();
+    assert_eq!(single_handle.d_model(), d);
+    assert_eq!(single_handle.num_layers(), 1);
+    assert_eq!(single_handle.byte_size(), (d * d * 4) as u64);
+    assert!(single_handle.layer(1).is_err());
+
+    let stacked_handle = model.create_lens_matrix(&stacked).unwrap();
+    assert_eq!(stacked_handle.num_layers(), 2);
+    assert_eq!(stacked_handle.byte_size(), (2 * d * d * 4) as u64);
+
+    let probes = vec![0u32, 5, 42, 127];
+    let inline0 = model
+        .lens_read_blocking(&vecs, n_rows, Some(&mat0), 8, &probes)
+        .unwrap();
+    let res0 = model
+        .lens_read_with_matrix_blocking(
+            &vecs,
+            n_rows,
+            Some(single_handle.layer(0).unwrap()),
+            8,
+            &probes,
+        )
+        .unwrap();
+    assert_eq!(inline0.top_ids, res0.top_ids);
+    assert_eq!(max_abs_diff(&inline0.top_probs, &res0.top_probs), 0.0);
+    assert_eq!(max_abs_diff(&inline0.probe_probs, &res0.probe_probs), 0.0);
+
+    let inline1 = model
+        .lens_read_blocking(&vecs, n_rows, Some(&mat1), 8, &probes)
+        .unwrap();
+    let res1 = model
+        .lens_read_with_matrix_blocking(
+            &vecs,
+            n_rows,
+            Some(stacked_handle.layer(1).unwrap()),
+            8,
+            &probes,
+        )
+        .unwrap();
+    assert_eq!(inline1.top_ids, res1.top_ids);
+    assert_eq!(max_abs_diff(&inline1.top_probs, &res1.top_probs), 0.0);
+
+    // S-lens footprint with resident k_matrix matches inline k_matrix bit-for-bit
+    let mean_e: Vec<f32> = (0..d).map(|i| (i as f32) * 0.01).collect();
+    let fp_inline = model
+        .s_lens_footprint_blocking(
+            &vecs,
+            n_rows,
+            Some(&mat1),
+            None,
+            &mean_e,
+            None,
+            None,
+            &[],
+            6,
+            &probes,
+        )
+        .unwrap();
+    let fp_res = model
+        .s_lens_footprint_with_matrix_blocking(
+            &vecs,
+            n_rows,
+            Some(stacked_handle.layer(1).unwrap()),
+            None,
+            &mean_e,
+            None,
+            None,
+            &[],
+            6,
+            &probes,
+        )
+        .unwrap();
+    assert_eq!(fp_inline.top_ids, fp_res.top_ids);
+    assert_eq!(max_abs_diff(&fp_inline.top_scores, &fp_res.top_scores), 0.0);
+    assert_eq!(
+        max_abs_diff(&fp_inline.probe_scores, &fp_res.probe_scores),
+        0.0
+    );
+}
+
+#[test]
+fn test_v031_session_truncate_kv_and_refuse_recurrent() {
+    use melatonin_core::cache::DeltaNetCache;
+    use melatonin_core::{LayerCache, LoadedModel, MelatoninError, Session};
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let vocab = 128usize;
+    let d = 32usize;
+    let src = build_tiny_qwen3_source(vocab, d, 64, 2);
+    let model = LoadedModel::load(ctx.clone(), &src).expect("load qwen3");
+    let empty = HookProgram::new();
+
+    let prefix: Vec<u32> = vec![1, 5, 9, 13, 17, 21];
+    let branch_a: Vec<u32> = vec![30, 31, 32];
+    let branch_b: Vec<u32> = vec![40, 41];
+
+    // Reference: fresh session runs prefix + branch_b directly
+    let mut sess_ref = model.new_session(1, 32);
+    let _ = model
+        .forward_blocking(&prefix, 1, Some(&mut sess_ref), &empty)
+        .unwrap();
+    let out_ref_b = model
+        .forward_blocking(&branch_b, 1, Some(&mut sess_ref), &empty)
+        .unwrap();
+    let logits_ref_b = out_ref_b.logits.to_vec_f32_blocking(&ctx).unwrap();
+
+    // Forked session: prefill prefix, decode branch_a one by one, truncate back to prefix.len(), run branch_b
+    let mut sess = model.new_session(1, 32);
+    sess.declare_state(&ctx, "foot", 4).unwrap();
+    sess.write_state(&ctx, "foot", &[1.0, 2.0, 3.0, 4.0])
+        .unwrap();
+    let _ = model
+        .forward_blocking(&prefix, 1, Some(&mut sess), &empty)
+        .unwrap();
+    assert_eq!(sess.pos, 6);
+    assert_eq!(sess.step, 0);
+    for &tok in &branch_a {
+        let _ = model
+            .forward_blocking(&[tok], 1, Some(&mut sess), &empty)
+            .unwrap();
+    }
+    assert_eq!(sess.pos, 9);
+    assert_eq!(sess.step, 3);
+
+    // Out-of-bounds truncate fails
+    assert!(matches!(
+        sess.truncate(&ctx, 10),
+        Err(MelatoninError::ShapeMismatch(_))
+    ));
+    // No-op truncate preserves state_bank
+    sess.truncate(&ctx, 9).unwrap();
+    let foot_same = sess
+        .state_bank
+        .get("foot")
+        .unwrap()
+        .to_vec_f32_blocking(&ctx)
+        .unwrap();
+    assert_eq!(foot_same, vec![1.0, 2.0, 3.0, 4.0]);
+
+    // Real truncate back to prefix.len() = 6: zeroes declared slot in place and rewinds pos/step
+    sess.truncate(&ctx, prefix.len()).unwrap();
+    assert_eq!(sess.pos, 6);
+    assert_eq!(sess.step, 0);
+    let foot_zeroed = sess
+        .state_bank
+        .get("foot")
+        .unwrap()
+        .to_vec_f32_blocking(&ctx)
+        .unwrap();
+    assert_eq!(foot_zeroed, vec![0.0, 0.0, 0.0, 0.0]);
+
+    let out_fork_b = model
+        .forward_blocking(&branch_b, 1, Some(&mut sess), &empty)
+        .unwrap();
+    let logits_fork_b = out_fork_b.logits.to_vec_f32_blocking(&ctx).unwrap();
+    assert_eq!(max_abs_diff(&logits_fork_b, &logits_ref_b), 0.0);
+
+    // Recurrent DeltaNet session: truncate(pos) and truncate(0) succeed, 0 < len < pos returns Unsupported
+    let dn = DeltaNetCache::new(&ctx, 1, 2, 8, 8, 16, 4);
+    let mut rec_sess = Session::new(vec![LayerCache::Recurrent(dn)], 1, 32);
+    rec_sess.pos = 7;
+    rec_sess.step = 2;
+    rec_sess.truncate(&ctx, 7).unwrap();
+    assert!(matches!(
+        rec_sess.truncate(&ctx, 4),
+        Err(MelatoninError::Unsupported(_))
+    ));
+    assert_eq!(
+        rec_sess.pos, 7,
+        "failed truncate must not mutate session pos"
+    );
+    rec_sess.truncate(&ctx, 0).unwrap();
+    assert_eq!(rec_sess.pos, 0);
+    assert_eq!(rec_sess.step, 0);
+}

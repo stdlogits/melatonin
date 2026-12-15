@@ -14,11 +14,11 @@ pub use cache::{LayerCache, Session, StateBank};
 pub use device::GpuContext;
 pub use error::{MelatoninError, Result};
 pub use hooks::{
-    CustomWorkgroups, ForwardOutput, HOOK_FLAG_COLD, HookAction, HookProgram, PatchSource, Phase,
-    PhaseFilter, PositionSpec, PreparedHookProgram, ReadResult, ReadSpec, RunContext, SiteAction,
-    WriteOp,
+    CustomWorkgroups, ForwardOutput, HOOK_FLAG_COLD, HookAction, HookProgram, LogitsMode,
+    PatchSource, Phase, PhaseFilter, PositionSpec, PreparedHookProgram, ReadResult, ReadSpec,
+    RunContext, SiteAction, WriteOp,
 };
-pub use model::{HeadWeights, LoadedModel, MemoryStats, ModelInfo, NeuronWeights};
+pub use model::{HeadWeights, LensMatrix, LoadedModel, MemoryStats, ModelInfo, NeuronWeights};
 pub use ops::Ops;
 pub use ops::hook_ops::{CustomWgslCall, CustomWgslOutput};
 pub use ops::interp::{

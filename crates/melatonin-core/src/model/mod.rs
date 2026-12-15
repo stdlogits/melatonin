@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::cache::Session;
 use crate::device::GpuContext;
 use crate::error::{MelatoninError, Result};
-use crate::hooks::{ForwardOutput, HookProgram, PreparedHookProgram};
+use crate::hooks::{ForwardOutput, HookProgram, LogitsMode, PreparedHookProgram};
 use crate::ops::Ops;
 use crate::ops::interp::{
     FootprintReadResult, LensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
@@ -24,6 +24,62 @@ use crate::site::SiteDescriptor;
 use crate::tensor::WeightDtype;
 use crate::tensor::{Matrix, Tensor};
 use crate::weights::WeightSource;
+
+/// GPU-resident lens projection matrix (`[d_model, d_model]` or stacked `[num_layers, d_model, d_model]`)
+/// created once and reused across `lens_read` and `s_lens_footprint` calls without per-call upload.
+#[derive(Clone)]
+pub struct LensMatrix {
+    matrices: Vec<Matrix>,
+    d_model: usize,
+}
+
+impl LensMatrix {
+    /// Upload one `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` row-major f32
+    /// lens matrix onto the GPU.
+    pub fn from_f32(ctx: &GpuContext, d_model: usize, data: &[f32]) -> Result<Self> {
+        let plane = d_model.checked_mul(d_model).unwrap_or(0);
+        if plane == 0 || data.is_empty() || !data.len().is_multiple_of(plane) {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "LensMatrix data len {} must be a positive multiple of d_model^2 ({plane})",
+                data.len()
+            )));
+        }
+        let num_layers = data.len() / plane;
+        let mut matrices = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            let slice = &data[l * plane..(l + 1) * plane];
+            matrices.push(Matrix::from_f32(
+                ctx,
+                &format!("lens-matrix-{l}"),
+                d_model,
+                d_model,
+                slice,
+            )?);
+        }
+        Ok(Self { matrices, d_model })
+    }
+
+    pub fn d_model(&self) -> usize {
+        self.d_model
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.matrices.len()
+    }
+
+    pub fn byte_size(&self) -> u64 {
+        self.matrices.iter().map(Matrix::byte_size).sum()
+    }
+
+    pub fn layer(&self, layer: usize) -> Result<&Matrix> {
+        self.matrices.get(layer).ok_or_else(|| {
+            MelatoninError::ShapeMismatch(format!(
+                "LensMatrix layer {layer} out of range (num_layers={})",
+                self.matrices.len()
+            ))
+        })
+    }
+}
 
 /// Static read/write vectors for a set of MLP neurons at one layer (exact dequantized f32).
 #[derive(Debug, Clone)]
@@ -230,9 +286,27 @@ impl LoadedModel {
         session: Option<&mut Session>,
         hooks: &HookProgram,
     ) -> Result<ForwardOutput> {
+        self.forward_with_logits_async(input_ids, batch_size, session, hooks, &LogitsMode::All)
+            .await
+    }
+
+    pub async fn forward_with_logits_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+        logits_mode: &LogitsMode,
+    ) -> Result<ForwardOutput> {
         match self {
-            LoadedModel::Qwen3(m) => m.forward_async(input_ids, batch_size, session, hooks).await,
-            LoadedModel::Decoder(m) => m.forward_async(input_ids, batch_size, session, hooks).await,
+            LoadedModel::Qwen3(m) => {
+                m.forward_with_logits_async(input_ids, batch_size, session, hooks, logits_mode)
+                    .await
+            }
+            LoadedModel::Decoder(m) => {
+                m.forward_with_logits_async(input_ids, batch_size, session, hooks, logits_mode)
+                    .await
+            }
         }
     }
 
@@ -245,6 +319,24 @@ impl LoadedModel {
         hooks: &HookProgram,
     ) -> Result<ForwardOutput> {
         pollster::block_on(self.forward_async(input_ids, batch_size, session, hooks))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forward_with_logits_blocking(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+        logits_mode: &LogitsMode,
+    ) -> Result<ForwardOutput> {
+        pollster::block_on(self.forward_with_logits_async(
+            input_ids,
+            batch_size,
+            session,
+            hooks,
+            logits_mode,
+        ))
     }
 
     /// Run prefill followed by `max_new_tokens` greedy decode steps with KV/recurrent caching.
@@ -329,14 +421,44 @@ impl LoadedModel {
         session: Option<&mut Session>,
         prepared: &PreparedHookProgram,
     ) -> Result<(ForwardOutput, usize)> {
+        self.forward_prepared_with_logits_async(
+            input_ids,
+            batch_size,
+            session,
+            prepared,
+            &LogitsMode::All,
+        )
+        .await
+    }
+
+    pub async fn forward_prepared_with_logits_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        prepared: &PreparedHookProgram,
+        logits_mode: &LogitsMode,
+    ) -> Result<(ForwardOutput, usize)> {
         match self {
             LoadedModel::Qwen3(m) => {
-                m.forward_prepared_async(input_ids, batch_size, session, prepared)
-                    .await
+                m.forward_prepared_with_logits_async(
+                    input_ids,
+                    batch_size,
+                    session,
+                    prepared,
+                    logits_mode,
+                )
+                .await
             }
             LoadedModel::Decoder(m) => {
-                m.forward_prepared_async(input_ids, batch_size, session, prepared)
-                    .await
+                m.forward_prepared_with_logits_async(
+                    input_ids,
+                    batch_size,
+                    session,
+                    prepared,
+                    logits_mode,
+                )
+                .await
             }
         }
     }
@@ -350,6 +472,30 @@ impl LoadedModel {
         prepared: &PreparedHookProgram,
     ) -> Result<(ForwardOutput, usize)> {
         pollster::block_on(self.forward_prepared_async(input_ids, batch_size, session, prepared))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forward_prepared_with_logits_blocking(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        prepared: &PreparedHookProgram,
+        logits_mode: &LogitsMode,
+    ) -> Result<(ForwardOutput, usize)> {
+        pollster::block_on(self.forward_prepared_with_logits_async(
+            input_ids,
+            batch_size,
+            session,
+            prepared,
+            logits_mode,
+        ))
+    }
+
+    /// Upload a `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens matrix once
+    /// for zero-upload reuse in `lens_read_with_matrix_*` and `s_lens_footprint_with_matrix_*`.
+    pub fn create_lens_matrix(&self, data: &[f32]) -> Result<LensMatrix> {
+        LensMatrix::from_f32(self.ctx(), self.info().hidden_size, data)
     }
 
     /// R-lens / logit-lens read directly on a GPU tensor `[N, d_model]`.
@@ -387,6 +533,54 @@ impl LoadedModel {
         .await
     }
 
+    /// R-lens / logit-lens read from host `vectors [n_rows, d_model]` using a GPU-resident
+    /// `Matrix` (`None` is logit lens).
+    pub async fn lens_read_with_matrix_async(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        lens_matrix: Option<&Matrix>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<LensReadResult> {
+        let d = self.info().hidden_size;
+        if vectors.len() != n_rows * d {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "lens_read vectors len {} != n_rows ({n_rows}) * d_model ({d})",
+                vectors.len()
+            )));
+        }
+        if let Some(m) = lens_matrix
+            && (m.rows != d || m.cols != d)
+        {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "resident lens_matrix shape [{}, {}] != [{d}, {d}]",
+                m.rows, m.cols
+            )));
+        }
+        let vec_t = Tensor::from_f32_slice(self.ctx(), "lens-vecs", vec![n_rows, d], vectors)?;
+        self.lens_read_tensor_async(&vec_t, lens_matrix, top_k, probe_token_ids)
+            .await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lens_read_with_matrix_blocking(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        lens_matrix: Option<&Matrix>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<LensReadResult> {
+        pollster::block_on(self.lens_read_with_matrix_async(
+            vectors,
+            n_rows,
+            lens_matrix,
+            top_k,
+            probe_token_ids,
+        ))
+    }
+
     /// R-lens / logit-lens read from host `vectors [n_rows, d_model]`.
     /// Optional `lens_matrix` is row-major `[d_model, d_model]` (`x = h @ J^T`); `None` is logit lens.
     pub async fn lens_read_async(
@@ -398,18 +592,11 @@ impl LoadedModel {
         probe_token_ids: &[u32],
     ) -> Result<LensReadResult> {
         let d = self.info().hidden_size;
-        if vectors.len() != n_rows * d {
-            return Err(MelatoninError::ShapeMismatch(format!(
-                "lens_read vectors len {} != n_rows ({n_rows}) * d_model ({d})",
-                vectors.len()
-            )));
-        }
-        let vec_t = Tensor::from_f32_slice(self.ctx(), "lens-vecs", vec![n_rows, d], vectors)?;
         let mat_opt = match lens_matrix {
             Some(m) => Some(Matrix::from_f32(self.ctx(), "lens-j", d, d, m)?),
             None => None,
         };
-        self.lens_read_tensor_async(&vec_t, mat_opt.as_ref(), top_k, probe_token_ids)
+        self.lens_read_with_matrix_async(vectors, n_rows, mat_opt.as_ref(), top_k, probe_token_ids)
             .await
     }
 
@@ -431,20 +618,13 @@ impl LoadedModel {
         ))
     }
 
-    /// S-lens footprint read (`z_L(v) = (s_E*(u·E[v]) - u·mean_E) / sqrt(max(var_u, 1e-30))`).
-    /// - `vectors`: `[n_rows, d_model]` site activations `h`.
-    /// - `neutral_mean`: optional `[d_model]` centering vector subtracted from `h`.
-    /// - `k_matrix`: optional `[d_model, d_model]` row-major projection (`u = (h - μ) @ K^T`).
-    /// - `mean_e`: `[d_model]` mean scaled embedding vector (`E[s_E * E[v]]`).
-    /// - `cov_e`: optional `[d_model, d_model]` scaled embedding covariance (used if `var_u` is `None`).
-    /// - `var_u`: optional `[n_rows]` precomputed denominator variance `u^T Σ_E u`.
-    /// - `mask_ids`: token IDs masked to `-inf` (e.g. non-word / special tokens).
+    /// S-lens footprint read using a GPU-resident `k_matrix` (`None` uses identity projection).
     #[allow(clippy::too_many_arguments)]
-    pub async fn s_lens_footprint_async(
+    pub async fn s_lens_footprint_with_matrix_async(
         &self,
         vectors: &[f32],
         n_rows: usize,
-        k_matrix: Option<&[f32]>,
+        k_matrix: Option<&Matrix>,
         neutral_mean: Option<&[f32]>,
         mean_e: &[f32],
         cov_e: Option<&[f32]>,
@@ -474,6 +654,14 @@ impl LoadedModel {
                 mu.len()
             )));
         }
+        if let Some(m) = k_matrix
+            && (m.rows != d || m.cols != d)
+        {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "resident k_matrix shape [{}, {}] != [{d}, {d}]",
+                m.rows, m.cols
+            )));
+        }
 
         // Compute centered h and u = h_centered @ K^T
         let mut h_c = vectors.to_vec();
@@ -484,16 +672,8 @@ impl LoadedModel {
                 }
             }
         }
-        let u_host = if let Some(k_mat) = k_matrix {
-            if k_mat.len() != d * d {
-                return Err(MelatoninError::ShapeMismatch(format!(
-                    "k_matrix len {} != d_model^2 ({})",
-                    k_mat.len(),
-                    d * d
-                )));
-            }
+        let u_host = if let Some(k_m) = k_matrix {
             let h_t = Tensor::from_f32_slice(self.ctx(), "sl-h", vec![n_rows, d], &h_c)?;
-            let k_m = Matrix::from_f32(self.ctx(), "sl-k", d, d, k_mat)?;
             let ops = self.ops();
             let mut uniforms = ops.new_uniform_arena();
             let mut enc = ops
@@ -502,7 +682,7 @@ impl LoadedModel {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("slens-proj"),
                 });
-            let u_t = ops.linear(&mut enc, &mut uniforms, &h_t, &k_m, None)?;
+            let u_t = ops.linear(&mut enc, &mut uniforms, &h_t, k_m, None)?;
             uniforms.upload();
             ops.ctx.queue.submit([enc.finish()]);
             u_t.to_vec_f32_async(self.ctx()).await?
@@ -569,6 +749,86 @@ impl LoadedModel {
                 probe_token_ids,
             )
             .await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn s_lens_footprint_with_matrix_blocking(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        k_matrix: Option<&Matrix>,
+        neutral_mean: Option<&[f32]>,
+        mean_e: &[f32],
+        cov_e: Option<&[f32]>,
+        var_u: Option<&[f32]>,
+        mask_ids: &[u32],
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<FootprintReadResult> {
+        pollster::block_on(self.s_lens_footprint_with_matrix_async(
+            vectors,
+            n_rows,
+            k_matrix,
+            neutral_mean,
+            mean_e,
+            cov_e,
+            var_u,
+            mask_ids,
+            top_k,
+            probe_token_ids,
+        ))
+    }
+
+    /// S-lens footprint read (`z_L(v) = (s_E*(u·E[v]) - u·mean_E) / sqrt(max(var_u, 1e-30))`).
+    /// - `vectors`: `[n_rows, d_model]` site activations `h`.
+    /// - `neutral_mean`: optional `[d_model]` centering vector subtracted from `h`.
+    /// - `k_matrix`: optional `[d_model, d_model]` row-major projection (`u = (h - μ) @ K^T`).
+    /// - `mean_e`: `[d_model]` mean scaled embedding vector (`E[s_E * E[v]]`).
+    /// - `cov_e`: optional `[d_model, d_model]` scaled embedding covariance (used if `var_u` is `None`).
+    /// - `var_u`: optional `[n_rows]` precomputed denominator variance `u^T Σ_E u`.
+    /// - `mask_ids`: token IDs masked to `-inf` (e.g. non-word / special tokens).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn s_lens_footprint_async(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        k_matrix: Option<&[f32]>,
+        neutral_mean: Option<&[f32]>,
+        mean_e: &[f32],
+        cov_e: Option<&[f32]>,
+        var_u: Option<&[f32]>,
+        mask_ids: &[u32],
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<FootprintReadResult> {
+        let d = self.info().hidden_size;
+        let k_mat_opt = match k_matrix {
+            Some(k_mat) => {
+                if k_mat.len() != d * d {
+                    return Err(MelatoninError::ShapeMismatch(format!(
+                        "k_matrix len {} != d_model^2 ({})",
+                        k_mat.len(),
+                        d * d
+                    )));
+                }
+                Some(Matrix::from_f32(self.ctx(), "sl-k", d, d, k_mat)?)
+            }
+            None => None,
+        };
+        self.s_lens_footprint_with_matrix_async(
+            vectors,
+            n_rows,
+            k_mat_opt.as_ref(),
+            neutral_mean,
+            mean_e,
+            cov_e,
+            var_u,
+            mask_ids,
+            top_k,
+            probe_token_ids,
+        )
+        .await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1171,11 +1431,12 @@ impl LoadedModel {
         params: SampleParams,
     ) -> Result<(SampleResult, ForwardOutput)> {
         let out = if let Some(prep) = prepared {
-            self.forward_prepared_async(input_ids, 1, session, prep)
+            self.forward_prepared_with_logits_async(input_ids, 1, session, prep, &LogitsMode::Last)
                 .await?
                 .0
         } else {
-            self.forward_async(input_ids, 1, session, hooks).await?
+            self.forward_with_logits_async(input_ids, 1, session, hooks, &LogitsMode::Last)
+                .await?
         };
         let sample = self.ops().sample_next_async(&out.logits, params).await?;
         Ok((sample, out))
