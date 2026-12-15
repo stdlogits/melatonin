@@ -9,6 +9,8 @@ export type { LoadProgress, WeightSource };
 export type WeightDtype = "f16" | "f32";
 /** Current supported `HookProgram` wire format version (matches `melatonin_core::HOOK_PROGRAM_WIRE_VERSION`). */
 export declare const HOOK_PROGRAM_WIRE_VERSION = 1;
+/** Bitmask flag in `HookContext::flags` indicating a cold sequence start (`pos_offset == 0 && phase == prefill`). */
+export declare const HOOK_FLAG_COLD = 1;
 export type CustomWorkgroups = "auto" | "per_row" | [number, number, number];
 export interface HookProgramWirePayload {
     json: string;
@@ -152,21 +154,28 @@ export declare class MelatoninContext {
 export declare class HookProgram {
     private readonly entries;
     private readonly buffers;
+    private readonly _stateSlots;
     private pushBuf;
+    /** Declare a persistent `StateBank` slot of `length` f32 elements that survives `session.reset()` (zeroed in place). */
+    declareState(slot: string, length: number): this;
+    get stateSlots(): Record<string, number>;
     read(site: string, opts?: {
         tag?: string;
         positions?: PositionSpec;
         phase?: PhaseFilter;
+        beforeWrites?: boolean;
     }): this;
     readUnits(site: string, indices: number[], opts?: {
         tag?: string;
         unitWidth?: number;
         positions?: PositionSpec;
         phase?: PhaseFilter;
+        beforeWrites?: boolean;
     }): this;
     cache(site: string, slot: string, opts?: {
         positions?: PositionSpec;
         phase?: PhaseFilter;
+        beforeWrites?: boolean;
     }): this;
     add(site: string, vector: Float32Array | number[], opts?: {
         scale?: number;
@@ -206,6 +215,7 @@ export declare class HookProgram {
     customWgsl(site: string, source: string, opts?: {
         entryPoint?: string;
         params?: Float32Array | number[];
+        uniforms?: Uint32Array | number[];
         stateSlot?: string;
         workgroups?: CustomWorkgroups;
         positions?: PositionSpec;
@@ -229,6 +239,7 @@ export declare class PreparedHookProgram {
     setActive(mask: ArrayLike<boolean | number>): void;
     setActionActive(actionId: number, active: boolean): void;
     setAllActive(active: boolean): void;
+    get stateSlots(): Record<string, number>;
     free(): void;
 }
 export declare class MelatoninSae {
@@ -250,6 +261,8 @@ export declare class MelatoninSession {
     get pos(): number;
     get step(): number;
     reset(): void;
+    clearState(): void;
+    declareState(slot: string, length: number): void;
     createStateZeros(slot: string, length: number): void;
     setState(slot: string, data: Float32Array | number[]): void;
     writeState(slot: string, data: Float32Array | number[]): void;

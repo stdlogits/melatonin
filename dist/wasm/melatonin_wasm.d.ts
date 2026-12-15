@@ -80,6 +80,7 @@ export class WasmPreparedHookProgram {
     set_action_active(action_id: number, active: boolean): void;
     set_active(mask: Uint8Array | number[]): void;
     set_all_active(active: boolean): void;
+    state_slots(): any;
 }
 
 /**
@@ -100,7 +101,9 @@ export class WasmSession {
     private constructor();
     free(): void;
     [Symbol.dispose](): void;
+    clear_state(): void;
     create_state_zeros(slot: string, length: number): void;
+    declare_state(slot: string, length: number): void;
     get_state(slot: string): Promise<Float32Array>;
     has_state(slot: string): boolean;
     pos(): number;
@@ -186,9 +189,12 @@ export interface InitOutput {
     readonly wasmpreparedhookprogram_set_action_active: (a: number, b: number, c: number) => [number, number];
     readonly wasmpreparedhookprogram_set_active: (a: number, b: number, c: number) => [number, number];
     readonly wasmpreparedhookprogram_set_all_active: (a: number, b: number) => void;
+    readonly wasmpreparedhookprogram_state_slots: (a: number) => [number, number, number];
     readonly wasmsae_d_model: (a: number) => number;
     readonly wasmsae_n_features: (a: number) => number;
+    readonly wasmsession_clear_state: (a: number) => void;
     readonly wasmsession_create_state_zeros: (a: number, b: number, c: number, d: number) => void;
+    readonly wasmsession_declare_state: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmsession_get_state: (a: number, b: number, c: number) => any;
     readonly wasmsession_has_state: (a: number, b: number, c: number) => number;
     readonly wasmsession_pos: (a: number) => number;
@@ -204,8 +210,8 @@ export interface InitOutput {
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__58: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__59: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__61: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__62: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

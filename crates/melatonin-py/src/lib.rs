@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use melatonin_core::{
-    decode_hook_program_wire, encode_hook_program_wire, CustomWorkgroups, GpuContext, HookProgram,
-    LoadedModel, PatchSource, PhaseFilter, PositionSpec, PreparedHookProgram, SaeWeights,
-    SampleParams, Session, Tensor, WeightDtype, WriteOp, HOOK_PROGRAM_WIRE_VERSION,
+    CustomWgslCall, CustomWorkgroups, GpuContext, HOOK_FLAG_COLD, HOOK_PROGRAM_WIRE_VERSION,
+    HookProgram, LoadedModel, Ops, PatchSource, Phase, PhaseFilter, PositionSpec,
+    PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, WeightDtype, WriteOp,
+    decode_hook_program_wire, encode_hook_program_wire,
 };
 use numpy::{IntoPyArray, PyArrayDyn, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -112,13 +113,21 @@ fn extract_f32_array(obj: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Vec<f32>)>
     ))
 }
 
-fn vec_to_numpy<'py>(py: Python<'py>, shape: &[usize], data: Vec<f32>) -> PyResult<Py<PyArrayDyn<f32>>> {
+fn vec_to_numpy<'py>(
+    py: Python<'py>,
+    shape: &[usize],
+    data: Vec<f32>,
+) -> PyResult<Py<PyArrayDyn<f32>>> {
     let arr = numpy::ndarray::ArrayD::from_shape_vec(shape.to_vec(), data)
         .map_err(|e| PyValueError::new_err(format!("reshape error: {e}")))?;
     Ok(arr.into_pyarray(py).unbind())
 }
 
-fn vec_u32_to_numpy<'py>(py: Python<'py>, shape: &[usize], data: Vec<u32>) -> PyResult<Py<PyArrayDyn<u32>>> {
+fn vec_u32_to_numpy<'py>(
+    py: Python<'py>,
+    shape: &[usize],
+    data: Vec<u32>,
+) -> PyResult<Py<PyArrayDyn<u32>>> {
     let arr = numpy::ndarray::ArrayD::from_shape_vec(shape.to_vec(), data)
         .map_err(|e| PyValueError::new_err(format!("reshape error: {e}")))?;
     Ok(arr.into_pyarray(py).unbind())
@@ -172,6 +181,47 @@ fn extract_wire_buffers(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<f32>
     Ok(bufs)
 }
 
+fn parse_custom_uniforms(obj: Option<&Bound<'_, PyAny>>) -> PyResult<[u32; 8]> {
+    let Some(obj) = obj else {
+        return Ok([0u32; 8]);
+    };
+    if obj.is_none() {
+        return Ok([0u32; 8]);
+    }
+    let vals: Vec<u32> = obj.extract()?;
+    if vals.len() > 8 {
+        return Err(PyValueError::new_err(format!(
+            "custom_wgsl uniforms accepts at most 8 u32 values, got {}",
+            vals.len()
+        )));
+    }
+    let mut out = [0u32; 8];
+    out[..vals.len()].copy_from_slice(&vals);
+    Ok(out)
+}
+
+fn parse_run_phase(phase: &str) -> PyResult<Phase> {
+    match phase {
+        "prefill" => Ok(Phase::Prefill),
+        "decode" => Ok(Phase::Decode),
+        other => Err(PyValueError::new_err(format!(
+            "unknown phase '{other}' (expected 'prefill' or 'decode')"
+        ))),
+    }
+}
+
+static STANDALONE_OPS: OnceLock<Arc<Ops>> = OnceLock::new();
+
+fn standalone_ops() -> PyResult<&'static Arc<Ops>> {
+    if let Some(ops) = STANDALONE_OPS.get() {
+        return Ok(ops);
+    }
+    let ctx = GpuContext::new_blocking().map_err(to_py_err)?;
+    let ops = Ops::new(ctx);
+    let _ = STANDALONE_OPS.set(ops);
+    Ok(STANDALONE_OPS.get().expect("initialized standalone ops"))
+}
+
 #[pymethods]
 impl PyPreparedHookProgram {
     #[getter]
@@ -187,6 +237,15 @@ impl PyPreparedHookProgram {
     #[getter]
     fn active(&self) -> Vec<bool> {
         self.inner.active().to_vec()
+    }
+
+    #[getter]
+    fn state_slots<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, &len) in self.inner.state_slots() {
+            d.set_item(name, len)?;
+        }
+        Ok(d)
     }
 
     fn set_active(&mut self, mask: Vec<bool>) -> PyResult<()> {
@@ -239,7 +298,10 @@ impl PyGpuTensor {
     }
 
     fn to_numpy<'py>(&self, py: Python<'py>) -> PyResult<Py<PyArrayDyn<f32>>> {
-        let data = self.inner.to_vec_f32_blocking(&self.ctx).map_err(to_py_err)?;
+        let data = self
+            .inner
+            .to_vec_f32_blocking(&self.ctx)
+            .map_err(to_py_err)?;
         vec_to_numpy(py, self.inner.shape(), data)
     }
 }
@@ -265,6 +327,16 @@ impl PySession {
 
     fn reset(&mut self) {
         self.inner.reset(&self.ctx);
+    }
+
+    fn clear_state(&mut self) {
+        self.inner.clear_state();
+    }
+
+    fn declare_state(&mut self, name: &str, length: usize) -> PyResult<()> {
+        self.inner
+            .declare_state(&self.ctx, name, length)
+            .map_err(to_py_err)
     }
 
     fn create_state_zeros(&mut self, name: &str, length: usize) {
@@ -334,6 +406,25 @@ impl PyHookProgram {
         self.inner.action_count()
     }
 
+    #[getter]
+    fn state_slots<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, &len) in self.inner.state_slots() {
+            d.set_item(name, len)?;
+        }
+        Ok(d)
+    }
+
+    fn declare_state(&mut self, name: &str, length: usize) -> PyResult<()> {
+        if length == 0 {
+            return Err(PyValueError::new_err(
+                "declared state slot length must be >= 1",
+            ));
+        }
+        self.inner.declare_state(name, length);
+        Ok(())
+    }
+
     #[staticmethod]
     #[pyo3(signature = (json, buffers=None, gpu_cache=None))]
     fn from_wire(
@@ -369,22 +460,29 @@ impl PyHookProgram {
         Ok((json, py_bufs))
     }
 
-    #[pyo3(signature = (site, tag=None, positions=None, phase=None))]
+    #[pyo3(signature = (site, tag=None, positions=None, phase=None, before_writes=false))]
     fn read(
         &mut self,
         site: &str,
         tag: Option<&str>,
         positions: Option<&Bound<'_, PyAny>>,
         phase: Option<&Bound<'_, PyAny>>,
+        before_writes: bool,
     ) -> PyResult<()> {
         let pos = parse_positions(positions)?;
         let ph = parse_phase(phase)?;
-        self.inner
-            .read_full_tagged(site, tag.unwrap_or(site), pos, ph);
+        if before_writes {
+            self.inner
+                .read_full_before_writes(site, tag.unwrap_or(site), pos, ph);
+        } else {
+            self.inner
+                .read_full_tagged(site, tag.unwrap_or(site), pos, ph);
+        }
         Ok(())
     }
 
-    #[pyo3(signature = (site, indices, unit_width=1, tag=None, positions=None, phase=None))]
+    #[pyo3(signature = (site, indices, unit_width=1, tag=None, positions=None, phase=None, before_writes=false))]
+    #[allow(clippy::too_many_arguments)]
     fn read_units(
         &mut self,
         site: &str,
@@ -393,25 +491,42 @@ impl PyHookProgram {
         tag: Option<&str>,
         positions: Option<&Bound<'_, PyAny>>,
         phase: Option<&Bound<'_, PyAny>>,
+        before_writes: bool,
     ) -> PyResult<()> {
         let pos = parse_positions(positions)?;
         let ph = parse_phase(phase)?;
-        self.inner
-            .read_units(site, tag.unwrap_or(site), indices, unit_width, pos, ph);
+        if before_writes {
+            self.inner.read_units_before_writes(
+                site,
+                tag.unwrap_or(site),
+                indices,
+                unit_width,
+                pos,
+                ph,
+            );
+        } else {
+            self.inner
+                .read_units(site, tag.unwrap_or(site), indices, unit_width, pos, ph);
+        }
         Ok(())
     }
 
-    #[pyo3(signature = (site, slot, positions=None, phase=None))]
+    #[pyo3(signature = (site, slot, positions=None, phase=None, before_writes=false))]
     fn cache_to_gpu(
         &mut self,
         site: &str,
         slot: &str,
         positions: Option<&Bound<'_, PyAny>>,
         phase: Option<&Bound<'_, PyAny>>,
+        before_writes: bool,
     ) -> PyResult<()> {
         let pos = parse_positions(positions)?;
         let ph = parse_phase(phase)?;
-        self.inner.cache_to_gpu(site, slot, pos, ph);
+        if before_writes {
+            self.inner.cache_to_gpu_before_writes(site, slot, pos, ph);
+        } else {
+            self.inner.cache_to_gpu(site, slot, pos, ph);
+        }
         Ok(())
     }
 
@@ -427,8 +542,15 @@ impl PyHookProgram {
         let (_, data) = extract_f32_array(vector)?;
         let pos = parse_positions(positions)?;
         let ph = parse_phase(phase)?;
-        self.inner
-            .write(site, WriteOp::Add { vector: data, scale }, pos, ph);
+        self.inner.write(
+            site,
+            WriteOp::Add {
+                vector: data,
+                scale,
+            },
+            pos,
+            ph,
+        );
         Ok(())
     }
 
@@ -455,7 +577,7 @@ impl PyHookProgram {
             other => {
                 return Err(PyValueError::new_err(format!(
                     "read_rows/write_rows must be 1D [D] or 2D [K, D], got {other:?}"
-                )))
+                )));
             }
         };
         let pos = parse_positions(positions)?;
@@ -604,7 +726,7 @@ impl PyHookProgram {
         Ok(())
     }
 
-    #[pyo3(signature = (site, source, entry_point="main", params=None, state_slot=None, workgroups=None, positions=None, phase=None))]
+    #[pyo3(signature = (site, source, entry_point="main", params=None, state_slot=None, workgroups=None, positions=None, phase=None, uniforms=None))]
     #[allow(clippy::too_many_arguments)]
     fn custom_wgsl(
         &mut self,
@@ -616,11 +738,13 @@ impl PyHookProgram {
         workgroups: Option<&Bound<'_, PyAny>>,
         positions: Option<&Bound<'_, PyAny>>,
         phase: Option<&Bound<'_, PyAny>>,
+        uniforms: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         let param_vec = match params {
             Some(p) if !p.is_none() => extract_f32_array(p)?.1,
             _ => Vec::new(),
         };
+        let u_arr = parse_custom_uniforms(uniforms)?;
         let wg = parse_custom_workgroups(workgroups)?;
         let pos = parse_positions(positions)?;
         let ph = parse_phase(phase)?;
@@ -630,6 +754,7 @@ impl PyHookProgram {
                 source: source.to_owned(),
                 entry_point: entry_point.to_owned(),
                 params: param_vec,
+                uniforms: u_arr,
                 state_slot,
                 workgroups: wg,
             },
@@ -663,7 +788,11 @@ fn parse_input_ids(obj: &Bound<'_, PyAny>) -> PyResult<(usize, Vec<u32>)> {
         let batch = match shape.len() {
             1 => 1,
             2 => shape[0],
-            _ => return Err(PyValueError::new_err("input_ids must be 1D [T] or 2D [B, T]")),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "input_ids must be 1D [T] or 2D [B, T]",
+                ));
+            }
         };
         let ids: Vec<u32> = arr.as_array().iter().map(|&v| v as u32).collect();
         return Ok((batch, ids));
@@ -673,7 +802,11 @@ fn parse_input_ids(obj: &Bound<'_, PyAny>) -> PyResult<(usize, Vec<u32>)> {
         let batch = match shape.len() {
             1 => 1,
             2 => shape[0],
-            _ => return Err(PyValueError::new_err("input_ids must be 1D [T] or 2D [B, T]")),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "input_ids must be 1D [T] or 2D [B, T]",
+                ));
+            }
         };
         let ids: Vec<u32> = arr.as_array().iter().copied().collect();
         return Ok((batch, ids));
@@ -1029,7 +1162,9 @@ impl PyModel {
     ) -> PyResult<PySae> {
         let (we_shape, we_data) = extract_f32_array(w_enc)?;
         if we_shape.len() != 2 {
-            return Err(PyValueError::new_err("w_enc must be 2D [n_features, d_model]"));
+            return Err(PyValueError::new_err(
+                "w_enc must be 2D [n_features, d_model]",
+            ));
         }
         let (n_features, d_model) = (we_shape[0], we_shape[1]);
         let (_, be_data) = extract_f32_array(b_enc)?;
@@ -1097,8 +1232,14 @@ impl PyModel {
             .sae_encode_topk_blocking(&sae.inner, &data, n_rows, top_k)
             .map_err(to_py_err)?;
         let dict = PyDict::new(py);
-        dict.set_item("ids", vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.ids)?)?;
-        dict.set_item("acts", vec_to_numpy(py, &[res.n_rows, res.top_k], res.acts)?)?;
+        dict.set_item(
+            "ids",
+            vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.ids)?,
+        )?;
+        dict.set_item(
+            "acts",
+            vec_to_numpy(py, &[res.n_rows, res.top_k], res.acts)?,
+        )?;
         Ok(dict)
     }
 
@@ -1150,12 +1291,30 @@ impl PyModel {
             .top_units_blocking(&a_data, n_rows, &sp_data, sn_data.as_deref(), top_k)
             .map_err(to_py_err)?;
         let dict = PyDict::new(py);
-        dict.set_item("pos_ids", vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.pos_ids)?)?;
-        dict.set_item("pos_scores", vec_to_numpy(py, &[res.n_rows, res.top_k], res.pos_scores)?)?;
-        dict.set_item("pos_raw", vec_to_numpy(py, &[res.n_rows, res.top_k], res.pos_raw)?)?;
-        dict.set_item("neg_ids", vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.neg_ids)?)?;
-        dict.set_item("neg_scores", vec_to_numpy(py, &[res.n_rows, res.top_k], res.neg_scores)?)?;
-        dict.set_item("neg_raw", vec_to_numpy(py, &[res.n_rows, res.top_k], res.neg_raw)?)?;
+        dict.set_item(
+            "pos_ids",
+            vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.pos_ids)?,
+        )?;
+        dict.set_item(
+            "pos_scores",
+            vec_to_numpy(py, &[res.n_rows, res.top_k], res.pos_scores)?,
+        )?;
+        dict.set_item(
+            "pos_raw",
+            vec_to_numpy(py, &[res.n_rows, res.top_k], res.pos_raw)?,
+        )?;
+        dict.set_item(
+            "neg_ids",
+            vec_u32_to_numpy(py, &[res.n_rows, res.top_k], res.neg_ids)?,
+        )?;
+        dict.set_item(
+            "neg_scores",
+            vec_to_numpy(py, &[res.n_rows, res.top_k], res.neg_scores)?,
+        )?;
+        dict.set_item(
+            "neg_raw",
+            vec_to_numpy(py, &[res.n_rows, res.top_k], res.neg_raw)?,
+        )?;
         Ok(dict)
     }
 
@@ -1361,9 +1520,74 @@ impl PyModel {
     }
 }
 
+type PyF32Array = Py<PyArrayDyn<f32>>;
+
+/// Dispatch a `CustomWgsl` kernel directly on a `[rows, d]` or `[batch, seq_len, d]` float32 array
+/// without loading a model. Returns `(result_array, state_array_or_None)`.
+#[pyfunction]
+#[pyo3(signature = (source, data, *, entry_point="main", params=None, uniforms=None, state=None, positions=None, workgroups=None, pos_offset=0, phase="prefill", step=0, cold=None))]
+#[allow(clippy::too_many_arguments)]
+fn run_custom_wgsl<'py>(
+    py: Python<'py>,
+    source: &str,
+    data: &Bound<'_, PyAny>,
+    entry_point: &str,
+    params: Option<&Bound<'_, PyAny>>,
+    uniforms: Option<&Bound<'_, PyAny>>,
+    state: Option<&Bound<'_, PyAny>>,
+    positions: Option<&Bound<'_, PyAny>>,
+    workgroups: Option<&Bound<'_, PyAny>>,
+    pos_offset: usize,
+    phase: &str,
+    step: usize,
+    cold: Option<bool>,
+) -> PyResult<(PyF32Array, Option<PyF32Array>)> {
+    let (data_shape, data_vec) = extract_f32_array(data)?;
+    let param_vec = match params {
+        Some(p) if !p.is_none() => extract_f32_array(p)?.1,
+        _ => Vec::new(),
+    };
+    let u_arr = parse_custom_uniforms(uniforms)?;
+    let state_in = match state {
+        Some(s) if !s.is_none() => Some(extract_f32_array(s)?),
+        _ => None,
+    };
+    let pos = parse_positions(positions)?;
+    let wg = parse_custom_workgroups(workgroups)?;
+    let run_phase = parse_run_phase(phase)?;
+
+    let ops = standalone_ops()?;
+    let out = ops
+        .run_custom_wgsl_blocking(CustomWgslCall {
+            source,
+            entry_point,
+            data: &data_vec,
+            shape: &data_shape,
+            params: &param_vec,
+            uniforms: u_arr,
+            state: state_in.as_ref().map(|(_, v)| v.as_slice()),
+            positions: pos,
+            workgroups: wg,
+            pos_offset,
+            phase: run_phase,
+            step,
+            cold,
+        })
+        .map_err(to_py_err)?;
+
+    let out_arr = vec_to_numpy(py, &out.shape, out.data)?;
+    let state_arr = match (out.state, state_in) {
+        (Some(v), Some((st_shape, _))) => Some(vec_to_numpy(py, &st_shape, v)?),
+        _ => None,
+    };
+    Ok((out_arr, state_arr))
+}
+
 #[pymodule]
 fn melatonin_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HOOK_PROGRAM_WIRE_VERSION", HOOK_PROGRAM_WIRE_VERSION)?;
+    m.add("HOOK_FLAG_COLD", HOOK_FLAG_COLD)?;
+    m.add_function(wrap_pyfunction!(run_custom_wgsl, m)?)?;
     m.add_class::<PyModel>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyHookProgram>()?;

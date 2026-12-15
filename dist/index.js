@@ -7,6 +7,8 @@ import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamWeightsToBuilder, };
 /** Current supported `HookProgram` wire format version (matches `melatonin_core::HOOK_PROGRAM_WIRE_VERSION`). */
 export const HOOK_PROGRAM_WIRE_VERSION = 1;
+/** Bitmask flag in `HookContext::flags` indicating a cold sequence start (`pos_offset == 0 && phase == prefill`). */
+export const HOOK_FLAG_COLD = 1;
 let wasmInitialized = false;
 let defaultContext = null;
 /** Initialize the wasm module and request a WebGPU adapter & device. */
@@ -85,23 +87,38 @@ function toF32List(buffers) {
 export class HookProgram {
     entries = [];
     buffers = [];
+    _stateSlots = {};
     pushBuf(arr) {
         const idx = this.buffers.length;
         this.buffers.push(toF32(arr));
         return idx;
     }
+    /** Declare a persistent `StateBank` slot of `length` f32 elements that survives `session.reset()` (zeroed in place). */
+    declareState(slot, length) {
+        if (!Number.isInteger(length) || length < 1) {
+            throw new Error(`declared state slot '${slot}' length must be an integer >= 1`);
+        }
+        this._stateSlots[slot] = length;
+        return this;
+    }
+    get stateSlots() {
+        return { ...this._stateSlots };
+    }
     read(site, opts = {}) {
-        this.entries.push({
+        const entry = {
             op: "read",
             site,
             tag: opts.tag ?? null,
             positions: encodePos(opts.positions),
             phase: encodePhase(opts.phase),
-        });
+        };
+        if (opts.beforeWrites)
+            entry.before_writes = true;
+        this.entries.push(entry);
         return this;
     }
     readUnits(site, indices, opts = {}) {
-        this.entries.push({
+        const entry = {
             op: "read_units",
             site,
             tag: opts.tag ?? null,
@@ -109,17 +126,23 @@ export class HookProgram {
             unit_width: opts.unitWidth ?? 1,
             positions: encodePos(opts.positions),
             phase: encodePhase(opts.phase),
-        });
+        };
+        if (opts.beforeWrites)
+            entry.before_writes = true;
+        this.entries.push(entry);
         return this;
     }
     cache(site, slot, opts = {}) {
-        this.entries.push({
+        const entry = {
             op: "cache",
             site,
             slot,
             positions: encodePos(opts.positions),
             phase: encodePhase(opts.phase),
-        });
+        };
+        if (opts.beforeWrites)
+            entry.before_writes = true;
+        this.entries.push(entry);
         return this;
     }
     add(site, vector, opts = {}) {
@@ -214,7 +237,7 @@ export class HookProgram {
         return this;
     }
     customWgsl(site, source, opts = {}) {
-        this.entries.push({
+        const entry = {
             op: "custom_wgsl",
             site,
             source,
@@ -224,7 +247,14 @@ export class HookProgram {
             workgroups: encodeWorkgroups(opts.workgroups),
             positions: encodePos(opts.positions),
             phase: encodePhase(opts.phase),
-        });
+        };
+        if (opts.uniforms && opts.uniforms.length > 0) {
+            if (opts.uniforms.length > 8) {
+                throw new Error(`customWgsl uniforms accepts at most 8 u32 values, got ${opts.uniforms.length}`);
+            }
+            entry.uniforms = Array.from(opts.uniforms);
+        }
+        this.entries.push(entry);
         return this;
     }
     get numActions() {
@@ -232,11 +262,15 @@ export class HookProgram {
     }
     /** Serialize into the versioned hook-program wire format (`format: 1`) plus `Float32Array` payload buffers. */
     toWire() {
+        const envelope = {
+            format: HOOK_PROGRAM_WIRE_VERSION,
+        };
+        if (Object.keys(this._stateSlots).length > 0) {
+            envelope.state_slots = this._stateSlots;
+        }
+        envelope.actions = this.entries;
         return {
-            json: JSON.stringify({
-                format: HOOK_PROGRAM_WIRE_VERSION,
-                actions: this.entries,
-            }),
+            json: JSON.stringify(envelope),
             buffers: this.buffers.slice(),
         };
     }
@@ -250,6 +284,17 @@ export class HookProgram {
             throw new Error("invalid hook program wire JSON: 'actions' must be an array");
         }
         const prog = new HookProgram();
+        if (parsed.state_slots !== undefined) {
+            if (typeof parsed.state_slots !== "object" || parsed.state_slots === null || Array.isArray(parsed.state_slots)) {
+                throw new Error("invalid hook program wire JSON: 'state_slots' must be an object");
+            }
+            for (const [slot, len] of Object.entries(parsed.state_slots)) {
+                if (typeof len !== "number" || !Number.isInteger(len) || len < 1) {
+                    throw new Error(`invalid hook program wire JSON: state_slots['${slot}'] must be an integer >= 1`);
+                }
+                prog._stateSlots[slot] = len;
+            }
+        }
         for (const action of parsed.actions) {
             prog.entries.push(action);
         }
@@ -295,6 +340,9 @@ export class PreparedHookProgram {
     }
     setAllActive(active) {
         this._inner.set_all_active(active);
+    }
+    get stateSlots() {
+        return this._inner.state_slots();
     }
     free() {
         this._inner.free();
@@ -347,6 +395,12 @@ export class MelatoninSession {
     }
     reset() {
         this._inner.reset();
+    }
+    clearState() {
+        this._inner.clear_state();
+    }
+    declareState(slot, length) {
+        this._inner.declare_state(slot, length);
     }
     createStateZeros(slot, length) {
         this._inner.create_state_zeros(slot, length);

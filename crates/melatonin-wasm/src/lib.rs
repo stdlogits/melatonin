@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use js_sys::{Array, Float32Array, Object, Reflect, Uint32Array, Uint8Array};
+use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array, Uint32Array};
 use melatonin_core::{
-    decode_hook_program_wire, decode_raw_f16_packed, decode_raw_f32, GpuContext, HookProgram,
-    InMemorySafetensors, LoadedModel, Matrix, PreloadedWeightSource, PreparedHookProgram,
-    SaeWeights, SampleParams, Session, Tensor, WeightDtype, HOOK_PROGRAM_WIRE_VERSION,
+    GpuContext, HOOK_PROGRAM_WIRE_VERSION, HookProgram, InMemorySafetensors, LoadedModel, Matrix,
+    PreloadedWeightSource, PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor,
+    WeightDtype, decode_hook_program_wire, decode_raw_f16_packed, decode_raw_f32,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -24,7 +24,9 @@ fn parse_weight_dtype(s: Option<&str>) -> Result<WeightDtype, JsValue> {
     match s.unwrap_or("f16") {
         "f16" | "F16" => Ok(WeightDtype::F16),
         "f32" | "F32" => Ok(WeightDtype::F32),
-        other => Err(js_err(format!("unsupported weight_dtype '{other}' (expected 'f16' or 'f32')"))),
+        other => Err(js_err(format!(
+            "unsupported weight_dtype '{other}' (expected 'f16' or 'f32')"
+        ))),
     }
 }
 
@@ -76,7 +78,11 @@ impl WasmWeightBuilder {
         let dtype = parse_weight_dtype(weight_dtype.as_deref())?;
         let is_gpt2 = serde_json::from_str::<serde_json::Value>(&config_json)
             .ok()
-            .and_then(|v| v.get("model_type").and_then(|m| m.as_str()).map(|s| s == "gpt2"))
+            .and_then(|v| {
+                v.get("model_type")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s == "gpt2")
+            })
             .unwrap_or(false);
         let source = PreloadedWeightSource::new(config_json, dtype);
         Ok(Self {
@@ -113,8 +119,7 @@ impl WasmWeightBuilder {
                 WeightDtype::F16 => {
                     let packed =
                         decode_raw_f16_packed(name, dtype, rows, cols, raw).map_err(js_err)?;
-                    Matrix::from_f16_packed(&self.ctx, name, rows, cols, &packed)
-                        .map_err(js_err)?
+                    Matrix::from_f16_packed(&self.ctx, name, rows, cols, &packed).map_err(js_err)?
                 }
                 WeightDtype::F32 => {
                     let data = decode_raw_f32(name, dtype, raw).map_err(js_err)?;
@@ -190,6 +195,16 @@ impl WasmSession {
     pub fn reset(&mut self) {
         self.inner.reset(&self.ctx);
         self.gpu_cache.clear();
+    }
+
+    pub fn clear_state(&mut self) {
+        self.inner.clear_state();
+    }
+
+    pub fn declare_state(&mut self, slot: &str, length: usize) -> Result<(), JsValue> {
+        self.inner
+            .declare_state(&self.ctx, slot, length)
+            .map_err(js_err)
     }
 
     pub fn create_state_zeros(&mut self, slot: &str, length: usize) {
@@ -269,12 +284,7 @@ impl WasmPreparedHookProgram {
     }
 
     pub fn active(&self) -> Uint8Array {
-        let bytes: Vec<u8> = self
-            .inner
-            .active()
-            .iter()
-            .map(|&b| u8::from(b))
-            .collect();
+        let bytes: Vec<u8> = self.inner.active().iter().map(|&b| u8::from(b)).collect();
         Uint8Array::from(bytes.as_slice())
     }
 
@@ -291,6 +301,13 @@ impl WasmPreparedHookProgram {
 
     pub fn set_all_active(&mut self, active: bool) {
         self.inner.set_all_active(active);
+    }
+
+    pub fn state_slots(&self) -> Result<JsValue, JsValue> {
+        self.inner
+            .state_slots()
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_err)
     }
 }
 
@@ -424,8 +441,15 @@ impl WasmModel {
         self.model.reset_pool_peak();
     }
 
-    async fn build_forward_js(&self, out: melatonin_core::ForwardOutput) -> Result<JsValue, JsValue> {
-        let logits_vec = out.logits.to_vec_f32_async(&self.ctx).await.map_err(js_err)?;
+    async fn build_forward_js(
+        &self,
+        out: melatonin_core::ForwardOutput,
+    ) -> Result<JsValue, JsValue> {
+        let logits_vec = out
+            .logits
+            .to_vec_f32_async(&self.ctx)
+            .await
+            .map_err(js_err)?;
         let result = Object::new();
         let logits_arr = Float32Array::from(logits_vec.as_slice());
         let logits_shape = Array::new();
@@ -544,7 +568,12 @@ impl WasmModel {
     ) -> Result<JsValue, JsValue> {
         let (out, _uploads) = self
             .model
-            .forward_prepared_async(tokens, batch_size, Some(&mut session.inner), &prepared.inner)
+            .forward_prepared_async(
+                tokens,
+                batch_size,
+                Some(&mut session.inner),
+                &prepared.inner,
+            )
             .await
             .map_err(js_err)?;
         for (slot, tensor) in &out.gpu_cache {
@@ -568,12 +597,36 @@ impl WasmModel {
             .await
             .map_err(js_err)?;
         let obj = Object::new();
-        Reflect::set(&obj, &JsValue::from_str("nRows"), &JsValue::from_f64(res.n_rows as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("topK"), &JsValue::from_f64(res.top_k as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("topIds"), &Uint32Array::from(res.top_ids.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("topProbs"), &Float32Array::from(res.top_probs.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("probeProbs"), &Float32Array::from(res.probe_probs.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("logsumexp"), &Float32Array::from(res.logsumexp.as_slice()))?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("nRows"),
+            &JsValue::from_f64(res.n_rows as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topK"),
+            &JsValue::from_f64(res.top_k as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topIds"),
+            &Uint32Array::from(res.top_ids.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topProbs"),
+            &Float32Array::from(res.top_probs.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("probeProbs"),
+            &Float32Array::from(res.probe_probs.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("logsumexp"),
+            &Float32Array::from(res.logsumexp.as_slice()),
+        )?;
         Ok(obj.into())
     }
 
@@ -612,11 +665,31 @@ impl WasmModel {
             .await
             .map_err(js_err)?;
         let obj = Object::new();
-        Reflect::set(&obj, &JsValue::from_str("nRows"), &JsValue::from_f64(res.n_rows as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("topK"), &JsValue::from_f64(res.top_k as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("topIds"), &Uint32Array::from(res.top_ids.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("topScores"), &Float32Array::from(res.top_scores.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("probeScores"), &Float32Array::from(res.probe_scores.as_slice()))?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("nRows"),
+            &JsValue::from_f64(res.n_rows as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topK"),
+            &JsValue::from_f64(res.top_k as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topIds"),
+            &Uint32Array::from(res.top_ids.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topScores"),
+            &Float32Array::from(res.top_scores.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("probeScores"),
+            &Float32Array::from(res.probe_scores.as_slice()),
+        )?;
         Ok(obj.into())
     }
 
@@ -679,10 +752,26 @@ impl WasmModel {
             .await
             .map_err(js_err)?;
         let obj = Object::new();
-        Reflect::set(&obj, &JsValue::from_str("nRows"), &JsValue::from_f64(res.n_rows as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("topK"), &JsValue::from_f64(res.top_k as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("ids"), &Uint32Array::from(res.ids.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("acts"), &Float32Array::from(res.acts.as_slice()))?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("nRows"),
+            &JsValue::from_f64(res.n_rows as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topK"),
+            &JsValue::from_f64(res.top_k as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("ids"),
+            &Uint32Array::from(res.ids.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("acts"),
+            &Float32Array::from(res.acts.as_slice()),
+        )?;
         Ok(obj.into())
     }
 
@@ -715,14 +804,46 @@ impl WasmModel {
             .await
             .map_err(js_err)?;
         let obj = Object::new();
-        Reflect::set(&obj, &JsValue::from_str("nRows"), &JsValue::from_f64(res.n_rows as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("topK"), &JsValue::from_f64(res.top_k as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("posIds"), &Uint32Array::from(res.pos_ids.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("posScores"), &Float32Array::from(res.pos_scores.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("posRaw"), &Float32Array::from(res.pos_raw.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("negIds"), &Uint32Array::from(res.neg_ids.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("negScores"), &Float32Array::from(res.neg_scores.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("negRaw"), &Float32Array::from(res.neg_raw.as_slice()))?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("nRows"),
+            &JsValue::from_f64(res.n_rows as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topK"),
+            &JsValue::from_f64(res.top_k as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("posIds"),
+            &Uint32Array::from(res.pos_ids.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("posScores"),
+            &Float32Array::from(res.pos_scores.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("posRaw"),
+            &Float32Array::from(res.pos_raw.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("negIds"),
+            &Uint32Array::from(res.neg_ids.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("negScores"),
+            &Float32Array::from(res.neg_scores.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("negRaw"),
+            &Float32Array::from(res.neg_raw.as_slice()),
+        )?;
         Ok(obj.into())
     }
 
@@ -745,17 +866,29 @@ impl WasmModel {
             sh.push(&JsValue::from_f64(d as f64));
         }
         Reflect::set(&obj, &JsValue::from_str("shape"), &sh)?;
-        Reflect::set(&obj, &JsValue::from_str("data"), &Float32Array::from(data.as_slice()))?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("data"),
+            &Float32Array::from(data.as_slice()),
+        )?;
         Ok(obj.into())
     }
 
     pub async fn embed_rows(&self, token_ids: &[u32]) -> Result<Float32Array, JsValue> {
-        let data = self.model.embed_rows_async(token_ids).await.map_err(js_err)?;
+        let data = self
+            .model
+            .embed_rows_async(token_ids)
+            .await
+            .map_err(js_err)?;
         Ok(Float32Array::from(data.as_slice()))
     }
 
     pub async fn unembed_rows(&self, token_ids: &[u32]) -> Result<Float32Array, JsValue> {
-        let data = self.model.unembed_rows_async(token_ids).await.map_err(js_err)?;
+        let data = self
+            .model
+            .unembed_rows_async(token_ids)
+            .await
+            .map_err(js_err)?;
         Ok(Float32Array::from(data.as_slice()))
     }
 
@@ -770,33 +903,69 @@ impl WasmModel {
             .await
             .map_err(js_err)?;
         let obj = Object::new();
-        Reflect::set(&obj, &JsValue::from_str("dModel"), &JsValue::from_f64(w.d_model as f64))?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("dModel"),
+            &JsValue::from_f64(w.d_model as f64),
+        )?;
         match w.gate {
-            Some(g) => Reflect::set(&obj, &JsValue::from_str("gate"), &Float32Array::from(g.as_slice()))?,
+            Some(g) => Reflect::set(
+                &obj,
+                &JsValue::from_str("gate"),
+                &Float32Array::from(g.as_slice()),
+            )?,
             None => Reflect::set(&obj, &JsValue::from_str("gate"), &JsValue::NULL)?,
         };
-        Reflect::set(&obj, &JsValue::from_str("up"), &Float32Array::from(w.up.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("down"), &Float32Array::from(w.down.as_slice()))?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("up"),
+            &Float32Array::from(w.up.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("down"),
+            &Float32Array::from(w.down.as_slice()),
+        )?;
         Ok(obj.into())
     }
 
-    pub async fn head_weights(
-        &self,
-        layer: usize,
-        head_ids: &[u32],
-    ) -> Result<JsValue, JsValue> {
+    pub async fn head_weights(&self, layer: usize, head_ids: &[u32]) -> Result<JsValue, JsValue> {
         let w = self
             .model
             .head_weights_async(layer, head_ids)
             .await
             .map_err(js_err)?;
         let obj = Object::new();
-        Reflect::set(&obj, &JsValue::from_str("headDim"), &JsValue::from_f64(w.head_dim as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("dModel"), &JsValue::from_f64(w.d_model as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("q"), &Float32Array::from(w.q.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("k"), &Float32Array::from(w.k.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("v"), &Float32Array::from(w.v.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("o"), &Float32Array::from(w.o.as_slice()))?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("headDim"),
+            &JsValue::from_f64(w.head_dim as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("dModel"),
+            &JsValue::from_f64(w.d_model as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("q"),
+            &Float32Array::from(w.q.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("k"),
+            &Float32Array::from(w.k.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("v"),
+            &Float32Array::from(w.v.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("o"),
+            &Float32Array::from(w.o.as_slice()),
+        )?;
         Ok(obj.into())
     }
 
@@ -807,11 +976,31 @@ impl WasmModel {
         out: melatonin_core::ForwardOutput,
     ) -> Result<JsValue, JsValue> {
         let obj = Object::new();
-        Reflect::set(&obj, &JsValue::from_str("tokenId"), &JsValue::from_f64(sample.token_id as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("logprob"), &JsValue::from_f64(sample.logprob as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("entropy"), &JsValue::from_f64(sample.entropy as f64))?;
-        Reflect::set(&obj, &JsValue::from_str("topIds"), &Uint32Array::from(sample.top_ids.as_slice()))?;
-        Reflect::set(&obj, &JsValue::from_str("topProbs"), &Float32Array::from(sample.top_probs.as_slice()))?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("tokenId"),
+            &JsValue::from_f64(sample.token_id as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("logprob"),
+            &JsValue::from_f64(sample.logprob as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("entropy"),
+            &JsValue::from_f64(sample.entropy as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topIds"),
+            &Uint32Array::from(sample.top_ids.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topProbs"),
+            &Float32Array::from(sample.top_probs.as_slice()),
+        )?;
         let reads_obj = Object::new();
         for (name, r) in out.reads {
             let entry = Object::new();
@@ -819,7 +1008,11 @@ impl WasmModel {
             for &d in &r.shape {
                 shape.push(&JsValue::from_f64(d as f64));
             }
-            Reflect::set(&entry, &JsValue::from_str("data"), &Float32Array::from(r.data.as_slice()))?;
+            Reflect::set(
+                &entry,
+                &JsValue::from_str("data"),
+                &Float32Array::from(r.data.as_slice()),
+            )?;
             Reflect::set(&entry, &JsValue::from_str("shape"), &shape)?;
             Reflect::set(&reads_obj, &JsValue::from_str(&name), &entry)?;
         }
