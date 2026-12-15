@@ -31,7 +31,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - run: cargo fmt --all --check
       - run: PYO3_PYTHON="$(command -v python3)" cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test -p melatonin-core
+      # One test thread: each GPU test creates its own device, and lavapipe
+      # segfaults under concurrent device creation (a run on eff7a30 died with
+      # SIGSEGV mid-suite while its rerun passed).
+      - run: cargo test -p melatonin-core -- --test-threads=1
         env:
           WGPU_BACKEND: vulkan
       - run: cargo check -p melatonin-core --target wasm32-unknown-unknown
