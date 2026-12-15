@@ -1,6 +1,6 @@
 {
   "name": "@stdlogits/melatonin",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "WebGPU interpretability engine for open-weight language models",
   "license": "MIT",
   "private": true,
@@ -14,7 +14,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "dist/NOTICE"
   ],
   "scripts": {
     "build:ts": "tsc -p tsconfig.json",

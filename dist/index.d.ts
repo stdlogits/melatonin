@@ -6,6 +6,19 @@ import { HttpRangeWeightSource, InMemoryWeightSource, LoadProgress, WeightSource
 import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamMlcWeightsToBuilder, streamWeightsToBuilder, };
 export type { LoadProgress, WeightSource };
+/**
+ * Storage precision for 2-D model weight matrices (`Matrix` buffers).
+ *
+ * All activations, residuals, KV/recurrent caches, hooks, and matmul accumulators stay `f32`.
+ * - `"f16"` (browser safetensors default): packs all 2-D linear projections and token
+ *   embedding/unembedding matrices into IEEE `f16` (halving >99% of VRAM, unpacked to `f32`
+ *   inside kernels), while intentionally keeping 1-D parameters (norms, biases, DeltaNet
+ *   `A_log`/`dt_bias`), learned positional embeddings (`wpe.weight`), small `conv1d` weights,
+ *   per-layer scalars, and 3-D stacked MoE expert tensors in `f32`. On checkpoints originally
+ *   stored in `f32` (e.g. GPT-2), this produces an expected ~2–3e-4 relative logit delta vs `"f32"`.
+ * - `"f32"`: stores all weights in `f32` for exact fp32 parity.
+ * - `"q4f32"`: auto-selected for MLC `q4f32_1` checkpoints (4-bit matrices with `f32` scales and `f32` norms).
+ */
 export type WeightDtype = "f16" | "f32" | "q4f32";
 /** Current supported `HookProgram` wire format version (matches `melatonin_core::HOOK_PROGRAM_WIRE_VERSION`). */
 export declare const HOOK_PROGRAM_WIRE_VERSION = 1;
@@ -63,7 +76,14 @@ export interface ForwardOutput {
     reads: Record<string, TensorRead>;
 }
 export interface LoadModelOptions {
-    /** GPU weight storage precision (`"f16"` default for browsers; `"f32"` for exact parity). */
+    /**
+     * GPU weight storage precision for safetensors checkpoints (`"f16"` default for browsers; `"f32"` for exact fp32 parity).
+     *
+     * Under `"f16"`, 2-D linear projections and token embeddings/unembeddings are packed as IEEE `f16`
+     * (unpacked to `f32` inside kernels), while 1-D params (norms, biases, `A_log`, `dt_bias`),
+     * `wpe.weight`, `conv1d`, scalars, and 3-D MoE expert tensors intentionally stay `f32`.
+     * Ignored for MLC `q4f32_1` checkpoints, which always load as `"q4f32"`.
+     */
     weightDtype?: WeightDtype;
     /** Optional shared `MelatoninContext` from `initMelatonin()`. */
     context?: MelatoninContext;
