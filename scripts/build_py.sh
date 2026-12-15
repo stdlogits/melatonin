@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export CARGO_HOME="${CARGO_HOME:-$ROOT/.cargo-home}"
-export PYO3_PYTHON="${PYO3_PYTHON:-/Users/a9lim/.venv/bin/python}"
+export PYO3_PYTHON="${PYO3_PYTHON:-$(command -v python3)}"
 
 cargo build --release -p melatonin-py
 

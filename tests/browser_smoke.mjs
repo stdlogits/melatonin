@@ -49,7 +49,7 @@ function findChromiumExecutable() {
 }
 
 function getNativeReference() {
-  const py = "/Users/a9lim/.venv/bin/python";
+  const py = process.env.PYTHON ?? "python3";
   const script = `
 import json, pathlib, numpy as np, melatonin
 root = pathlib.Path(${JSON.stringify(ROOT)})

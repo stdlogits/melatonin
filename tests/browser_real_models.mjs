@@ -131,7 +131,7 @@ function findSnapshot(hfDir) {
  * for one model, writing binary Float32 arrays into a temporary in-memory map via a scratch dir.
  */
 function buildNativeAndHfRef(spec, snapPath, refDir) {
-  const py = "/Users/a9lim/.venv/bin/python";
+  const py = process.env.PYTHON ?? "python3";
   const script = `
 import json, pathlib, numpy as np, torch, melatonin
 from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3_5ForConditionalGeneration

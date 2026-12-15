@@ -194,7 +194,7 @@ function startStaticRangeServer(snapshots) {
 }
 
 function benchNativeModel(spec, snapPath, dtype = "f16") {
-  const py = "/Users/a9lim/.venv/bin/python";
+  const py = process.env.PYTHON ?? "python3";
   const script = `
 import json, resource, statistics, time, numpy as np, melatonin
 

@@ -125,10 +125,12 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
 
 When running inside a sandbox where `~/.cargo` or `~/.npm` is read-only, prefix cargo with `export CARGO_HOME=$PWD/.cargo-home` and npm with `export npm_config_cache=$PWD/.npm-cache`.
 
+The commands assume a Python environment with numpy, torch and transformers is active, so that `python3` and `pytest` resolve to it (on a9's machines that's `~/.venv`). The node tests and benchmarks spawn `python3` for native references; set `PYTHON` to use another interpreter. The live parity suite expects a `neuron-lens` checkout beside this one.
+
 ```bash
 # Rust checks (format, lint, GPU unit tests, browser wasm32 targets)
 cargo fmt --all -- --check
-PYO3_PYTHON=/Users/a9lim/.venv/bin/python cargo clippy --workspace --all-targets -- -D warnings
+PYO3_PYTHON="$(command -v python3)" cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p melatonin-core
 cargo check -p melatonin-core --target wasm32-unknown-unknown
 cargo check -p melatonin-wasm --target wasm32-unknown-unknown
@@ -141,11 +143,11 @@ cargo check -p melatonin-wasm --target wasm32-unknown-unknown
 ./scripts/check_wasm_dist.sh
 
 # Generate tiny random parity fixtures into fixtures/ (offline)
-HF_HUB_OFFLINE=1 /Users/a9lim/.venv/bin/python scripts/make_fixtures.py
+HF_HUB_OFFLINE=1 python scripts/make_fixtures.py
 
 # Run the full live HF + neuron-lens + C2 op parity suite (offline)
-HF_HUB_OFFLINE=1 PYTHONPATH=python:python/build:/Users/a9lim/Work/neuron-lens:tests \
-  /Users/a9lim/.venv/bin/pytest -v -s
+HF_HUB_OFFLINE=1 PYTHONPATH=python:python/build:../neuron-lens:tests \
+  pytest -v -s
 
 # Run the headless Chromium WebGPU browser smoke test (f32, packed f16, C2 ops, Tokenizer)
 node tests/browser_smoke.mjs
