@@ -5,6 +5,7 @@
 import initWasm, {
   WasmGpuContext,
   WasmLensMatrix,
+  WasmLensMatrixList,
   WasmModel,
   WasmPreparedHookProgram,
   WasmSae,
@@ -165,6 +166,67 @@ export interface LensReadResult {
   topProbs: Float32Array;
   probeProbs: Float32Array;
   logsumexp: Float32Array;
+}
+
+/**
+ * Exact full-vocabulary layer-aggregated top-`w` output from `lensReadLayers`, where
+ * `strength(v) = (1 / nLayers) * sum_{l=0..nLayers-1} p_l(v)`.
+ */
+export interface LensAggregateResult {
+  topW: number;
+  nLayers: number;
+  /** `[topW]` token IDs ranked by `strength(v)` descending (ties broken by lower token ID ascending). */
+  ids: Uint32Array;
+  /** `[topW]` exact `strength(ids[i]) = mean_l p_l(ids[i])` over the full vocabulary. */
+  strengths: Float32Array;
+  /** Flattened `[topW, nLayers]` exact per-layer probabilities `p_l(ids[i])` (row `i` is token `ids[i]`). */
+  perLayerProbs: Float32Array;
+}
+
+/**
+ * Result of a batched multi-layer R-lens or logit-lens read (`lensReadLayers`) executed in a
+ * single GPU submission and single readback.
+ */
+export interface MultiLayerLensReadResult {
+  nLayers: number;
+  topK: number;
+  /** Flattened `[nLayers, topK]` token IDs ranked by probability descending (ties: id ascending). */
+  topIds: Uint32Array;
+  /** Flattened `[nLayers, topK]` exact full-vocabulary softmax probabilities. */
+  topProbs: Float32Array;
+  /** Flattened `[nLayers, probeTokenIds.length]` exact probabilities for requested probe token IDs. */
+  probeProbs: Float32Array;
+  /** `[nLayers]` exact full-vocabulary `logsumexp` per layer. */
+  logsumexp: Float32Array;
+  /** Exact full-vocabulary fused aggregate when `aggregateTopW > 0`, else `null`. */
+  aggregate: LensAggregateResult | null;
+}
+
+export interface LensReadLayersOptions {
+  /** Number of layer rows in `vectors` (`[nLayers, hidden_size]`). Defaults to `vectors.length / hidden_size`. */
+  nLayers?: number;
+  /**
+   * Resident GPU lens projection matrices `J_l` (`x_l = h_l @ J_l^T`, row-major `[d_model, d_model]`):
+   * - omit for logit lens (identity for all rows);
+   * - pass a single stacked `MelatoninLensMatrix` (indexed by `lensLayers ?? [0..nLayers-1]`);
+   * - or pass an array of `nLayers` per-layer `MelatoninLensMatrix` handles (`null`/`undefined` entries use identity).
+   */
+  lensMatrices?: MelatoninLensMatrix | ReadonlyArray<MelatoninLensMatrix | null | undefined>;
+  /**
+   * Optional per-row layer index within each `MelatoninLensMatrix`.
+   * For a single stacked handle defaults to `[0, 1, ..., nLayers - 1]`; for a per-layer array defaults to `0` for each handle.
+   */
+  lensLayers?: number[] | Uint32Array;
+  /** Per-layer top-k tokens (`1..=256`, default `10`). */
+  topK?: number;
+  /** Exact probe token IDs evaluated at every layer. */
+  probeTokenIds?: number[] | Uint32Array;
+  /**
+   * When set (`1..=256`), fuses the exact full-vocabulary aggregate `strength(v) = mean_l p_l(v)`
+   * and gathers `[topW, nLayers]` per-layer probabilities for every winning token in the same
+   * GPU submission and readback.
+   */
+  aggregateTopW?: number;
 }
 
 export interface FootprintReadResult {
@@ -1539,6 +1601,72 @@ export class MelatoninModel {
       topK,
       probes,
     )) as LensReadResult;
+  }
+
+  /**
+   * Batched multi-layer GPU R-lens / logit-lens read over `[nLayers, d_model]` rows and per-layer
+   * resident lens matrices in a single GPU submission and single readback.
+   *
+   * Per-layer semantics match `lensRead` (`p_l = softmax(softcap(W_U · final_norm(h_l @ J_l^T)))`).
+   * When `aggregateTopW` is set (`1..=256`), also computes the exact full-vocabulary top-`w` of
+   * `strength(v) = mean_l p_l(v)` and each winning token's `[w, nLayers]` per-layer probabilities
+   * without a second pass.
+   */
+  async lensReadLayers(
+    vectors: Float32Array | number[],
+    opts: LensReadLayersOptions = {},
+  ): Promise<MultiLayerLensReadResult> {
+    const vecArr = toF32(vectors);
+    const nLayers = opts.nLayers ?? Math.floor(vecArr.length / this.info.hidden_size);
+    const probes = opts.probeTokenIds
+      ? opts.probeTokenIds instanceof Uint32Array
+        ? opts.probeTokenIds
+        : Uint32Array.from(opts.probeTokenIds)
+      : new Uint32Array(0);
+    const topK = opts.topK ?? 10;
+    const aggW = opts.aggregateTopW && opts.aggregateTopW > 0 ? opts.aggregateTopW : undefined;
+
+    let matList: WasmLensMatrixList | undefined;
+    if (opts.lensMatrices !== undefined) {
+      matList = new WasmLensMatrixList();
+      try {
+        if (opts.lensMatrices instanceof MelatoninLensMatrix) {
+          for (let l = 0; l < nLayers; l++) {
+            const idx = opts.lensLayers ? opts.lensLayers[l] : l;
+            matList.push(opts.lensMatrices._inner, idx);
+          }
+        } else {
+          if (opts.lensMatrices.length !== nLayers) {
+            throw new Error(
+              `lensReadLayers lensMatrices length (${opts.lensMatrices.length}) != nLayers (${nLayers})`,
+            );
+          }
+          for (let l = 0; l < nLayers; l++) {
+            const entry = opts.lensMatrices[l];
+            if (entry === null || entry === undefined) {
+              matList.push_identity();
+            } else {
+              const idx = opts.lensLayers ? opts.lensLayers[l] : 0;
+              matList.push(entry._inner, idx);
+            }
+          }
+        }
+      } catch (e) {
+        matList.free();
+        throw e;
+      }
+    }
+
+    return wrapGpuCall(this.ctx, async () => {
+      return (await this.inner.lens_read_layers(
+        vecArr,
+        nLayers,
+        matList,
+        topK,
+        probes,
+        aggW,
+      )) as MultiLayerLensReadResult;
+    });
   }
 
   async sLensFootprint(

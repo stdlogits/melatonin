@@ -30,8 +30,9 @@ pub use model::{
 pub use ops::Ops;
 pub use ops::hook_ops::{CustomWgslCall, CustomWgslOutput};
 pub use ops::interp::{
-    FootprintReadResult, LensReadResult, LogitPenalties, SaeTopKResult, SaeWeights, SampleParams,
-    SampleResult, TopKLogitsOptions, TopKLogitsResult, TopUnitsResult,
+    FootprintReadResult, LensAggregateResult, LensReadResult, LogitPenalties,
+    MultiLayerLensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
+    TopKLogitsOptions, TopKLogitsResult, TopUnitsResult,
 };
 pub use ops::profiler::OpTimingEntry;
 pub use site::{SiteDescriptor, SiteId, SiteKind};

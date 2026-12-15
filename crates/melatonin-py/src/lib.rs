@@ -1252,6 +1252,135 @@ impl PyModel {
         Ok(dict)
     }
 
+    /// Multi-layer GPU R-lens / logit-lens read over `[L, d_model]` rows and per-layer resident
+    /// lens matrices in a single GPU submission and single readback, with optional exact
+    /// full-vocabulary aggregate `strength(v) = mean_l p_l(v)`.
+    #[pyo3(signature = (vectors, lens_matrices=None, lens_layers=None, top_k=10, probe_token_ids=None, aggregate_top_w=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn lens_read_layers<'py>(
+        &self,
+        py: Python<'py>,
+        vectors: &Bound<'py, PyAny>,
+        lens_matrices: Option<&Bound<'py, PyAny>>,
+        lens_layers: Option<Vec<usize>>,
+        top_k: usize,
+        probe_token_ids: Option<Vec<u32>>,
+        aggregate_top_w: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (v_shape, v_data) = extract_f32_array(vectors)?;
+        let d = self.inner.info().hidden_size;
+        let n_layers = match v_shape.as_slice() {
+            [dim] if *dim == d => 1,
+            [l, dim] if *dim == d => *l,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "vectors must have shape [d] or [L, d] with d={d}, got {v_shape:?}"
+                )));
+            }
+        };
+        let probes = probe_token_ids.unwrap_or_default();
+
+        // Collect owned Matrix clones (cheap Arc clones) so we can pass `&[Option<&Matrix>]`.
+        let mut owned: Vec<Option<melatonin_core::Matrix>> = Vec::new();
+        if let Some(m) = lens_matrices
+            && !m.is_none()
+        {
+            if let Ok(resident) = m.extract::<PyRef<'_, PyLensMatrix>>() {
+                if let Some(ref ll) = lens_layers {
+                    if ll.len() != n_layers {
+                        return Err(PyValueError::new_err(format!(
+                            "lens_layers len {} != n_layers {n_layers}",
+                            ll.len()
+                        )));
+                    }
+                    for &idx in ll {
+                        owned.push(Some(resident.inner.layer(idx).map_err(to_py_err)?.clone()));
+                    }
+                } else {
+                    for l in 0..n_layers {
+                        owned.push(Some(resident.inner.layer(l).map_err(to_py_err)?.clone()));
+                    }
+                }
+            } else if let Ok(seq) = m.extract::<Vec<Option<PyRef<'_, PyLensMatrix>>>>() {
+                if seq.len() != n_layers {
+                    return Err(PyValueError::new_err(format!(
+                        "lens_matrices list len {} != n_layers {n_layers}",
+                        seq.len()
+                    )));
+                }
+                if let Some(ref ll) = lens_layers
+                    && ll.len() != n_layers
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "lens_layers len {} != n_layers {n_layers}",
+                        ll.len()
+                    )));
+                }
+                for (l, item) in seq.iter().enumerate() {
+                    match item {
+                        Some(resident) => {
+                            let idx = lens_layers.as_ref().map_or(0, |ll| ll[l]);
+                            owned.push(Some(resident.inner.layer(idx).map_err(to_py_err)?.clone()));
+                        }
+                        None => owned.push(None),
+                    }
+                }
+            } else {
+                // Accept a stacked [L, d, d] numpy array directly
+                let (m_shape, m_data) = extract_f32_array(m)?;
+                if m_shape.as_slice() != [n_layers, d, d] {
+                    return Err(PyValueError::new_err(format!(
+                        "lens_matrices array must have shape [{n_layers}, {d}, {d}], got {m_shape:?}"
+                    )));
+                }
+                let stacked = self.inner.create_lens_matrix(&m_data).map_err(to_py_err)?;
+                for l in 0..n_layers {
+                    owned.push(Some(stacked.layer(l).map_err(to_py_err)?.clone()));
+                }
+            }
+        }
+        let refs: Vec<Option<&melatonin_core::Matrix>> =
+            owned.iter().map(|m| m.as_ref()).collect();
+        let res = self
+            .inner
+            .lens_read_layers_blocking(&v_data, n_layers, &refs, top_k, &probes, aggregate_top_w)
+            .map_err(to_py_err)?;
+
+        let dict = PyDict::new(py);
+        dict.set_item(
+            "top_ids",
+            vec_u32_to_numpy(py, &[res.n_layers, res.top_k], res.top_ids)?,
+        )?;
+        dict.set_item(
+            "top_probs",
+            vec_to_numpy(py, &[res.n_layers, res.top_k], res.top_probs)?,
+        )?;
+        dict.set_item(
+            "probe_probs",
+            vec_to_numpy(py, &[res.n_layers, probes.len()], res.probe_probs)?,
+        )?;
+        dict.set_item(
+            "logsumexp",
+            vec_to_numpy(py, &[res.n_layers], res.logsumexp)?,
+        )?;
+        if let Some(agg) = res.aggregate {
+            let agg_dict = PyDict::new(py);
+            agg_dict.set_item("ids", vec_u32_to_numpy(py, &[agg.top_w], agg.ids)?)?;
+            agg_dict.set_item(
+                "strengths",
+                vec_to_numpy(py, &[agg.top_w], agg.strengths)?,
+            )?;
+            agg_dict.set_item(
+                "per_layer_probs",
+                vec_to_numpy(py, &[agg.top_w, agg.n_layers], agg.per_layer_probs)?,
+            )?;
+            dict.set_item("aggregate", agg_dict)?;
+        } else {
+            dict.set_item("aggregate", py.None())?;
+        }
+        Ok(dict)
+    }
+
     #[pyo3(signature = (vectors, mean_e, k_matrix=None, neutral_mean=None, cov_e=None, var_u=None, mask_ids=None, top_k=10, probe_token_ids=None, k_layer=0))]
     #[allow(clippy::too_many_arguments)]
     fn s_lens_footprint<'py>(

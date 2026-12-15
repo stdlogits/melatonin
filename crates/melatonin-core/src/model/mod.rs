@@ -18,8 +18,8 @@ use crate::hooks::{
 };
 use crate::ops::Ops;
 use crate::ops::interp::{
-    FootprintReadResult, LensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
-    TopKLogitsOptions, TopKLogitsResult, TopUnitsResult,
+    FootprintReadResult, LensReadResult, MultiLayerLensReadResult, SaeTopKResult, SaeWeights,
+    SampleParams, SampleResult, TopKLogitsOptions, TopKLogitsResult, TopUnitsResult,
 };
 use crate::site::SiteDescriptor;
 #[cfg(not(target_arch = "wasm32"))]
@@ -777,6 +777,94 @@ impl LoadedModel {
             lens_matrix,
             top_k,
             probe_token_ids,
+        ))
+    }
+
+    /// Multi-layer GPU R-lens / logit-lens read over `vectors [n_layers, d_model]` and per-layer
+    /// resident lens matrices `lens_matrices` (empty slice => logit lens / identity for every row),
+    /// executed in a single `CommandEncoder`, single `queue.submit`, and single `StagingArena`
+    /// readback.
+    ///
+    /// For each layer `l in 0..n_layers`, semantics match `lens_read`:
+    /// `p_l = softmax(softcap(W_U · final_norm(h_l @ J_l^T)))`.
+    /// When `aggregate_top_w` is `Some(w)` (`1..=256`), also computes the exact full-vocabulary
+    /// top-`w` of `strength(v) = mean_l p_l(v)` (ties broken by lower token ID ascending) and
+    /// each winning token's `[w, n_layers]` per-layer probabilities `p_l(v)`.
+    pub async fn lens_read_layers_async(
+        &self,
+        vectors: &[f32],
+        n_layers: usize,
+        lens_matrices: &[Option<&Matrix>],
+        top_k: usize,
+        probe_token_ids: &[u32],
+        aggregate_top_w: Option<usize>,
+    ) -> Result<MultiLayerLensReadResult> {
+        self.ctx().check_not_lost()?;
+        let d = self.info().hidden_size;
+        if n_layers == 0 {
+            return Err(MelatoninError::ShapeMismatch(
+                "lens_read_layers requires n_layers >= 1".into(),
+            ));
+        }
+        if vectors.len() != n_layers * d {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "lens_read_layers vectors len {} != n_layers ({n_layers}) * d_model ({d})",
+                vectors.len()
+            )));
+        }
+        if !lens_matrices.is_empty() && lens_matrices.len() != n_layers {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "lens_read_layers lens_matrices len {} != n_layers ({n_layers})",
+                lens_matrices.len()
+            )));
+        }
+        let vec_t = Tensor::from_f32_slice(
+            self.ctx(),
+            "lens-layers-vecs",
+            vec![n_layers, d],
+            vectors,
+        )?;
+        let ops = self.ops();
+        let mut uniforms = ops.new_uniform_arena();
+        let mut encoder = ops
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lens-read-layers"),
+            });
+        let mapped = ops.lens_project_layers(&mut encoder, &mut uniforms, &vec_t, lens_matrices)?;
+        let normed = self.apply_final_norm(&mut encoder, &mut uniforms, &mapped)?;
+        drop(mapped);
+        ops.finish_vocab_lens_read_layers_async(
+            encoder,
+            uniforms,
+            &normed,
+            self.lm_head(),
+            self.final_logit_softcapping(),
+            top_k,
+            probe_token_ids,
+            aggregate_top_w,
+        )
+        .await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lens_read_layers_blocking(
+        &self,
+        vectors: &[f32],
+        n_layers: usize,
+        lens_matrices: &[Option<&Matrix>],
+        top_k: usize,
+        probe_token_ids: &[u32],
+        aggregate_top_w: Option<usize>,
+    ) -> Result<MultiLayerLensReadResult> {
+        pollster::block_on(self.lens_read_layers_async(
+            vectors,
+            n_layers,
+            lens_matrices,
+            top_k,
+            probe_token_ids,
+            aggregate_top_w,
         ))
     }
 

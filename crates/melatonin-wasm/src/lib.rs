@@ -791,6 +791,38 @@ impl WasmLensMatrix {
     }
 }
 
+/// Ordered list of optional per-layer GPU-resident lens matrices passed to `lens_read_layers`.
+#[wasm_bindgen]
+pub struct WasmLensMatrixList {
+    entries: Vec<Option<melatonin_core::Matrix>>,
+}
+
+#[wasm_bindgen]
+impl WasmLensMatrixList {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, matrix: &WasmLensMatrix, layer: usize) -> Result<(), JsValue> {
+        let mat = matrix.inner.layer(layer).map_err(js_err)?;
+        self.entries.push(Some(mat.clone()));
+        Ok(())
+    }
+
+    pub fn push_identity(&mut self) {
+        self.entries.push(None);
+    }
+}
+
+impl Default for WasmLensMatrixList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// GPU-resident Sparse Autoencoder weights (ReLU or JumpReLU).
 #[wasm_bindgen]
 pub struct WasmSae {
@@ -1149,6 +1181,100 @@ impl WasmModel {
             .await
             .map_err(js_err)?;
         Self::build_lens_read_js(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lens_read_layers(
+        &self,
+        vectors: &[f32],
+        n_layers: usize,
+        lens_matrices: Option<WasmLensMatrixList>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+        aggregate_top_w: Option<usize>,
+    ) -> Result<JsValue, JsValue> {
+        let refs: Vec<Option<&melatonin_core::Matrix>> = match &lens_matrices {
+            Some(list) => list.entries.iter().map(|m| m.as_ref()).collect(),
+            None => Vec::new(),
+        };
+        let res = self
+            .model
+            .lens_read_layers_async(
+                vectors,
+                n_layers,
+                &refs,
+                top_k,
+                probe_token_ids,
+                aggregate_top_w,
+            )
+            .await
+            .map_err(core_err)?;
+        let obj = Object::new();
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("nLayers"),
+            &JsValue::from_f64(res.n_layers as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topK"),
+            &JsValue::from_f64(res.top_k as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topIds"),
+            &Uint32Array::from(res.top_ids.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topProbs"),
+            &Float32Array::from(res.top_probs.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("probeProbs"),
+            &Float32Array::from(res.probe_probs.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("logsumexp"),
+            &Float32Array::from(res.logsumexp.as_slice()),
+        )?;
+        match res.aggregate {
+            Some(agg) => {
+                let agg_obj = Object::new();
+                Reflect::set(
+                    &agg_obj,
+                    &JsValue::from_str("topW"),
+                    &JsValue::from_f64(agg.top_w as f64),
+                )?;
+                Reflect::set(
+                    &agg_obj,
+                    &JsValue::from_str("nLayers"),
+                    &JsValue::from_f64(agg.n_layers as f64),
+                )?;
+                Reflect::set(
+                    &agg_obj,
+                    &JsValue::from_str("ids"),
+                    &Uint32Array::from(agg.ids.as_slice()),
+                )?;
+                Reflect::set(
+                    &agg_obj,
+                    &JsValue::from_str("strengths"),
+                    &Float32Array::from(agg.strengths.as_slice()),
+                )?;
+                Reflect::set(
+                    &agg_obj,
+                    &JsValue::from_str("perLayerProbs"),
+                    &Float32Array::from(agg.per_layer_probs.as_slice()),
+                )?;
+                Reflect::set(&obj, &JsValue::from_str("aggregate"), &agg_obj)?;
+            }
+            None => {
+                Reflect::set(&obj, &JsValue::from_str("aggregate"), &JsValue::NULL)?;
+            }
+        }
+        Ok(obj.into())
     }
 
     fn build_footprint_js(res: melatonin_core::FootprintReadResult) -> Result<JsValue, JsValue> {

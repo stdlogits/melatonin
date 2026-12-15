@@ -425,7 +425,7 @@ fn test_c2_prepared_hook_zero_uploads_and_exact_parity() {
 
 #[test]
 fn test_c2_sharded_vocab_lens_and_matrix_gather() {
-    use melatonin_core::tensor::{MatrixChunk, WeightDtype};
+    use melatonin_core::tensor::MatrixChunk;
     use std::sync::Arc;
 
     let ctx = GpuContext::new_blocking().expect("GPU context");
@@ -441,7 +441,7 @@ fn test_c2_sharded_vocab_lens_and_matrix_gather() {
     let sharded = Matrix {
         rows: v,
         cols: d,
-        dtype: WeightDtype::F32,
+        dtype: melatonin_core::WeightDtype::F32,
         chunks: vec![
             MatrixChunk {
                 buffer: Arc::clone(&c0.chunks[0].buffer),
@@ -3032,4 +3032,249 @@ fn test_v05_packed_staging_contiguous_reads_and_host_forward() {
     assert_eq!(r_idx.shape, vec![1, 2, dim]);
     assert_eq!(&r_idx.data[0..dim], &data[dim..2 * dim]);
     assert_eq!(&r_idx.data[dim..2 * dim], &data[6 * dim..7 * dim]);
+}
+
+#[test]
+fn test_v05_multi_layer_lens_read_and_fused_aggregate() {
+    let ctx = GpuContext::new_blocking().expect("gpu context");
+    let ops = Ops::new(ctx.clone());
+
+    // Multi-chunk lm_head (split explicitly into 2 chunks) to exercise sharded vocab + softcap
+    let (n_layers, d, v) = (6usize, 64usize, 5120usize);
+    let mut seed: u64 = 0x1337_beef_4242_9999;
+    let mut next_f32 = || -> f32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+        (u - 0.5) * 2.0
+    };
+
+    let mut w_data = vec![0.0f32; v * d];
+    for x in &mut w_data {
+        *x = next_f32() * 0.25;
+    }
+    let chunk0_rows = 3072usize;
+    let chunk1_rows = v - chunk0_rows;
+    let buf0 = std::sync::Arc::new(ctx.create_storage_buffer_init(
+        "lm-chunk0",
+        bytemuck::cast_slice(&w_data[..chunk0_rows * d]),
+    ));
+    let buf1 = std::sync::Arc::new(ctx.create_storage_buffer_init(
+        "lm-chunk1",
+        bytemuck::cast_slice(&w_data[chunk0_rows * d..]),
+    ));
+    let lm_head = Matrix {
+        rows: v,
+        cols: d,
+        dtype: melatonin_core::WeightDtype::F32,
+        chunks: vec![
+            melatonin_core::tensor::MatrixChunk {
+                buffer: buf0,
+                scales: None,
+                row_start: 0,
+                rows: chunk0_rows,
+                cols: d,
+            },
+            melatonin_core::tensor::MatrixChunk {
+                buffer: buf1,
+                scales: None,
+                row_start: chunk0_rows,
+                rows: chunk1_rows,
+                cols: d,
+            },
+        ],
+    };
+
+    let vecs: Vec<f32> = (0..(n_layers * d)).map(|_| next_f32()).collect();
+    // Mix custom J_l matrices and an identity (None) slot
+    let mut j_raws: Vec<Option<Vec<f32>>> = Vec::with_capacity(n_layers);
+    let mut j_mats: Vec<Option<Matrix>> = Vec::with_capacity(n_layers);
+    for l in 0..n_layers {
+        if l == 2 {
+            j_raws.push(None);
+            j_mats.push(None);
+        } else {
+            let m: Vec<f32> = (0..(d * d)).map(|_| next_f32() * 0.2).collect();
+            let mat = Matrix::from_f32(&ctx, &format!("j-{l}"), d, d, &m).unwrap();
+            j_raws.push(Some(m));
+            j_mats.push(Some(mat));
+        }
+    }
+
+    let softcap = Some(30.0f32);
+    let probes = vec![0u32, 17, 3071, 3072, 4999, 5119];
+    let top_k = 16usize;
+    let agg_w = 24usize;
+
+    // Run single-submission multi-layer lens read + fused aggregate
+    let vec_t = Tensor::from_f32_slice(&ctx, "ll-vecs", vec![n_layers, d], &vecs).unwrap();
+    let mat_refs: Vec<Option<&Matrix>> = j_mats.iter().map(|m| m.as_ref()).collect();
+    let mut uniforms = ops.new_uniform_arena();
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-ll"),
+        });
+    let mapped = ops
+        .lens_project_layers(&mut encoder, &mut uniforms, &vec_t, &mat_refs)
+        .unwrap();
+    let res = pollster::block_on(ops.finish_vocab_lens_read_layers_async(
+        encoder,
+        uniforms,
+        &mapped,
+        &lm_head,
+        softcap,
+        top_k,
+        &probes,
+        Some(agg_w),
+    ))
+    .unwrap();
+
+    // Host f64 reference over full [n_layers, V]
+    let mut host_probs = vec![vec![0.0f64; v]; n_layers];
+    let mut host_lse = vec![0.0f64; n_layers];
+    for l in 0..n_layers {
+        let h = &vecs[l * d..(l + 1) * d];
+        let mut x = vec![0.0f64; d];
+        if let Some(ref j) = j_raws[l] {
+            for r in 0..d {
+                let mut s = 0.0f64;
+                for c in 0..d {
+                    s += (h[c] as f64) * (j[r * d + c] as f64);
+                }
+                x[r] = s;
+            }
+        } else {
+            for c in 0..d {
+                x[c] = h[c] as f64;
+            }
+        }
+        let mut logits = vec![0.0f64; v];
+        let mut max_z = f64::NEG_INFINITY;
+        for tok in 0..v {
+            let mut dot = 0.0f64;
+            for c in 0..d {
+                dot += x[c] * (w_data[tok * d + c] as f64);
+            }
+            let z = if let Some(cap) = softcap {
+                (cap as f64) * (dot / (cap as f64)).tanh()
+            } else {
+                dot
+            };
+            logits[tok] = z;
+            if z > max_z {
+                max_z = z;
+            }
+        }
+        let sum_e: f64 = logits.iter().map(|&z| (z - max_z).exp()).sum();
+        let lse = max_z + sum_e.ln();
+        host_lse[l] = lse;
+        for tok in 0..v {
+            host_probs[l][tok] = (logits[tok] - lse).exp();
+        }
+
+        // Check per-layer lse, top-k, and probes
+        assert!(
+            (res.logsumexp[l] as f64 - lse).abs() < 1e-4,
+            "layer {l} lse diff: got {} ref {lse}",
+            res.logsumexp[l]
+        );
+        let mut order: Vec<usize> = (0..v).collect();
+        order.sort_by(|&a, &b| {
+            host_probs[l][b]
+                .total_cmp(&host_probs[l][a])
+                .then_with(|| a.cmp(&b))
+        });
+        for r in 0..top_k {
+            assert_eq!(res.top_ids[l * top_k + r] as usize, order[r]);
+            assert!(
+                (res.top_probs[l * top_k + r] as f64 - host_probs[l][order[r]]).abs() < 1e-6,
+                "layer {l} rank {r} prob mismatch"
+            );
+        }
+        for (pi, &pid) in probes.iter().enumerate() {
+            assert!(
+                (res.probe_probs[l * probes.len() + pi] as f64 - host_probs[l][pid as usize]).abs()
+                    < 1e-6,
+                "layer {l} probe {pid} mismatch"
+            );
+        }
+    }
+
+    // Check fused full-vocabulary aggregate against host f64 mean_l p_l(v)
+    let agg = res.aggregate.expect("aggregate must be present");
+    assert_eq!(agg.top_w, agg_w);
+    assert_eq!(agg.n_layers, n_layers);
+    let mut host_str: Vec<(f64, usize)> = (0..v)
+        .map(|tok| {
+            let s: f64 = (0..n_layers).map(|l| host_probs[l][tok]).sum::<f64>() / (n_layers as f64);
+            (s, tok)
+        })
+        .collect();
+    host_str.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for r in 0..agg_w {
+        let (ref_s, ref_id) = host_str[r];
+        assert_eq!(
+            agg.ids[r] as usize, ref_id,
+            "aggregate rank {r} id mismatch"
+        );
+        assert!(
+            (agg.strengths[r] as f64 - ref_s).abs() < 1e-6,
+            "aggregate rank {r} strength mismatch: got {} ref {ref_s}",
+            agg.strengths[r]
+        );
+        for l in 0..n_layers {
+            assert!(
+                (agg.per_layer_probs[r * n_layers + l] as f64 - host_probs[l][ref_id]).abs() < 1e-6,
+                "aggregate rank {r} layer {l} prob mismatch"
+            );
+        }
+    }
+
+    // Also verify a token outside every layer's top-1 still wins the full-vocab aggregate!
+    // Construct 4 layers where token 100 is rank #2 (p ~ 0.35) in every layer, while each layer
+    // has a different rank #1 token (tokens 1, 2, 3, 4 with p ~ 0.45 in 1 layer and ~0 elsewhere).
+    // Then mean_l p_l(100) ~ 0.35 beats mean_l p_l(1..4) ~ 0.1125 even though top_k = 1 never saw 100!
+    let (fl_l, fl_d, fl_v) = (4usize, 8usize, 256usize);
+    let mut fl_w = vec![0.0f32; fl_v * fl_d];
+    for l in 0..fl_l {
+        // Token (l + 1) aligns with basis vector l (weight 10.0)
+        fl_w[(l + 1) * fl_d + l] = 10.0;
+    }
+    // Token 100 aligns with basis vector 4 (weight 9.5 -> rank #2 in every layer)
+    fl_w[100 * fl_d + 4] = 9.5;
+    let fl_lm = Matrix::from_f32(&ctx, "fl-lm", fl_v, fl_d, &fl_w).unwrap();
+    let mut fl_vecs = vec![0.0f32; fl_l * fl_d];
+    for l in 0..fl_l {
+        fl_vecs[l * fl_d + l] = 1.0;
+        fl_vecs[l * fl_d + 4] = 1.0;
+    }
+    let fl_vt = Tensor::from_f32_slice(&ctx, "fl-vecs", vec![fl_l, fl_d], &fl_vecs).unwrap();
+    let fl_u = ops.new_uniform_arena();
+    let fl_enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("fl-agg"),
+        });
+    let fl_res = pollster::block_on(ops.finish_vocab_lens_read_layers_async(
+        fl_enc,
+        fl_u,
+        &fl_vt,
+        &fl_lm,
+        None,
+        1, // per-layer top_k = 1 NEVER sees token 100!
+        &[],
+        Some(5),
+    ))
+    .unwrap();
+    for l in 0..fl_l {
+        assert_eq!(fl_res.top_ids[l], (l + 1) as u32);
+    }
+    let fl_agg = fl_res.aggregate.expect("fl aggregate");
+    assert_eq!(
+        fl_agg.ids[0], 100,
+        "token 100 must win full-vocab aggregate even when absent from every layer's top-1"
+    );
+    assert!(fl_agg.strengths[0] > fl_agg.strengths[1]);
 }

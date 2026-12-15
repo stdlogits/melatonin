@@ -12,13 +12,15 @@ use crate::device::{GpuContext, UniformArena};
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders_c::{
-    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, LOGITS_RADIX_HIST_WGSL, LOGITS_SPARSE_ADJUST_WGSL,
-    LOGITS_THRESHOLD_GATHER_WGSL, LOGITS_TIE_BLOCK_COUNT_WGSL, MATRIX_GATHER_COLS_Q4F32_WGSL,
-    MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_Q4F32_WGSL, MATRIX_GATHER_ROWS_WGSL, SAE_ACT_WGSL,
-    TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
+    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, LENS_AGG_BLOCK_TOPK_WGSL, LENS_AGG_GATHER_PROBS_WGSL,
+    LENS_MATVEC_ROW_WGSL, LENS_MERGE_TOPK_WGSL, LENS_ROW_LSE_WGSL, LOGITS_RADIX_HIST_WGSL,
+    LOGITS_SPARSE_ADJUST_WGSL, LOGITS_THRESHOLD_GATHER_WGSL, LOGITS_TIE_BLOCK_COUNT_WGSL,
+    MATRIX_GATHER_COLS_Q4F32_WGSL, MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_Q4F32_WGSL,
+    MATRIX_GATHER_ROWS_WGSL, SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL,
+    VOCAB_GATHER_COLS_WGSL,
 };
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
-use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
+use crate::tensor::{DType, Matrix, StagingArena, Tensor, WeightDtype};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -31,6 +33,71 @@ struct VocabBlockUniforms {
     col_offset: u32,
     inv_temp: f32,
     grid_x: u32,
+    blk_offset: u32,
+    total_blocks: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LensMatvecRowUniforms {
+    row_idx: u32,
+    n_chunk: u32,
+    dim: u32,
+    col_offset: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LensRowLseUniforms {
+    n_rows: u32,
+    total_blocks: u32,
+    grid_x: u32,
+    _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LensMergeTopkUniforms {
+    n_rows: u32,
+    n_candidates: u32,
+    k_out: u32,
+    apply_softmax: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LensAggBlockUniforms {
+    n_layers: u32,
+    cols: u32,
+    w: u32,
+    n_blocks: u32,
+    block_cols: u32,
+    col_offset: u32,
+    blk_offset: u32,
+    inv_n_layers: f32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LensAggGatherUniforms {
+    n_layers: u32,
+    cols: u32,
+    w: u32,
+    col_offset: u32,
 }
 
 #[repr(C)]
@@ -220,6 +287,37 @@ pub struct LensReadResult {
     pub probe_probs: Vec<f32>,
     /// Exact full-vocabulary `logsumexp` per row (`[n_rows]`).
     pub logsumexp: Vec<f32>,
+}
+
+/// Optional fused full-vocabulary layer-aggregated top-`w` output from `lens_read_layers_*`.
+#[derive(Debug, Clone)]
+pub struct LensAggregateResult {
+    pub top_w: usize,
+    pub n_layers: usize,
+    /// `[top_w]` token IDs ranked by `strength(v) = mean_l p_l(v)` descending (tie-break: id ascending).
+    pub ids: Vec<u32>,
+    /// `[top_w]` exact `strength(ids[i]) = mean_l p_l(ids[i])` over the full vocabulary.
+    pub strengths: Vec<f32>,
+    /// Flattened `[top_w, n_layers]` exact per-layer probabilities `p_l(ids[i])`.
+    pub per_layer_probs: Vec<f32>,
+}
+
+/// Output of a multi-layer GPU R-lens or logit-lens read executed in a single submission and
+/// single readback.
+#[derive(Debug, Clone)]
+pub struct MultiLayerLensReadResult {
+    pub n_layers: usize,
+    pub top_k: usize,
+    /// Flattened `[n_layers, top_k]` token IDs ranked by probability descending (tie-break: id ascending).
+    pub top_ids: Vec<u32>,
+    /// Flattened `[n_layers, top_k]` exact softmax probabilities over the full vocabulary.
+    pub top_probs: Vec<f32>,
+    /// Flattened `[n_layers, probe_token_ids.len()]` exact probabilities for requested token IDs.
+    pub probe_probs: Vec<f32>,
+    /// Exact full-vocabulary `logsumexp` per layer (`[n_layers]`).
+    pub logsumexp: Vec<f32>,
+    /// Present when `aggregate_top_w` is `Some(w)` with `w > 0`.
+    pub aggregate: Option<LensAggregateResult>,
 }
 
 /// Output of a GPU S-lens footprint read across `N` rows.
@@ -541,6 +639,10 @@ impl Ops {
                 col_offset: col_offset as u32,
                 inv_temp,
                 grid_x,
+                blk_offset: 0,
+                total_blocks: n_blocks as u32,
+                _pad0: 0,
+                _pad1: 0,
             };
             let (uc, uo) = uniforms.push(&u);
             let bg = self
@@ -634,58 +736,43 @@ impl Ops {
             pass.dispatch_workgroups(wx, wy, 1);
         }
 
-        // Copy compact reduction outputs into staging buffers and read back once
-        let st_stats = self
-            .ctx
-            .create_staging_read_buffer("vb-stats-stg", block_stats.byte_size());
-        let st_vals = self
-            .ctx
-            .create_staging_read_buffer("vb-vals-stg", top_vals.byte_size());
-        let st_ids = self
-            .ctx
-            .create_staging_read_buffer("vb-ids-stg", top_ids.byte_size());
-        enc.copy_buffer_to_buffer(
-            block_stats.buffer(),
-            0,
-            &st_stats,
-            0,
-            block_stats.byte_size(),
-        );
-        enc.copy_buffer_to_buffer(top_vals.buffer(), 0, &st_vals, 0, top_vals.byte_size());
-        enc.copy_buffer_to_buffer(top_ids.buffer(), 0, &st_ids, 0, top_ids.byte_size());
-
-        let st_probes = if let Some(pout) = &probe_out {
-            let s = self
-                .ctx
-                .create_staging_read_buffer("vb-probes-stg", pout.byte_size());
-            enc.copy_buffer_to_buffer(pout.buffer(), 0, &s, 0, pout.byte_size());
-            Some(s)
-        } else {
-            None
-        };
+        // Pack all compact reduction outputs into a single pooled StagingArena (1 map_async).
+        let total_hint = block_stats.byte_size()
+            + top_vals.byte_size()
+            + top_ids.byte_size()
+            + probe_out.as_ref().map_or(0, Tensor::byte_size);
+        let mut arena = self.new_staging_arena(total_hint);
+        let sl_stats = arena.stage_copy(&mut enc, block_stats.buffer(), 0, block_stats.byte_size());
+        let sl_vals = arena.stage_copy(&mut enc, top_vals.buffer(), 0, top_vals.byte_size());
+        let sl_ids = arena.stage_copy(&mut enc, top_ids.buffer(), 0, top_ids.byte_size());
+        let sl_probes = probe_out
+            .as_ref()
+            .map(|pout| arena.stage_copy(&mut enc, pout.buffer(), 0, pout.byte_size()));
 
         uniforms.upload();
         self.ctx.queue.submit([enc.finish()]);
 
-        let stats_vec = self
-            .ctx
-            .read_staging_f32_async(&st_stats, block_stats.numel())
+        let (stats_vec, vals_vec, ids_vec, probes_vec) = arena
+            .map_and_read_async(|chunks| {
+                let stats_vec =
+                    bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl_stats))
+                        .to_vec();
+                let vals_vec =
+                    bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl_vals))
+                        .to_vec();
+                let ids_vec =
+                    bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(chunks, sl_ids))
+                        .to_vec();
+                let probes_vec = match sl_probes {
+                    Some(sl) => {
+                        bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl))
+                            .to_vec()
+                    }
+                    None => Vec::new(),
+                };
+                (stats_vec, vals_vec, ids_vec, probes_vec)
+            })
             .await?;
-        let vals_vec = self
-            .ctx
-            .read_staging_f32_async(&st_vals, top_vals.numel())
-            .await?;
-        let ids_vec = self
-            .ctx
-            .read_staging_u32_async(&st_ids, top_ids.numel())
-            .await?;
-        let probes_vec = if let Some(s) = &st_probes {
-            self.ctx
-                .read_staging_f32_async(s, n_rows * n_probes)
-                .await?
-        } else {
-            Vec::new()
-        };
 
         Ok(ShardReduction {
             stats: stats_vec,
@@ -885,6 +972,776 @@ impl Ops {
             probe_probs,
             logsumexp: merged.lse,
         })
+    }
+
+    /// Project row `l` of `vectors [L, d]` through optional f32 `[d, d]` lens matrix `J_l`
+    /// (`mapped[l] = vectors[l] @ J_l^T`, or direct copy when `J_l` is `None`), all encoded into
+    /// a single `CommandEncoder`.
+    pub fn lens_project_layers(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        vectors: &Tensor,
+        lens_matrices: &[Option<&Matrix>],
+    ) -> Result<Tensor> {
+        let shape = vectors.shape();
+        if shape.len() != 2 {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "lens_project_layers expects 2D [L, d], got {shape:?}"
+            )));
+        }
+        let n_layers = shape[0];
+        let d = shape[1];
+        if !lens_matrices.is_empty() && lens_matrices.len() != n_layers {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "lens_matrices len {} != n_layers {n_layers}",
+                lens_matrices.len()
+            )));
+        }
+        if lens_matrices.is_empty() || lens_matrices.iter().all(Option::is_none) {
+            return Ok(vectors.clone());
+        }
+
+        let mapped = self.alloc_tensor("lens-mapped-layers", vec![n_layers, d], DType::F32);
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, false),
+        ];
+        let cached = self.kernels.get_or_compile_with_layout(
+            "lens-matvec-row",
+            LENS_MATVEC_ROW_WGSL,
+            "main",
+            &entries,
+        );
+        let row_bytes = (d * std::mem::size_of::<f32>()) as u64;
+
+        for (l, mat_opt) in lens_matrices.iter().enumerate() {
+            let Some(mat) = mat_opt else {
+                let off = (l as u64) * row_bytes;
+                if row_bytes > 0 {
+                    encoder.copy_buffer_to_buffer(
+                        vectors.buffer(),
+                        off,
+                        mapped.buffer(),
+                        off,
+                        row_bytes,
+                    );
+                }
+                continue;
+            };
+            if mat.rows != d || mat.cols != d {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "lens_matrices[{l}] shape [{}, {}] != [{d}, {d}]",
+                    mat.rows, mat.cols
+                )));
+            }
+            if mat.dtype != WeightDtype::F32 {
+                return Err(MelatoninError::Unsupported(format!(
+                    "lens_matrices[{l}] must be f32"
+                )));
+            }
+            for chunk in &mat.chunks {
+                let (wx, wy, grid_x) = dispatch_rows(chunk.rows.div_ceil(4));
+                if wx == 0 {
+                    continue;
+                }
+                let u = LensMatvecRowUniforms {
+                    row_idx: l as u32,
+                    n_chunk: chunk.rows as u32,
+                    dim: d as u32,
+                    col_offset: chunk.row_start as u32,
+                    grid_x,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let (uc, uo) = uniforms.push(&u);
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("lens-matvec-row"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: vectors.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: mapped.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut pass = self.begin_pass(encoder, "lens-matvec-row");
+                pass.set_pipeline(&cached.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(wx, wy, 1);
+            }
+        }
+        Ok(mapped)
+    }
+
+    /// Encode the full multi-layer GPU R-lens read + optional exact full-vocabulary aggregate
+    /// (`strength(v) = mean_l p_l(v)`) into `encoder`, submit once, and read back all outputs
+    /// through a single pooled `StagingArena` (`1 queue.submit`, `1 map_async`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_vocab_lens_read_layers_async(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        mut uniforms: UniformArena,
+        normed_vectors: &Tensor,
+        lm_head: &Matrix,
+        final_softcap: Option<f32>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+        aggregate_top_w: Option<usize>,
+    ) -> Result<MultiLayerLensReadResult> {
+        let shape = normed_vectors.shape();
+        if shape.len() != 2 || shape[0] == 0 {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "vocab_lens_read_layers expects 2D [L>=1, d_model], got {shape:?}"
+            )));
+        }
+        let n_layers = shape[0];
+        let vocab_size = lm_head.rows;
+        if top_k == 0 || top_k > 256 {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "lens_read_layers top_k ({top_k}) must be in 1..=256"
+            )));
+        }
+        let k_eff = top_k.min(vocab_size);
+        let agg_w = match aggregate_top_w {
+            None | Some(0) => None,
+            Some(w) if w > 256 => {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "lens_read_layers aggregate_top_w ({w}) must be in 1..=256"
+                )));
+            }
+            Some(w) => Some(w.min(vocab_size)),
+        };
+
+        let max_binding = self.ctx.limits.max_storage_buffer_binding_size as u64;
+        for (ci, chunk) in lm_head.chunks.iter().enumerate() {
+            let chunk_bytes = (n_layers as u64)
+                * (chunk.rows as u64)
+                * (std::mem::size_of::<f32>() as u64);
+            if chunk_bytes > max_binding {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "lens_read_layers chunk {ci} logits ({n_layers} x {} = {chunk_bytes} bytes) exceeds max_storage_buffer_binding_size ({max_binding} bytes)",
+                    chunk.rows
+                )));
+            }
+        }
+
+        const BLOCK_COLS: usize = 2048;
+        let mut chunk_blocks = Vec::with_capacity(lm_head.chunks.len());
+        let mut total_blocks = 0usize;
+        for chunk in &lm_head.chunks {
+            let nb = chunk.rows.div_ceil(BLOCK_COLS).max(1);
+            chunk_blocks.push((total_blocks, nb));
+            total_blocks += nb;
+        }
+
+        let n_probes = probe_token_ids.len();
+        let probe_buf = if n_probes > 0 {
+            Some(Tensor::from_u32_slice(
+                &self.ctx,
+                "lens-layers-probes",
+                vec![n_probes],
+                probe_token_ids,
+            )?)
+        } else {
+            None
+        };
+        let probe_out = if n_probes > 0 {
+            Some(Tensor::from_f32_slice(
+                &self.ctx,
+                "lens-layers-probe-logits",
+                vec![n_layers * n_probes],
+                &vec![f32::NEG_INFINITY; n_layers * n_probes],
+            )?)
+        } else {
+            None
+        };
+
+        let block_stats =
+            self.alloc_tensor("ll-blk-stats", vec![n_layers * total_blocks * 4], DType::F32);
+        let blk_top_vals = self.alloc_tensor(
+            "ll-blk-tvals",
+            vec![n_layers * total_blocks * k_eff],
+            DType::F32,
+        );
+        let blk_top_ids = self.alloc_tensor(
+            "ll-blk-tids",
+            vec![n_layers * total_blocks * k_eff],
+            DType::U32,
+        );
+
+        let stats_entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, false),
+            bgl_storage(3, false),
+            bgl_storage(4, false),
+        ];
+        let stats_pipe = self.kernels.get_or_compile_with_layout(
+            "vocab-block-stats-topk",
+            VOCAB_BLOCK_STATS_TOPK_WGSL,
+            "main",
+            &stats_entries,
+        );
+        let gather_entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, false),
+        ];
+        let gather_pipe = if n_probes > 0 {
+            Some(self.kernels.get_or_compile_with_layout(
+                "vocab-gather-cols",
+                VOCAB_GATHER_COLS_WGSL,
+                "main",
+                &gather_entries,
+            ))
+        } else {
+            None
+        };
+
+        // Pass 1: Batched [L, d] @ lm_head_chunk^T + softcap + block stats/topk + probe gathers.
+        // Keep chunk_logits alive only when aggregate_top_w is requested.
+        let mut kept_chunk_logits: Vec<(Tensor, usize, usize, usize, usize)> = Vec::new();
+        for (ci, chunk) in lm_head.chunks.iter().enumerate() {
+            let (blk_offset, nb) = chunk_blocks[ci];
+            let shard_mat = Matrix {
+                rows: chunk.rows,
+                cols: chunk.cols,
+                dtype: lm_head.dtype,
+                chunks: vec![crate::tensor::MatrixChunk {
+                    buffer: std::sync::Arc::clone(&chunk.buffer),
+                    scales: chunk.scales.clone(),
+                    row_start: 0,
+                    rows: chunk.rows,
+                    cols: chunk.cols,
+                }],
+            };
+            let mut chunk_logits =
+                self.linear(&mut encoder, &mut uniforms, normed_vectors, &shard_mat, None)?;
+            if let Some(cap) = final_softcap {
+                chunk_logits = self.softcap(&mut encoder, &mut uniforms, &chunk_logits, cap)?;
+            }
+
+            {
+                let (wx, wy, grid_x) = dispatch_rows(n_layers * nb);
+                let u = VocabBlockUniforms {
+                    n_rows: n_layers as u32,
+                    cols: chunk.rows as u32,
+                    k: k_eff as u32,
+                    n_blocks: nb as u32,
+                    block_cols: BLOCK_COLS as u32,
+                    col_offset: chunk.row_start as u32,
+                    inv_temp: 1.0,
+                    grid_x,
+                    blk_offset: blk_offset as u32,
+                    total_blocks: total_blocks as u32,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let (uc, uo) = uniforms.push(&u);
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ll-vocab-block-stats-topk"),
+                        layout: &stats_pipe.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: chunk_logits.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: block_stats.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: blk_top_vals.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: blk_top_ids.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut pass = self.begin_pass(&mut encoder, "ll-vocab-block-stats-topk");
+                pass.set_pipeline(&stats_pipe.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(wx, wy, 1);
+            }
+
+            if let (Some(pbuf), Some(pout), Some(gp)) = (&probe_buf, &probe_out, &gather_pipe) {
+                let (wx, wy) = dispatch_2d(n_layers * n_probes, 256);
+                let u = VocabGatherUniforms {
+                    n_rows: n_layers as u32,
+                    cols: chunk.rows as u32,
+                    n_probes: n_probes as u32,
+                    col_offset: chunk.row_start as u32,
+                    inv_temp: 1.0,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let (uc, uo) = uniforms.push(&u);
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ll-vocab-gather-cols"),
+                        layout: &gp.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: chunk_logits.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: pbuf.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: pout.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut pass = self.begin_pass(&mut encoder, "ll-vocab-gather-cols");
+                pass.set_pipeline(&gp.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(wx, wy, 1);
+            }
+
+            if agg_w.is_some() {
+                kept_chunk_logits.push((chunk_logits, chunk.rows, chunk.row_start, blk_offset, nb));
+            }
+        }
+
+        // Pass 2: Reduce per-layer exact logsumexp on GPU (`row_lse [L]`).
+        let row_lse = self.alloc_tensor("ll-row-lse", vec![n_layers], DType::F32);
+        {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, false),
+            ];
+            let pipe = self.kernels.get_or_compile_with_layout(
+                "lens-row-lse",
+                LENS_ROW_LSE_WGSL,
+                "main",
+                &entries,
+            );
+            let (wx, wy, grid_x) = dispatch_rows(n_layers);
+            let u = LensRowLseUniforms {
+                n_rows: n_layers as u32,
+                total_blocks: total_blocks as u32,
+                grid_x,
+                _pad0: 0,
+            };
+            let (uc, uo) = uniforms.push(&u);
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("lens-row-lse"),
+                    layout: &pipe.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: block_stats.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: row_lse.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
+            let mut pass = self.begin_pass(&mut encoder, "lens-row-lse");
+            pass.set_pipeline(&pipe.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+        drop(block_stats);
+
+        // Pass 3: Merge per-layer blockwise top-k on GPU into exact `[L, k_eff]` probs & ids.
+        let final_top_probs = self.alloc_tensor("ll-top-probs", vec![n_layers * k_eff], DType::F32);
+        let final_top_ids = self.alloc_tensor("ll-top-ids", vec![n_layers * k_eff], DType::U32);
+        let merge_entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, true),
+            bgl_storage(4, false),
+            bgl_storage(5, false),
+        ];
+        let merge_pipe = self.kernels.get_or_compile_with_layout(
+            "lens-merge-topk",
+            LENS_MERGE_TOPK_WGSL,
+            "main",
+            &merge_entries,
+        );
+        {
+            let (wx, wy, grid_x) = dispatch_rows(n_layers);
+            let u = LensMergeTopkUniforms {
+                n_rows: n_layers as u32,
+                n_candidates: (total_blocks * k_eff) as u32,
+                k_out: k_eff as u32,
+                apply_softmax: 1,
+                grid_x,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let (uc, uo) = uniforms.push(&u);
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("lens-merge-per-layer"),
+                    layout: &merge_pipe.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: blk_top_vals.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: blk_top_ids.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: row_lse.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: final_top_probs.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: final_top_ids.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
+            let mut pass = self.begin_pass(&mut encoder, "lens-merge-per-layer");
+            pass.set_pipeline(&merge_pipe.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+        drop(blk_top_vals);
+        drop(blk_top_ids);
+
+        // Pass 4 (optional): Exact full-vocabulary fused aggregate `strength(v) = mean_l p_l(v)`
+        // + global top-w merge + per-layer probability gather `[w, L]`.
+        let agg_tensors = if let Some(w) = agg_w {
+            let agg_blk_vals =
+                self.alloc_tensor("ll-agg-bvals", vec![total_blocks * w], DType::F32);
+            let agg_blk_ids = self.alloc_tensor("ll-agg-bids", vec![total_blocks * w], DType::U32);
+            let agg_entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+                bgl_storage(4, false),
+            ];
+            let agg_pipe = self.kernels.get_or_compile_with_layout(
+                "lens-agg-block-topk",
+                LENS_AGG_BLOCK_TOPK_WGSL,
+                "main",
+                &agg_entries,
+            );
+
+            for (chunk_logits, chunk_rows, col_offset, blk_offset, nb) in &kept_chunk_logits {
+                let (wx, wy, grid_x) = dispatch_rows(*nb);
+                let u = LensAggBlockUniforms {
+                    n_layers: n_layers as u32,
+                    cols: *chunk_rows as u32,
+                    w: w as u32,
+                    n_blocks: *nb as u32,
+                    block_cols: BLOCK_COLS as u32,
+                    col_offset: *col_offset as u32,
+                    blk_offset: *blk_offset as u32,
+                    inv_n_layers: 1.0 / (n_layers as f32),
+                    grid_x,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let (uc, uo) = uniforms.push(&u);
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("lens-agg-block-topk"),
+                        layout: &agg_pipe.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: chunk_logits.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: row_lse.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: agg_blk_vals.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: agg_blk_ids.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut pass = self.begin_pass(&mut encoder, "lens-agg-block-topk");
+                pass.set_pipeline(&agg_pipe.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(wx, wy, 1);
+            }
+
+            let agg_strengths = self.alloc_tensor("ll-agg-strengths", vec![w], DType::F32);
+            let agg_ids = self.alloc_tensor("ll-agg-ids", vec![w], DType::U32);
+            {
+                let u = LensMergeTopkUniforms {
+                    n_rows: 1,
+                    n_candidates: (total_blocks * w) as u32,
+                    k_out: w as u32,
+                    apply_softmax: 0,
+                    grid_x: 1,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let (uc, uo) = uniforms.push(&u);
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("lens-agg-merge"),
+                        layout: &merge_pipe.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: agg_blk_vals.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: agg_blk_ids.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: row_lse.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: agg_strengths.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: agg_ids.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut pass = self.begin_pass(&mut encoder, "lens-agg-merge");
+                pass.set_pipeline(&merge_pipe.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            drop(agg_blk_vals);
+            drop(agg_blk_ids);
+
+            let agg_layer_probs =
+                self.alloc_tensor("ll-agg-lprobs", vec![w * n_layers], DType::F32);
+            let agg_gather_entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, true),
+                bgl_storage(4, false),
+            ];
+            let agg_gather_pipe = self.kernels.get_or_compile_with_layout(
+                "lens-agg-gather-probs",
+                LENS_AGG_GATHER_PROBS_WGSL,
+                "main",
+                &agg_gather_entries,
+            );
+            let (wx, wy) = dispatch_2d(w * n_layers, 256);
+            for (chunk_logits, chunk_rows, col_offset, _, _) in &kept_chunk_logits {
+                let u = LensAggGatherUniforms {
+                    n_layers: n_layers as u32,
+                    cols: *chunk_rows as u32,
+                    w: w as u32,
+                    col_offset: *col_offset as u32,
+                };
+                let (uc, uo) = uniforms.push(&u);
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("lens-agg-gather-probs"),
+                        layout: &agg_gather_pipe.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: chunk_logits.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: row_lse.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: agg_ids.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: agg_layer_probs.buffer().as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut pass = self.begin_pass(&mut encoder, "lens-agg-gather-probs");
+                pass.set_pipeline(&agg_gather_pipe.pipeline);
+                pass.set_bind_group(0, &bg, &[uo]);
+                pass.dispatch_workgroups(wx, wy, 1);
+            }
+            drop(kept_chunk_logits);
+            Some((w, agg_ids, agg_strengths, agg_layer_probs))
+        } else {
+            None
+        };
+
+        // Stage every compact output into ONE pooled StagingArena, submit ONCE, map ONCE.
+        let mut hint = row_lse.byte_size()
+            + final_top_ids.byte_size()
+            + final_top_probs.byte_size()
+            + probe_out.as_ref().map_or(0, Tensor::byte_size);
+        if let Some((_, ref a_ids, ref a_str, ref a_lp)) = agg_tensors {
+            hint += a_ids.byte_size() + a_str.byte_size() + a_lp.byte_size();
+        }
+        let mut arena = self.new_staging_arena(hint);
+        let sl_lse = arena.stage_copy(&mut encoder, row_lse.buffer(), 0, row_lse.byte_size());
+        let sl_tids = arena.stage_copy(
+            &mut encoder,
+            final_top_ids.buffer(),
+            0,
+            final_top_ids.byte_size(),
+        );
+        let sl_tprobs = arena.stage_copy(
+            &mut encoder,
+            final_top_probs.buffer(),
+            0,
+            final_top_probs.byte_size(),
+        );
+        let sl_probes = probe_out
+            .as_ref()
+            .map(|p| arena.stage_copy(&mut encoder, p.buffer(), 0, p.byte_size()));
+        let sl_agg = agg_tensors.as_ref().map(|(w, a_ids, a_str, a_lp)| {
+            (
+                *w,
+                arena.stage_copy(&mut encoder, a_ids.buffer(), 0, a_ids.byte_size()),
+                arena.stage_copy(&mut encoder, a_str.buffer(), 0, a_str.byte_size()),
+                arena.stage_copy(&mut encoder, a_lp.buffer(), 0, a_lp.byte_size()),
+            )
+        });
+
+        uniforms.upload();
+        self.ctx.queue.submit([encoder.finish()]);
+
+        arena
+            .map_and_read_async(|chunks| {
+                let logsumexp =
+                    bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl_lse))
+                        .to_vec();
+                let top_ids =
+                    bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(chunks, sl_tids))
+                        .to_vec();
+                let top_probs =
+                    bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl_tprobs))
+                        .to_vec();
+                let probe_probs = match sl_probes {
+                    Some(sl) => {
+                        let raw =
+                            bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl));
+                        let mut probs = Vec::with_capacity(raw.len());
+                        for l in 0..n_layers {
+                            let lse = logsumexp[l];
+                            for p in 0..n_probes {
+                                probs.push((raw[l * n_probes + p] - lse).exp());
+                            }
+                        }
+                        probs
+                    }
+                    None => Vec::new(),
+                };
+                let aggregate = sl_agg.map(|(w, s_ids, s_str, s_lp)| LensAggregateResult {
+                    top_w: w,
+                    n_layers,
+                    ids: bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(chunks, s_ids))
+                        .to_vec(),
+                    strengths: bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(
+                        chunks, s_str,
+                    ))
+                    .to_vec(),
+                    per_layer_probs: bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(
+                        chunks, s_lp,
+                    ))
+                    .to_vec(),
+                });
+                MultiLayerLensReadResult {
+                    n_layers,
+                    top_k: k_eff,
+                    top_ids,
+                    top_probs,
+                    probe_probs,
+                    logsumexp,
+                    aggregate,
+                }
+            })
+            .await
     }
 
     /// Sharded GPU S-lens footprint read:

@@ -3,36 +3,40 @@
 //! and static weight matrix row/col dequantizing gathers (both f32 and packed f16).
 
 /// Per-row block reduction over a `[N, cols]` slice computing `(max_val, sum_exp, entropy_num)`
-/// and local top-k (`k <= 32`) per `(row, block)` tile.
-/// Every workgroup handles 1 `(row, block)` of `block_size` columns (e.g. 2048 cols/block),
-/// using `dispatch_rows(N * n_blocks)` so no dispatch dimension ever exceeds 65535.
+/// and exact local top-k (`k <= 256`) per `(row, block)` tile (`block_cols <= 2048`).
+///
+/// Each thread caches its `<= 8` columns in registers (single global VRAM read) and extracts
+/// exact top-k in `O(k)` register passes using an 8-bit `alive_mask` (value descending, global
+/// token ID ascending on ties). Writes into global block slot `row * total_blocks + blk_offset + blk`.
 pub const VOCAB_BLOCK_STATS_TOPK_WGSL: &str = r#"
 struct Uniforms {
     n_rows: u32,
     cols: u32,
     k: u32,            // <= 256
     n_blocks: u32,
-    block_cols: u32,
+    block_cols: u32,   // <= 2048 (8 elements per thread)
     col_offset: u32,   // global vocab offset of this shard
     inv_temp: f32,     // 1.0 for lens read; 1.0 / T for temperature sampling
     grid_x: u32,
+    blk_offset: u32,   // starting block index in output buffers
+    total_blocks: u32, // total block stride per row in output buffers
+    _pad0: u32,
+    _pad1: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> logits: array<f32>;
-@group(0) @binding(2) var<storage, read_write> block_stats: array<f32>; // [n_rows * n_blocks * 4]: max, sum_exp, sum_x_exp, 0
-@group(0) @binding(3) var<storage, read_write> top_vals: array<f32>;    // [n_rows * n_blocks * k]
-@group(0) @binding(4) var<storage, read_write> top_ids: array<u32>;     // [n_rows * n_blocks * k]
+@group(0) @binding(2) var<storage, read_write> block_stats: array<f32>; // [n_rows * total_blocks * 4]: max, sum_exp, sum_x_exp, 0
+@group(0) @binding(3) var<storage, read_write> top_vals: array<f32>;    // [n_rows * total_blocks * k]
+@group(0) @binding(4) var<storage, read_write> top_ids: array<u32>;     // [n_rows * total_blocks * k]
 
 var<workgroup> smem_val: array<f32, 256>;
 var<workgroup> smem_idx: array<u32, 256>;
 var<workgroup> smem_sum: array<f32, 256>;
 var<workgroup> smem_xsum: array<f32, 256>;
-var<workgroup> picked_ids: array<u32, 256>;
 
 fn sanitize(v: f32) -> f32 {
-    // NaN check: v != v
-    if (v != v) { return -3.402823466e+38; }
+    if (v != v || v < -3.402823466e+38) { return -3.402823466e+38; }
     return v;
 }
 
@@ -52,15 +56,26 @@ fn main(
     let c_start = blk * u.block_cols;
     let c_end = min(c_start + u.block_cols, u.cols);
     let row_base = row * u.cols;
+    let out_slot = row * u.total_blocks + u.blk_offset + blk;
 
-    // 1. Block max
+    // 1. Load up to 8 elements per thread into registers once and compute block max.
+    var reg_v: array<f32, 8>;
+    var reg_id: array<u32, 8>;
+    var reg_n: u32 = 0u;
+    var alive_mask: u32 = 0u;
     var local_max: f32 = -3.402823466e+38;
+
     var c = c_start + tid;
-    while (c < c_end) {
+    while (c < c_end && reg_n < 8u) {
         let v = sanitize(logits[row_base + c]) * u.inv_temp;
+        reg_v[reg_n] = v;
+        reg_id[reg_n] = u.col_offset + c;
+        alive_mask = alive_mask | (1u << reg_n);
         local_max = max(local_max, v);
+        reg_n += 1u;
         c += 256u;
     }
+
     smem_val[tid] = local_max;
     workgroupBarrier();
     var stride = 128u;
@@ -71,18 +86,16 @@ fn main(
     }
     let blk_max = smem_val[0];
 
-    // 2. Block sum(exp(v - blk_max)) and sum(v * exp(v - blk_max)) for exact entropy
+    // 2. Block sum(exp(v - blk_max)) and sum(v * exp(v - blk_max)) from registers.
     var s_exp: f32 = 0.0;
     var s_xexp: f32 = 0.0;
-    c = c_start + tid;
-    while (c < c_end) {
-        let v = sanitize(logits[row_base + c]) * u.inv_temp;
+    for (var i = 0u; i < reg_n; i++) {
+        let v = reg_v[i];
         if (v > -1.0e30) {
             let e = exp(v - blk_max);
             s_exp += e;
             s_xexp += v * e;
         }
-        c += 256u;
     }
     smem_sum[tid] = s_exp;
     smem_xsum[tid] = s_xexp;
@@ -97,33 +110,27 @@ fn main(
         stride = stride >> 1u;
     }
     if (tid == 0u) {
-        let st_base = job * 4u;
+        let st_base = out_slot * 4u;
         block_stats[st_base + 0u] = blk_max;
         block_stats[st_base + 1u] = smem_sum[0];
         block_stats[st_base + 2u] = smem_xsum[0];
         block_stats[st_base + 3u] = 0.0;
     }
 
-    // 3. Exact top-k within this block (value descending, index ascending on tie)
-    let out_base = job * u.k;
+    // 3. Exact top-k within this block from registers (value desc, id asc on ties).
+    let out_base = out_slot * u.k;
     for (var rank = 0u; rank < u.k; rank++) {
         var b_val: f32 = -3.402823466e+38;
         var b_idx: u32 = 0xffffffffu;
-        c = c_start + tid;
-        while (c < c_end) {
-            let g_id = u.col_offset + c;
-            var skip = false;
-            for (var p = 0u; p < rank; p++) {
-                if (picked_ids[p] == g_id) { skip = true; break; }
-            }
-            if (!skip) {
-                let v = sanitize(logits[row_base + c]) * u.inv_temp;
+        for (var i = 0u; i < reg_n; i++) {
+            if (((alive_mask >> i) & 1u) != 0u) {
+                let v = reg_v[i];
+                let g_id = reg_id[i];
                 if (v > b_val || (v == b_val && g_id < b_idx)) {
                     b_val = v;
                     b_idx = g_id;
                 }
             }
-            c += 256u;
         }
         smem_val[tid] = b_val;
         smem_idx[tid] = b_idx;
@@ -144,10 +151,15 @@ fn main(
             workgroupBarrier();
             stride = stride >> 1u;
         }
+        let win_id = smem_idx[0];
         if (tid == 0u) {
-            picked_ids[rank] = smem_idx[0];
             top_vals[out_base + rank] = smem_val[0];
-            top_ids[out_base + rank] = smem_idx[0];
+            top_ids[out_base + rank] = win_id;
+        }
+        for (var i = 0u; i < reg_n; i++) {
+            if (reg_id[i] == win_id) {
+                alive_mask = alive_mask & ~(1u << i);
+            }
         }
         workgroupBarrier();
     }
@@ -741,6 +753,382 @@ fn main(
             out_ids[pos] = idx;
             out_vals[pos] = v;
         }
+    }
+}
+"#;
+
+/// Coalesced single-row lens projection:
+/// `out[row_idx, col_offset + n] = dot(vectors[row_idx, :], w[n, :])`
+/// Workgroup computes 4 output coordinates (`lid.y in 0..4`) with 64 threads reducing along `d`.
+pub const LENS_MATVEC_ROW_WGSL: &str = r#"
+struct Uniforms {
+    row_idx: u32,
+    n_chunk: u32,
+    dim: u32,
+    col_offset: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> vectors: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+var<workgroup> partials: array<array<f32, 64>, 4>;
+
+@compute @workgroup_size(64, 4, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let job = wg.y * u.grid_x + wg.x;
+    let row = job * 4u + lid.y;
+    let tid = lid.x;
+
+    var acc: f32 = 0.0;
+    if (row < u.n_chunk) {
+        let x_base = u.row_idx * u.dim;
+        let w_base = row * u.dim;
+        var k = tid;
+        while (k < u.dim) {
+            acc += vectors[x_base + k] * w[w_base + k];
+            k += 64u;
+        }
+    }
+    partials[lid.y][tid] = acc;
+    workgroupBarrier();
+
+    if (tid < 32u) { partials[lid.y][tid] += partials[lid.y][tid + 32u]; }
+    workgroupBarrier();
+    if (tid < 16u) { partials[lid.y][tid] += partials[lid.y][tid + 16u]; }
+    workgroupBarrier();
+    if (tid < 8u) { partials[lid.y][tid] += partials[lid.y][tid + 8u]; }
+    workgroupBarrier();
+    if (tid < 4u) { partials[lid.y][tid] += partials[lid.y][tid + 4u]; }
+    workgroupBarrier();
+    if (tid < 2u) { partials[lid.y][tid] += partials[lid.y][tid + 2u]; }
+    workgroupBarrier();
+
+    if (tid == 0u && row < u.n_chunk) {
+        out[u.row_idx * u.dim + u.col_offset + row] = partials[lid.y][0] + partials[lid.y][1];
+    }
+}
+"#;
+
+/// Reduce per-block `(max, sum_exp, ...)` stats across `total_blocks` into exact per-row
+/// `row_lse[row] = g_max + log(sum_b sum_exp_b * exp(max_b - g_max))`.
+/// One workgroup per row via `dispatch_rows(n_rows)`.
+pub const LENS_ROW_LSE_WGSL: &str = r#"
+struct Uniforms {
+    n_rows: u32,
+    total_blocks: u32,
+    grid_x: u32,
+    _pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> block_stats: array<f32>;
+@group(0) @binding(2) var<storage, read_write> row_lse: array<f32>;
+
+var<workgroup> smem_val: array<f32, 256>;
+var<workgroup> smem_sum: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.y * u.grid_x + wg.x;
+    if (row >= u.n_rows) { return; }
+    let tid = lid.x;
+    let row_blk_base = row * u.total_blocks;
+
+    var local_max: f32 = -3.402823466e+38;
+    var b = tid;
+    while (b < u.total_blocks) {
+        let bm = block_stats[(row_blk_base + b) * 4u];
+        local_max = max(local_max, bm);
+        b += 256u;
+    }
+    smem_val[tid] = local_max;
+    workgroupBarrier();
+    var stride = 128u;
+    while (stride > 0u) {
+        if (tid < stride) { smem_val[tid] = max(smem_val[tid], smem_val[tid + stride]); }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    let g_max = smem_val[0];
+
+    var local_sum: f32 = 0.0;
+    b = tid;
+    while (b < u.total_blocks) {
+        let base = (row_blk_base + b) * 4u;
+        let bm = block_stats[base + 0u];
+        let se = block_stats[base + 1u];
+        if (se > 0.0 && bm > -1.0e30) {
+            local_sum += se * exp(bm - g_max);
+        }
+        b += 256u;
+    }
+    smem_sum[tid] = local_sum;
+    workgroupBarrier();
+    stride = 128u;
+    while (stride > 0u) {
+        if (tid < stride) { smem_sum[tid] += smem_sum[tid + stride]; }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (tid == 0u) {
+        let s = smem_sum[0];
+        row_lse[row] = select(0.0, g_max + log(s), s > 0.0);
+    }
+}
+"#;
+
+/// Merge blockwise top-k candidates across all blocks for each row into exact global top-`k_out`
+/// (`value desc, id asc`). Because blockwise candidate IDs are strictly unique per row across all
+/// disjoint vocab blocks, tracking `(prev_val, prev_id)` filters already-picked ranks in O(1).
+/// When `apply_softmax != 0u`, outputs `exp(val - row_lse[row])` instead of raw `val`.
+pub const LENS_MERGE_TOPK_WGSL: &str = r#"
+struct Uniforms {
+    n_rows: u32,
+    n_candidates: u32, // total_blocks * k_cand
+    k_out: u32,
+    apply_softmax: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> cand_vals: array<f32>;
+@group(0) @binding(2) var<storage, read> cand_ids: array<u32>;
+@group(0) @binding(3) var<storage, read> row_lse: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out_vals: array<f32>;
+@group(0) @binding(5) var<storage, read_write> out_ids: array<u32>;
+
+var<workgroup> smem_val: array<f32, 256>;
+var<workgroup> smem_idx: array<u32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.y * u.grid_x + wg.x;
+    if (row >= u.n_rows) { return; }
+    let tid = lid.x;
+    let in_base = row * u.n_candidates;
+    let out_base = row * u.k_out;
+    let lse = select(0.0, row_lse[row], u.apply_softmax != 0u);
+
+    var prev_val: f32 = 3.402823466e+38;
+    var prev_id: u32 = 0u;
+
+    for (var rank = 0u; rank < u.k_out; rank++) {
+        var b_val: f32 = -3.402823466e+38;
+        var b_idx: u32 = 0xffffffffu;
+        var c = tid;
+        while (c < u.n_candidates) {
+            let id = cand_ids[in_base + c];
+            if (id != 0xffffffffu) {
+                let v = cand_vals[in_base + c];
+                let already = (rank > 0u) && (v > prev_val || (v == prev_val && id <= prev_id));
+                if (!already && (v > b_val || (v == b_val && id < b_idx))) {
+                    b_val = v;
+                    b_idx = id;
+                }
+            }
+            c += 256u;
+        }
+        smem_val[tid] = b_val;
+        smem_idx[tid] = b_idx;
+        workgroupBarrier();
+
+        var stride = 128u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                let ov = smem_val[tid + stride];
+                let oi = smem_idx[tid + stride];
+                let cv = smem_val[tid];
+                let ci = smem_idx[tid];
+                if (ov > cv || (ov == cv && oi < ci)) {
+                    smem_val[tid] = ov;
+                    smem_idx[tid] = oi;
+                }
+            }
+            workgroupBarrier();
+            stride = stride >> 1u;
+        }
+        let win_val = smem_val[0];
+        let win_id = smem_idx[0];
+        prev_val = win_val;
+        prev_id = win_id;
+        if (tid == 0u) {
+            if (win_id == 0xffffffffu) {
+                out_ids[out_base + rank] = 0u;
+                out_vals[out_base + rank] = 0.0;
+            } else {
+                out_ids[out_base + rank] = win_id;
+                out_vals[out_base + rank] = select(win_val, exp(win_val - lse), u.apply_softmax != 0u);
+            }
+        }
+        workgroupBarrier();
+    }
+}
+"#;
+
+/// Fused full-vocabulary aggregate block top-`w`:
+/// For each token column `c` in a 2048-col vocab block, computes
+/// `strength(c) = (1 / n_layers) * sum_{l=0..n_layers-1} exp(logits[l, c] - row_lse[l])`
+/// into thread-local registers (single VRAM pass over `chunk_logits`), then selects exact
+/// block top-`w` (`strength desc, global_id asc`).
+pub const LENS_AGG_BLOCK_TOPK_WGSL: &str = r#"
+struct Uniforms {
+    n_layers: u32,
+    cols: u32,
+    w: u32,            // <= 256
+    n_blocks: u32,
+    block_cols: u32,   // <= 2048
+    col_offset: u32,
+    blk_offset: u32,
+    inv_n_layers: f32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> logits: array<f32>;
+@group(0) @binding(2) var<storage, read> row_lse: array<f32>;
+@group(0) @binding(3) var<storage, read_write> agg_vals: array<f32>; // [total_blocks * w]
+@group(0) @binding(4) var<storage, read_write> agg_ids: array<u32>;  // [total_blocks * w]
+
+var<workgroup> smem_val: array<f32, 256>;
+var<workgroup> smem_idx: array<u32, 256>;
+
+fn sanitize(v: f32) -> f32 {
+    if (v != v || v < -3.402823466e+38) { return -3.402823466e+38; }
+    return v;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let blk = wg.y * u.grid_x + wg.x;
+    if (blk >= u.n_blocks) { return; }
+    let tid = lid.x;
+
+    let c_start = blk * u.block_cols;
+    let c_end = min(c_start + u.block_cols, u.cols);
+
+    var reg_v: array<f32, 8>;
+    var reg_id: array<u32, 8>;
+    var reg_n: u32 = 0u;
+    var alive_mask: u32 = 0u;
+
+    var c = c_start + tid;
+    while (c < c_end && reg_n < 8u) {
+        var sum_p: f32 = 0.0;
+        for (var l = 0u; l < u.n_layers; l++) {
+            let z = sanitize(logits[l * u.cols + c]);
+            sum_p += exp(z - row_lse[l]);
+        }
+        reg_v[reg_n] = sum_p * u.inv_n_layers;
+        reg_id[reg_n] = u.col_offset + c;
+        alive_mask = alive_mask | (1u << reg_n);
+        reg_n += 1u;
+        c += 256u;
+    }
+
+    let out_base = (u.blk_offset + blk) * u.w;
+    for (var rank = 0u; rank < u.w; rank++) {
+        var b_val: f32 = -3.402823466e+38;
+        var b_idx: u32 = 0xffffffffu;
+        for (var i = 0u; i < reg_n; i++) {
+            if (((alive_mask >> i) & 1u) != 0u) {
+                let v = reg_v[i];
+                let g_id = reg_id[i];
+                if (v > b_val || (v == b_val && g_id < b_idx)) {
+                    b_val = v;
+                    b_idx = g_id;
+                }
+            }
+        }
+        smem_val[tid] = b_val;
+        smem_idx[tid] = b_idx;
+        workgroupBarrier();
+
+        var stride = 128u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                let ov = smem_val[tid + stride];
+                let oi = smem_idx[tid + stride];
+                let cv = smem_val[tid];
+                let ci = smem_idx[tid];
+                if (ov > cv || (ov == cv && oi < ci)) {
+                    smem_val[tid] = ov;
+                    smem_idx[tid] = oi;
+                }
+            }
+            workgroupBarrier();
+            stride = stride >> 1u;
+        }
+        let win_id = smem_idx[0];
+        if (tid == 0u) {
+            agg_vals[out_base + rank] = smem_val[0];
+            agg_ids[out_base + rank] = win_id;
+        }
+        for (var i = 0u; i < reg_n; i++) {
+            if (reg_id[i] == win_id) {
+                alive_mask = alive_mask & ~(1u << i);
+            }
+        }
+        workgroupBarrier();
+    }
+}
+"#;
+
+/// Gather exact per-layer probabilities `p_l(agg_ids[r]) = exp(logits[l, tok - col_offset] - row_lse[l])`
+/// into flattened `[w, n_layers]` across vocab chunks.
+pub const LENS_AGG_GATHER_PROBS_WGSL: &str = r#"
+struct Uniforms {
+    n_layers: u32,
+    cols: u32,
+    w: u32,
+    col_offset: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> logits: array<f32>;
+@group(0) @binding(2) var<storage, read> row_lse: array<f32>;
+@group(0) @binding(3) var<storage, read> agg_ids: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out_probs: array<f32>; // [w * n_layers]
+
+fn sanitize(v: f32) -> f32 {
+    if (v != v || v < -3.402823466e+38) { return -3.402823466e+38; }
+    return v;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * 65535u * 256u;
+    let total = u.w * u.n_layers;
+    if (idx >= total) { return; }
+    let rank = idx / u.n_layers;
+    let layer = idx - rank * u.n_layers;
+    let tok = agg_ids[rank];
+    if (tok >= u.col_offset && tok < u.col_offset + u.cols) {
+        let z = sanitize(logits[layer * u.cols + (tok - u.col_offset)]);
+        out_probs[idx] = exp(z - row_lse[layer]);
     }
 }
 "#;
