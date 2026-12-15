@@ -12,7 +12,7 @@ pub mod weights;
 pub mod wire;
 
 pub use cache::{LayerCache, Session, StateBank};
-pub use device::{DeviceLostInfo, GpuContext};
+pub use device::{DeviceLostInfo, GpuContext, OwnedBuffer};
 pub use error::{MelatoninError, Result};
 pub use hooks::{
     CustomWorkgroups, ForwardOutput, HOOK_FLAG_COLD, HookAction, HookProgram, HostForwardOutput,

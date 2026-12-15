@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::device::GpuContext;
+use crate::device::{GpuContext, OwnedBuffer};
 use crate::error::{MelatoninError, Result};
 
 /// Element type of GPU activation tensors.
@@ -132,7 +132,7 @@ impl BufferPool {
 /// everything through a single `map_async` roundtrip.
 pub struct StagingPool {
     ctx: Arc<GpuContext>,
-    free: Mutex<HashMap<u64, Vec<wgpu::Buffer>>>,
+    free: Mutex<HashMap<u64, Vec<OwnedBuffer>>>,
 }
 
 const STAGING_MIN_BUCKET_BYTES: u64 = 256 * 1024;
@@ -157,7 +157,7 @@ impl StagingPool {
         }
     }
 
-    pub fn acquire(&self, min_bytes: u64) -> (wgpu::Buffer, u64) {
+    pub fn acquire(&self, min_bytes: u64) -> (OwnedBuffer, u64) {
         let cap = Self::bucket_size(min_bytes);
         if cap <= STAGING_MAX_POOLED_BYTES {
             let mut map = self.free.lock().unwrap();
@@ -170,8 +170,9 @@ impl StagingPool {
     }
 
     /// Return an unmapped staging buffer to the pool. Callers MUST call `buffer.unmap()` first
-    /// if the buffer was mapped.
-    pub fn release(&self, buf: wgpu::Buffer, cap: u64) {
+    /// if the buffer was mapped. One the pool does not keep (oversized, or its bucket full) is
+    /// destroyed as it drops here.
+    pub fn release(&self, buf: OwnedBuffer, cap: u64) {
         if cap > STAGING_MAX_POOLED_BYTES {
             return;
         }
@@ -192,7 +193,7 @@ pub struct StagingSlice {
 }
 
 struct StagingChunk {
-    buffer: wgpu::Buffer,
+    buffer: OwnedBuffer,
     capacity: u64,
     used: u64,
 }
@@ -463,6 +464,16 @@ impl Tensor {
             shape,
             dtype: DType::U32,
         })
+    }
+
+    /// Destroys this tensor's buffer now if it is unpooled and this is its last handle; a pooled
+    /// buffer goes back to its pool as the handle drops. For a transient input or output whose
+    /// work has completed, since in the browser a dropped buffer otherwise holds its memory until
+    /// garbage collection (see [`OwnedBuffer`]).
+    pub fn destroy_transient(self) {
+        if self.buf.pool.is_none() && Arc::strong_count(&self.buf) == 1 {
+            self.buf.raw().destroy();
+        }
     }
 
     pub fn buffer(&self) -> &wgpu::Buffer {

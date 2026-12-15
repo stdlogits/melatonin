@@ -2415,7 +2415,9 @@ impl Ops {
         enc.copy_buffer_to_buffer(out.buffer(), 0, &staging, 0, out.byte_size());
         uniforms.upload();
         self.ctx.queue.submit([enc.finish()]);
-        self.ctx.read_staging_f32_async(&staging, out.numel()).await
+        let rows = self.ctx.read_staging_f32_async(&staging, out.numel()).await;
+        ids_t.destroy_transient();
+        rows
     }
 
     /// Gather columns `col_ids` from a resident GPU `Matrix` `[rows, cols]` into
@@ -2561,7 +2563,9 @@ impl Ops {
         enc.copy_buffer_to_buffer(out.buffer(), 0, &staging, 0, out.byte_size());
         uniforms.upload();
         self.ctx.queue.submit([enc.finish()]);
-        self.ctx.read_staging_f32_async(&staging, out.numel()).await
+        let rows = self.ctx.read_staging_f32_async(&staging, out.numel()).await;
+        ids_t.destroy_transient();
+        rows
     }
 
     /// GPU-accelerated sampling from the last position of `logits [1, T, V]` (or `[1, V]`):

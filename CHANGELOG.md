@@ -2,6 +2,15 @@
 
 All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin-wasm`, and `@stdlogits/melatonin`) are documented in this file.
 
+## [0.5.1] - 2026-12-15
+
+### Fixed
+- **Browser memory: one-off GPU buffers are destroyed when dropped.** wgpu's WebGPU backend drops a `GPUBuffer` without calling `destroy()`, so in the browser every one-off buffer kept its memory until the page's garbage collector ran. A run of weight gathers piled dead staging into Chromium's GPU process: one token-anatomy call on Gemma 3 4B (`neuronWeights` over every neuron of 34 layers, in 2,048-neuron chunks) took it from 3 GB to 41–45 GB, with the renderer at 19 GB, before a collection freed it. Now:
+  - `create_staging_read_buffer` returns an `OwnedBuffer`, which destroys its buffer on drop. Every one-off readback (gathers, tensor reads, top-k, the per-step argmax) frees its staging once read, and `StagingPool` destroys the buffers it does not keep.
+  - `Tensor::destroy_transient` destroys an unpooled tensor's buffer when its work is done and no other handle holds it. `run_custom_wgsl` uses it for its input, and the matrix row and column gathers for their id lists.
+  - The same anatomy call now peaks at 4.0 GB in the GPU process and 6.8 GB in the renderer, and runs 52 → 42 s on an RTX 4090 (headless Chromium, Vulkan).
+- Storage-pool overflow and uniform arenas still drop without `destroy()`. They can be dropped after recording and before their command buffer is submitted, which wgpu-core allows today; destroying them there would fail that submit.
+
 ## [0.5.0] - 2026-12-15
 
 ### Added

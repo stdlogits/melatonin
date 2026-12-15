@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::device::GpuContext;
+use crate::device::{GpuContext, OwnedBuffer};
 use crate::error::{MelatoninError, Result};
 
 const MAX_QUERIES: u32 = wgpu::QUERY_SET_MAX_QUERIES; // 4096 -> up to 2048 compute passes
@@ -33,7 +33,7 @@ pub struct PassProfiler {
     #[cfg(not(target_arch = "wasm32"))]
     resolve_buf: Option<wgpu::Buffer>,
     #[cfg(not(target_arch = "wasm32"))]
-    staging_buf: Option<wgpu::Buffer>,
+    staging_buf: Option<OwnedBuffer>,
     run: Mutex<Option<ActiveRun>>,
 }
 

@@ -362,14 +362,15 @@ impl GpuContext {
         buffer
     }
 
-    pub fn create_staging_read_buffer(&self, label: &str, size_bytes: u64) -> wgpu::Buffer {
+    /// A `MAP_READ | COPY_DST` buffer that is destroyed when dropped (see [`OwnedBuffer`]).
+    pub fn create_staging_read_buffer(&self, label: &str, size_bytes: u64) -> OwnedBuffer {
         let size = size_bytes.max(4);
-        self.device.create_buffer(&wgpu::BufferDescriptor {
+        OwnedBuffer(self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
-        })
+        }))
     }
 
     /// Asynchronously map a `MAP_READ` staging buffer and return its `f32` contents.
@@ -454,6 +455,35 @@ impl GpuContext {
         num_elems: usize,
     ) -> Result<Vec<u32>> {
         pollster::block_on(self.read_staging_u32_async(staging, num_elems))
+    }
+}
+
+/// A buffer that is destroyed when it is dropped.
+///
+/// wgpu's WebGPU backend drops a buffer without calling `GPUBuffer.destroy()`, so in the browser
+/// a dropped buffer keeps its memory until the page's garbage collector happens to run. A run of
+/// one-off readbacks (a weight gather per neuron chunk, say) then piles up gigabytes of dead
+/// staging in the GPU process before it is freed. Destroying on drop frees each one as soon as
+/// the work that used it completes (WebGPU and wgpu-core both defer the free past submitted work),
+/// on every backend.
+///
+/// Only a buffer whose every use is submitted before it is dropped belongs in one: destroying a
+/// buffer that a recorded but unsubmitted command buffer references makes that submit fail.
+/// Staging read buffers qualify, since each is read back (or abandoned with its encoder) before
+/// it goes out of scope.
+pub struct OwnedBuffer(wgpu::Buffer);
+
+impl std::ops::Deref for OwnedBuffer {
+    type Target = wgpu::Buffer;
+
+    fn deref(&self) -> &wgpu::Buffer {
+        &self.0
+    }
+}
+
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        self.0.destroy();
     }
 }
 

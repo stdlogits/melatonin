@@ -1690,6 +1690,9 @@ function __wbg_get_imports() {
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
         },
+        __wbg_destroy_8a62fca90b215bdb: function(arg0) {
+            arg0.destroy();
+        },
         __wbg_destroy_d7cbd1006906693e: function(arg0) {
             arg0.destroy();
         },

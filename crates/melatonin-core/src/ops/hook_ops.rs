@@ -2403,6 +2403,7 @@ impl Ops {
         self.ctx.queue.submit([encoder.finish()]);
 
         let data = tensor.to_vec_f32_async(&self.ctx).await?;
+        tensor.destroy_transient();
         let state = if let Some(slot) = &state_slot {
             let t = state_bank.get(slot).expect("state slot exists");
             Some(t.to_vec_f32_async(&self.ctx).await?)
