@@ -915,6 +915,12 @@ fn parse_input_ids(obj: &Bound<'_, PyAny>) -> PyResult<(usize, Vec<u32>)> {
 
 #[pymethods]
 impl PyModel {
+    /// Load a model checkpoint directory (`safetensors` or MLC `q4f32_1`).
+    ///
+    /// When `weight_dtype="f16"`, 2-D linear projection and token embedding/unembedding matrices
+    /// are packed as IEEE `f16` (accumulated in `f32`), while 1-D parameters (norms, biases,
+    /// DeltaNet `A_log`/`dt_bias`), `wpe.weight`, `conv1d`, per-layer scalars, and 3-D stacked
+    /// MoE expert tensors intentionally stay `f32`.
     #[staticmethod]
     #[pyo3(signature = (checkpoint_dir, weight_dtype=None))]
     fn load(checkpoint_dir: &str, weight_dtype: Option<&str>) -> PyResult<Self> {

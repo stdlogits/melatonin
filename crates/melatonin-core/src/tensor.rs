@@ -20,14 +20,25 @@ impl DType {
     }
 }
 
-/// Storage type of model weights.
+/// Storage precision for 2-D model weight `Matrix` buffers.
+///
+/// Activations, residuals, caches, hooks, and matmul accumulators are always `f32` regardless of
+/// `WeightDtype`. Under `F16`, all 2-D linear projection and token embedding/unembedding matrices
+/// are stored as packed IEEE `f16` (two values per `u32`, unpacked via `unpack2x16float`), while
+/// 1-D parameters (norms, biases, DeltaNet `A_log`/`dt_bias`), learned positional embeddings
+/// (`wpe.weight`), small `conv1d` weights, per-layer scalars, and 3-D stacked sparse MoE expert
+/// tensors intentionally stay `f32` for numerical fidelity at negligible memory cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WeightDtype {
+    /// All weights stored in `f32` (default for native safetensors).
     F32,
+    /// 2-D `Matrix` weights stored as packed IEEE `f16` (default for browser safetensors);
+    /// 1-D norms/biases, `wpe.weight`, `conv1d`, scalars, and 3-D MoE tensors stay `f32`.
     F16,
     /// MLC `q4f32_1`: 4-bit unsigned nibbles packed 8 per `u32` (`[rows, cols / 8]`),
     /// symmetric zero-point `7`, with one `f32` scale per group of 32 input elements
     /// (`[rows, cols / 32]`): `w = (f32((word >> (4 * i)) & 15) - 7.0) * scale[row, col / 32]`.
+    /// Norms and 1-D parameters remain `f32`.
     Q4F32,
 }
 
