@@ -138,3 +138,36 @@ Measured on native Metal via hardware `wgpu::Features::TIMESTAMP_QUERY` around e
    `RMS_NORM_WGSL` runs 109–113 separate passes per decode token (6 per sandwich-norm Gemma-3 layer), dispatching 1 workgroup of 256 threads per row (half idle on `head_dim = 128` QK-norms) with an 8-barrier tree reduction. Note: keep residual-stream sites (`resid_pre`/`resid_mid`/`resid_post`) intact when hooked, and fuse only when the intermediate site has no attached hook.
 8. **Prepared hooks (`PreparedHookProgram`) are not a bottleneck.**
    Six write hooks across 3 layers (`add` + rank-4 `projectOut` at 3 `resid_post` sites) add **0.0–0.9 ms/tok** (within noise on native Metal and Gemma-3 browser), confirming zero-upload preparation works as designed.
+
+---
+
+## v0.5.0 Live-Instrument Read-Path Profile (`stdlogits/drowse-web-gemma3-1b`, Q4)
+
+Measured on Apple M5 Max (macOS, headless Chromium WebGPU on `apple metal-3` and Native Metal `melatonin-py`, 32 steady-state decode steps at `pos = 128`, median of 3 runs after warmup; `L = 26`, `d = 1152`, `V = 262,144`, 8 probe token IDs):
+
+### M4: 26 Last-Position `resid_post` Hook Reads (Before vs. After)
+
+| Workload (`gemma3-1b` Q4, decode `pos = 128`) | Before (v0.4.3) | After (v0.5.0) | Overhead vs. 0 reads |
+|---|---:|---:|---:|
+| **Browser WebGPU — 0 reads, `logits: "last"`** | `9.406 ms` (`106.31 tok/s`) | `9.228 ms` (`108.36 tok/s`) | `1.000×` |
+| **Browser WebGPU — 1 read (`last`), `logits: "last"`** | `9.737 ms` (`102.70 tok/s`) | `9.425 ms` (`106.10 tok/s`) | `1.021×` |
+| **Browser WebGPU — 26 reads (`last`), `logits: "last"`** | `10.559 ms` (`94.70 tok/s`, `1.123×`) | **`9.316 ms` (`107.35 tok/s`)** | **`1.0095×` (`+0.088 ms`)** |
+| **Browser WebGPU — 26 reads (`last`, unprepared), `logits: "last"`** | `10.809 ms` (`92.51 tok/s`, `1.149×`) | `9.291 ms` (`107.64 tok/s`) | `1.0068×` |
+| **Browser WebGPU — 26 reads (`last`), `logits: "none"`** | `8.869 ms` (`112.76 tok/s`) | `8.503 ms` (`117.60 tok/s`) | — |
+| **Native Metal — 0 reads, `logits: "last"`** | `16.376 ms` (`61.07 tok/s`) | `16.125 ms` (`62.02 tok/s`) | `1.000×` |
+| **Native Metal — 26 reads (`last`), `logits: "last"`** | `18.244 ms` (`54.81 tok/s`, `1.114×`) | `17.790 ms` (`56.21 tok/s`) | `1.103×` |
+
+**Profile finding:** The 10× live-instrument slowdown observed in `drowse.ai` (`~117 → 10–13 tok/s`) was **not** primarily caused by the 26 hook reads (`+1.15 ms` before M4, now `+0.088 ms` after packing all hook reads + logits into a single pooled `StagingArena` with 1 `queue.submit`, 1 `map_async`, and direct `copy_buffer_to_buffer` for contiguous position slices). The dominant cost was the **26–34 per-layer `lensRead` calls** (`65.4 ms` for `Promise.all(26× lensRead(topK=64))` pass 1 alone, plus pass-2 missing-token reads, and `767.2 ms` whenever the two-pass certificate fell back to `topK=256`).
+
+### M1: Multi-Layer `lensReadLayers` + Fused Full-Vocab Aggregate (Before vs. After)
+
+| Workload (`gemma3-1b` Q4, 26 layers, 8 probes) | Before (v0.4.3) | After (v0.5.0) | Speedup |
+|---|---:|---:|---:|
+| **Browser WebGPU — `Promise.all(26× lensRead(topK=64))`** | `65.4 ms` | `21.3 ms` *(register-cached `VOCAB_BLOCK_STATS_TOPK`)* | `3.1×` |
+| **Browser WebGPU — `Promise.all(26× lensRead(topK=256))`** | `767.2 ms` | `39.1 ms` *(register-cached `VOCAB_BLOCK_STATS_TOPK`)* | `19.6×` |
+| **Browser WebGPU — `lensReadLayers(topK=8, aggregateTopW=8)`** | `~80–327+ ms` *(two-pass cert)* | **`4.5 ms`** *(1 submit, 1 readback, exact full-vocab)* | **`~18–73×`** |
+| **Browser WebGPU — `lensReadLayers(topK=64, aggregateTopW=64)`** | `~80–327+ ms` *(two-pass cert)* | **`8.8 ms`** *(1 submit, 1 readback, exact full-vocab)* | **`~9–37×`** |
+| **Browser WebGPU — End-to-end decode (26 reads + `lensReadLayers` top-8/agg-8)** | `~90–100 ms` (`~10–11 tok/s`) | **`14.77 ms` (`67.71 tok/s`)** | **`~6×`** |
+| **Native Metal — 26× `lens_read(top_k=64)`** | `84.07 ms` | `32.00 ms` | `2.6×` |
+| **Native Metal — `lens_read_layers(top_k=8, aggregate_top_w=8)`** | — | **`10.42 ms`** | `8.1×` vs. v0.4.3 |
+| **Native Metal — `lens_read_layers(top_k=64, aggregate_top_w=64)`** | — | **`15.65 ms`** | `5.4×` vs. v0.4.3 |

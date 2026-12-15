@@ -1,7 +1,7 @@
 /**
  * `@stdlogits/melatonin` — WebGPU interpretability engine for browser & native.
  */
-import initWasm, { WasmGpuContext, WasmWeightBuilder, } from "./wasm/melatonin_wasm.js";
+import initWasm, { WasmGpuContext, WasmLensMatrixList, WasmWeightBuilder, } from "./wasm/melatonin_wasm.js";
 import { HttpRangeWeightSource, InMemoryWeightSource, streamMlcWeightsToBuilder, streamWeightsToBuilder, } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamMlcWeightsToBuilder, streamWeightsToBuilder, };
@@ -726,6 +726,14 @@ export class MelatoninSae {
     get nFeatures() {
         return this._inner.n_features();
     }
+    /** Whether decoder weights (`wDec`) are resident (`false` for encoder-only SAEs). */
+    get hasDecoder() {
+        return this._inner.has_decoder();
+    }
+    /** Total GPU buffer bytes held by this SAE's weights. */
+    get byteSize() {
+        return this._inner.byte_size();
+    }
     async encode(x, nRows) {
         const arr = toF32(x);
         const rows = nRows ?? Math.floor(arr.length / this.dModel);
@@ -947,6 +955,71 @@ export class MelatoninModel {
         const mat = opts.lensMatrix ? toF32(opts.lensMatrix) : undefined;
         return (await this.inner.lens_read(vecArr, nRows, mat, topK, probes));
     }
+    /**
+     * Batched multi-layer GPU R-lens / logit-lens read over `[nLayers, d_model]` rows and per-layer
+     * resident lens matrices in a single GPU submission and single readback.
+     *
+     * Per-layer semantics match `lensRead` (`p_l = softmax(softcap(W_U · final_norm(h_l @ J_l^T)))`).
+     * When `aggregateTopW` is set (`1..=256`), also computes the exact full-vocabulary top-`w` of
+     * `strength(v) = mean_l p_l(v)` and each winning token's `[w, nLayers]` per-layer probabilities
+     * without a second pass.
+     */
+    async lensReadLayers(vectors, opts = {}) {
+        const vecArr = toF32(vectors);
+        const nLayers = opts.nLayers ?? Math.floor(vecArr.length / this.info.hidden_size);
+        const probes = opts.probeTokenIds
+            ? opts.probeTokenIds instanceof Uint32Array
+                ? opts.probeTokenIds
+                : Uint32Array.from(opts.probeTokenIds)
+            : new Uint32Array(0);
+        const topK = opts.topK ?? 10;
+        const aggW = opts.aggregateTopW && opts.aggregateTopW > 0 ? opts.aggregateTopW : undefined;
+        let matList;
+        if (opts.lensMatrices !== undefined) {
+            matList = new WasmLensMatrixList();
+            try {
+                if (opts.lensMatrices instanceof MelatoninLensMatrix) {
+                    for (let l = 0; l < nLayers; l++) {
+                        const idx = opts.lensLayers ? opts.lensLayers[l] : l;
+                        matList.push(opts.lensMatrices._inner, idx);
+                    }
+                }
+                else {
+                    if (opts.lensMatrices.length !== nLayers) {
+                        throw new Error(`lensReadLayers lensMatrices length (${opts.lensMatrices.length}) != nLayers (${nLayers})`);
+                    }
+                    for (let l = 0; l < nLayers; l++) {
+                        const entry = opts.lensMatrices[l];
+                        if (entry === null || entry === undefined) {
+                            matList.push_identity();
+                        }
+                        else {
+                            const idx = opts.lensLayers ? opts.lensLayers[l] : 0;
+                            matList.push(entry._inner, idx);
+                        }
+                    }
+                }
+            }
+            catch (e) {
+                matList.free();
+                throw e;
+            }
+        }
+        return wrapGpuCall(this.ctx, async () => {
+            return (await this.inner.lens_read_layers(vecArr, nLayers, matList, topK, probes, aggW));
+        });
+    }
+    /**
+     * S-lens embedding-space footprint read over `[nRows, d_model]` residual vectors `h`:
+     * `z(v) = (embed_scale * (u · E[v]) - u · meanE) / sqrt(max(varU, 1e-30))`
+     * where `u = (h - neutralMean) @ kMatrix^T` (or `h - neutralMean` when `kMatrix` is omitted).
+     *
+     * **Orientation of `kMatrix`:** `kMatrix` is row-major `[d_embed, d_resid]` (`[d_model, d_model]`,
+     * matching `lensMatrix` in `lensRead` and PyTorch `nn.Linear`), so row `j` of `kMatrix` is dotted
+     * with `(h - neutralMean)` to produce embedding-basis coordinate `u[j]`. Callers whose S-lens
+     * matrix is stored in `[d_resid, d_embed]` layout for `(h - neutralMean) @ K` must transpose it
+     * before passing `kMatrix` (or before calling `createLensMatrix`).
+     */
     async sLensFootprint(vectors, meanE, opts = {}) {
         const vecArr = toF32(vectors);
         const nRows = opts.nRows ?? Math.floor(vecArr.length / this.info.hidden_size);
@@ -966,8 +1039,18 @@ export class MelatoninModel {
         }
         return (await this.inner.s_lens_footprint(vecArr, nRows, toF32(meanE), opts.kMatrix ? toF32(opts.kMatrix) : undefined, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes));
     }
+    /**
+     * Upload a GPU-resident Sparse Autoencoder (ReLU when `threshold` is omitted, JumpReLU when provided).
+     *
+     * - Omit `wDec` to create an **encoder-only** SAE (roughly halves GPU weight memory; `encode` and
+     *   `encodeTopK` work identically, `bDec` may still be provided when `subtractBDec: true`, and
+     *   calling `decode()` throws an unsupported error).
+     * - `maxAct` (optional `[nFeatures]`): when provided, `encode` and `encodeTopK` divide every
+     *   post-activation feature value by `max(maxAct[j], 1e-30)` (normalized `activation / maxAct`).
+     *   Omit `maxAct` when raw unnormalized activations are desired (matching native drowse's SAE readout).
+     */
     createSae(opts) {
-        const inner = this.inner.create_sae(opts.dModel, opts.nFeatures, toF32(opts.wEnc), toF32(opts.bEnc), toF32(opts.wDec), opts.bDec ? toF32(opts.bDec) : undefined, opts.threshold ? toF32(opts.threshold) : undefined, opts.maxAct ? toF32(opts.maxAct) : undefined, opts.subtractBDec ?? false);
+        const inner = this.inner.create_sae(opts.dModel, opts.nFeatures, toF32(opts.wEnc), toF32(opts.bEnc), opts.wDec ? toF32(opts.wDec) : undefined, opts.bDec ? toF32(opts.bDec) : undefined, opts.threshold ? toF32(opts.threshold) : undefined, opts.maxAct ? toF32(opts.maxAct) : undefined, opts.subtractBDec ?? false);
         return new MelatoninSae(this.inner, inner);
     }
     async topUnits(acts, scalePos, opts = {}) {

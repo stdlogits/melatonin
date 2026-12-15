@@ -127,6 +127,64 @@ export interface LensReadResult {
     probeProbs: Float32Array;
     logsumexp: Float32Array;
 }
+/**
+ * Exact full-vocabulary layer-aggregated top-`w` output from `lensReadLayers`, where
+ * `strength(v) = (1 / nLayers) * sum_{l=0..nLayers-1} p_l(v)`.
+ */
+export interface LensAggregateResult {
+    topW: number;
+    nLayers: number;
+    /** `[topW]` token IDs ranked by `strength(v)` descending (ties broken by lower token ID ascending). */
+    ids: Uint32Array;
+    /** `[topW]` exact `strength(ids[i]) = mean_l p_l(ids[i])` over the full vocabulary. */
+    strengths: Float32Array;
+    /** Flattened `[topW, nLayers]` exact per-layer probabilities `p_l(ids[i])` (row `i` is token `ids[i]`). */
+    perLayerProbs: Float32Array;
+}
+/**
+ * Result of a batched multi-layer R-lens or logit-lens read (`lensReadLayers`) executed in a
+ * single GPU submission and single readback.
+ */
+export interface MultiLayerLensReadResult {
+    nLayers: number;
+    topK: number;
+    /** Flattened `[nLayers, topK]` token IDs ranked by probability descending (ties: id ascending). */
+    topIds: Uint32Array;
+    /** Flattened `[nLayers, topK]` exact full-vocabulary softmax probabilities. */
+    topProbs: Float32Array;
+    /** Flattened `[nLayers, probeTokenIds.length]` exact probabilities for requested probe token IDs. */
+    probeProbs: Float32Array;
+    /** `[nLayers]` exact full-vocabulary `logsumexp` per layer. */
+    logsumexp: Float32Array;
+    /** Exact full-vocabulary fused aggregate when `aggregateTopW > 0`, else `null`. */
+    aggregate: LensAggregateResult | null;
+}
+export interface LensReadLayersOptions {
+    /** Number of layer rows in `vectors` (`[nLayers, hidden_size]`). Defaults to `vectors.length / hidden_size`. */
+    nLayers?: number;
+    /**
+     * Resident GPU lens projection matrices `J_l` (`x_l = h_l @ J_l^T`, row-major `[d_model, d_model]`):
+     * - omit for logit lens (identity for all rows);
+     * - pass a single stacked `MelatoninLensMatrix` (indexed by `lensLayers ?? [0..nLayers-1]`);
+     * - or pass an array of `nLayers` per-layer `MelatoninLensMatrix` handles (`null`/`undefined` entries use identity).
+     */
+    lensMatrices?: MelatoninLensMatrix | ReadonlyArray<MelatoninLensMatrix | null | undefined>;
+    /**
+     * Optional per-row layer index within each `MelatoninLensMatrix`.
+     * For a single stacked handle defaults to `[0, 1, ..., nLayers - 1]`; for a per-layer array defaults to `0` for each handle.
+     */
+    lensLayers?: number[] | Uint32Array;
+    /** Per-layer top-k tokens (`1..=256`, default `10`). */
+    topK?: number;
+    /** Exact probe token IDs evaluated at every layer. */
+    probeTokenIds?: number[] | Uint32Array;
+    /**
+     * When set (`1..=256`), fuses the exact full-vocabulary aggregate `strength(v) = mean_l p_l(v)`
+     * and gathers `[topW, nLayers]` per-layer probabilities for every winning token in the same
+     * GPU submission and readback.
+     */
+    aggregateTopW?: number;
+}
 export interface FootprintReadResult {
     nRows: number;
     topK: number;
@@ -406,6 +464,10 @@ export declare class MelatoninSae {
     constructor(model: WasmModel, inner: WasmSae);
     get dModel(): number;
     get nFeatures(): number;
+    /** Whether decoder weights (`wDec`) are resident (`false` for encoder-only SAEs). */
+    get hasDecoder(): boolean;
+    /** Total GPU buffer bytes held by this SAE's weights. */
+    get byteSize(): number;
     encode(x: Float32Array | number[], nRows?: number): Promise<Float32Array>;
     encodeTopK(x: Float32Array | number[], topK: number, nRows?: number): Promise<SaeTopKResult>;
     decode(acts: Float32Array | number[], nRows?: number): Promise<Float32Array>;
@@ -474,9 +536,37 @@ export declare class MelatoninModel {
         topK?: number;
         probeTokenIds?: number[] | Uint32Array;
     }): Promise<LensReadResult>;
+    /**
+     * Batched multi-layer GPU R-lens / logit-lens read over `[nLayers, d_model]` rows and per-layer
+     * resident lens matrices in a single GPU submission and single readback.
+     *
+     * Per-layer semantics match `lensRead` (`p_l = softmax(softcap(W_U · final_norm(h_l @ J_l^T)))`).
+     * When `aggregateTopW` is set (`1..=256`), also computes the exact full-vocabulary top-`w` of
+     * `strength(v) = mean_l p_l(v)` and each winning token's `[w, nLayers]` per-layer probabilities
+     * without a second pass.
+     */
+    lensReadLayers(vectors: Float32Array | number[], opts?: LensReadLayersOptions): Promise<MultiLayerLensReadResult>;
+    /**
+     * S-lens embedding-space footprint read over `[nRows, d_model]` residual vectors `h`:
+     * `z(v) = (embed_scale * (u · E[v]) - u · meanE) / sqrt(max(varU, 1e-30))`
+     * where `u = (h - neutralMean) @ kMatrix^T` (or `h - neutralMean` when `kMatrix` is omitted).
+     *
+     * **Orientation of `kMatrix`:** `kMatrix` is row-major `[d_embed, d_resid]` (`[d_model, d_model]`,
+     * matching `lensMatrix` in `lensRead` and PyTorch `nn.Linear`), so row `j` of `kMatrix` is dotted
+     * with `(h - neutralMean)` to produce embedding-basis coordinate `u[j]`. Callers whose S-lens
+     * matrix is stored in `[d_resid, d_embed]` layout for `(h - neutralMean) @ K` must transpose it
+     * before passing `kMatrix` (or before calling `createLensMatrix`).
+     */
     sLensFootprint(vectors: Float32Array | number[], meanE: Float32Array | number[], opts?: {
         nRows?: number;
+        /**
+         * Optional row-major `[d_embed, d_resid]` (`[d_model, d_model]`) projection matrix applied as
+         * `u = (h - neutralMean) @ kMatrix^T` (transpose first if stored as `[d_resid, d_embed]` for
+         * right-multiplication `(h - neutralMean) @ K`). Accepts a GPU-resident `MelatoninLensMatrix`
+         * or an inline flat float32 array; omit for identity projection.
+         */
         kMatrix?: MelatoninLensMatrix | Float32Array | number[];
+        /** Layer index within a stacked `MelatoninLensMatrix` `kMatrix` (default `0`). */
         kLayer?: number;
         neutralMean?: Float32Array | number[];
         covE?: Float32Array | number[];
@@ -485,15 +575,39 @@ export declare class MelatoninModel {
         topK?: number;
         probeTokenIds?: number[] | Uint32Array;
     }): Promise<FootprintReadResult>;
+    /**
+     * Upload a GPU-resident Sparse Autoencoder (ReLU when `threshold` is omitted, JumpReLU when provided).
+     *
+     * - Omit `wDec` to create an **encoder-only** SAE (roughly halves GPU weight memory; `encode` and
+     *   `encodeTopK` work identically, `bDec` may still be provided when `subtractBDec: true`, and
+     *   calling `decode()` throws an unsupported error).
+     * - `maxAct` (optional `[nFeatures]`): when provided, `encode` and `encodeTopK` divide every
+     *   post-activation feature value by `max(maxAct[j], 1e-30)` (normalized `activation / maxAct`).
+     *   Omit `maxAct` when raw unnormalized activations are desired (matching native drowse's SAE readout).
+     */
     createSae(opts: {
         dModel: number;
         nFeatures: number;
+        /** Row-major `[nFeatures, dModel]` encoder weight matrix (`pre = x_in @ wEnc^T + bEnc`). */
         wEnc: Float32Array | number[];
+        /** `[nFeatures]` encoder bias vector. */
         bEnc: Float32Array | number[];
-        wDec: Float32Array | number[];
+        /**
+         * Optional row-major `[dModel, nFeatures]` decoder weight matrix (`recon = acts @ wDec^T + bDec`).
+         * Omit to create an encoder-only SAE (halves GPU VRAM; `decode()` will throw).
+         */
+        wDec?: Float32Array | number[];
+        /** Optional `[dModel]` decoder bias vector (also subtracted from inputs when `subtractBDec: true`). */
         bDec?: Float32Array | number[];
+        /** Optional `[nFeatures]` JumpReLU threshold vector (`a > threshold[j] ? a : 0`). Omit for ReLU. */
         threshold?: Float32Array | number[];
+        /**
+         * Optional `[nFeatures]` per-feature maximum activation scale. When provided, every
+         * post-activation feature value is divided by `max(maxAct[j], 1e-30)` during `encode` and
+         * `encodeTopK`. Omit to return raw unnormalized activations (as native drowse's SAE readout does).
+         */
         maxAct?: Float32Array | number[];
+        /** When `true` and `bDec` is provided, subtract `bDec` from input vectors before `wEnc`. */
         subtractBDec?: boolean;
     }): MelatoninSae;
     topUnits(acts: Float32Array | number[], scalePos: Float32Array | number[], opts?: {
