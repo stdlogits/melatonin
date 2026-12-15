@@ -118,7 +118,7 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
 - `dist/`: committed compiled JS, `.d.ts`, and `dist/wasm/melatonin_wasm_bg.wasm` for tag-pinned npm installs (`github:stdlogits/melatonin#vX.Y.Z`, Ledger pattern).
 - `python/melatonin/`: thin Python wrapper (`Model`, `Session`, `HookProgram`, `PreparedHookProgram`, `Sae`, `LensMatrix`, `ForwardOutput`, `GpuTensor`, `HOOK_PROGRAM_WIRE_VERSION`, `HOOK_FLAG_COLD`, `run_custom_wgsl`).
 - `scripts/`: `build_py.sh` (builds `python/build/melatonin_native.so`), `build_wasm.sh` (builds `dist/`), `check_wasm_dist.sh` (verifies committed `dist/` is current), `make_fixtures.py` (generates deterministic tiny random checkpoints into `fixtures/`, gitignored), and `bench_real_models.mjs` (side-by-side Browser WebGPU vs Native Metal benchmark harness for packed f16 and `--q4`).
-- `tests/`: live parity suite against HF `transformers`, `neuron-lens`, and `mlc_q4_torch` (`_parity_helpers.py`, `test_qwen3_parity.py`, `test_qwen3_5_parity.py`, `test_olmo_parity.py`, `test_moe_parity.py`, `test_gemma_parity.py`, `test_gpt_parity.py`, `test_interp_ops_parity.py`, `test_mlc_q4_parity.py`), `browser_smoke.mjs` (headless Chromium WebGPU smoke test vs native `melatonin`), and `browser_real_models.mjs` (real cached HF safetensors + MLC `q4f32_1` checkpoint verification in headless Chromium WebGPU).
+- `tests/`: live parity suite against HF `transformers`, `neuron-lens`, and `mlc_q4_torch` (`_parity_helpers.py`, `test_qwen3_parity.py`, `test_qwen3_5_parity.py`, `test_olmo_parity.py`, `test_moe_parity.py`, `test_gemma_parity.py`, `test_gpt_parity.py`, `test_interp_ops_parity.py`, `test_mlc_q4_parity.py`), `test_tokenizer_parity.mjs` (native Node + headless Chromium HF `tokenizers` added-token parity), `browser_smoke.mjs` (headless Chromium WebGPU smoke test vs native `melatonin`), and `browser_real_models.mjs` (real cached HF safetensors + MLC `q4f32_1` checkpoint verification in headless Chromium WebGPU).
 
 ## Commands
 
@@ -150,6 +150,9 @@ HF_HUB_OFFLINE=1 PYTHONPATH=python:python/build:../neuron-lens:tests \
 
 # Run the headless Chromium WebGPU browser smoke test (f32, packed f16, C2 ops, Tokenizer)
 node tests/browser_smoke.mjs
+
+# Verify TS Tokenizer added-token parity against HF tokenizers in native Node and headless Chromium
+HF_HUB_OFFLINE=1 node tests/test_tokenizer_parity.mjs
 
 # Verify real cached HF safetensors + MLC q4f32_1 checkpoints in headless Chromium WebGPU
 HF_HUB_OFFLINE=1 node tests/browser_real_models.mjs

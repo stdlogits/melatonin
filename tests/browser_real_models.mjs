@@ -136,6 +136,11 @@ const TOKENIZER_TESTS = [
   "In 2026, WebGPU runs 12345 tokens/sec! Hello, world.\nLine 2.",
   "café naïve résumé — 日本語",
   "Gothic: 𐍈 end",
+  "foo<think>bar</think>baz",
+  " <think> hello </think> <tool_call>{}</tool_call>",
+  "<think></think><tool_call></tool_call>",
+  "<thin <think <tool_cal </thin <unuse [multimoda",
+  "a<unused0>b <mask> [multimodal] <unused0><unused1>",
 ];
 
 function findChromiumExecutable() {
