@@ -17,13 +17,14 @@ use std::sync::Arc;
 use crate::device::{GpuContext, UniformArena};
 use crate::kernel::KernelCache;
 use crate::ops::profiler::PassProfiler;
-use crate::tensor::{BufferPool, DType, Tensor};
+use crate::tensor::{BufferPool, DType, StagingArena, StagingPool, Tensor};
 
-/// Core GPU op dispatcher backed by a shared `GpuContext`, `KernelCache`, and `BufferPool`.
+/// Core GPU op dispatcher backed by a shared `GpuContext`, `KernelCache`, `BufferPool`, and `StagingPool`.
 pub struct Ops {
     pub ctx: Arc<GpuContext>,
     pub kernels: Arc<KernelCache>,
     pub pool: Arc<BufferPool>,
+    pub staging_pool: Arc<StagingPool>,
     pub profiler: PassProfiler,
 }
 
@@ -31,13 +32,24 @@ impl Ops {
     pub fn new(ctx: Arc<GpuContext>) -> Arc<Self> {
         let kernels = KernelCache::new(Arc::clone(&ctx));
         let pool = BufferPool::new(Arc::clone(&ctx));
+        let staging_pool = StagingPool::new(Arc::clone(&ctx));
         let profiler = PassProfiler::new(&ctx);
         Arc::new(Self {
             ctx,
             kernels,
             pool,
+            staging_pool,
             profiler,
         })
+    }
+
+    /// Create a per-submission `StagingArena` backed by this `Ops`'s reusable `StagingPool`.
+    pub fn new_staging_arena(&self, initial_hint: u64) -> StagingArena {
+        StagingArena::new(
+            Arc::clone(&self.ctx),
+            Arc::clone(&self.staging_pool),
+            initial_hint,
+        )
     }
 
     /// Begin a compute pass, attaching hardware timestamp queries only when `profiler` is active.

@@ -302,7 +302,7 @@ impl GpuContext {
         }
     }
 
-    fn classify_map_error(&self, raw: String) -> MelatoninError {
+    pub(crate) fn classify_map_error(&self, raw: String) -> MelatoninError {
         if let Some(info) = self.device_lost_info() {
             return MelatoninError::DeviceLost {
                 reason: info.reason,

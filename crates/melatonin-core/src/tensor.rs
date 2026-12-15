@@ -127,6 +127,238 @@ impl BufferPool {
     }
 }
 
+/// Size-bucketed pool of reusable `MAP_READ | COPY_DST` staging buffers so steady-state decode
+/// readbacks (hook reads, logits, lens reads) avoid per-token staging buffer creation and map
+/// everything through a single `map_async` roundtrip.
+pub struct StagingPool {
+    ctx: Arc<GpuContext>,
+    free: Mutex<HashMap<u64, Vec<wgpu::Buffer>>>,
+}
+
+const STAGING_MIN_BUCKET_BYTES: u64 = 256 * 1024;
+const STAGING_MAX_POOLED_BYTES: u64 = 16 * 1024 * 1024;
+const STAGING_MAX_POOLED_PER_BUCKET: usize = 4;
+
+impl StagingPool {
+    pub fn new(ctx: Arc<GpuContext>) -> Arc<Self> {
+        Arc::new(Self {
+            ctx,
+            free: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn bucket_size(min_bytes: u64) -> u64 {
+        let clamped = min_bytes.max(STAGING_MIN_BUCKET_BYTES);
+        if clamped <= STAGING_MAX_POOLED_BYTES {
+            clamped.next_power_of_two()
+        } else {
+            // Round up to 4-byte WebGPU copy alignment; oversized one-off buffers are not pooled.
+            (clamped + 3) & !3
+        }
+    }
+
+    pub fn acquire(&self, min_bytes: u64) -> (wgpu::Buffer, u64) {
+        let cap = Self::bucket_size(min_bytes);
+        if cap <= STAGING_MAX_POOLED_BYTES {
+            let mut map = self.free.lock().unwrap();
+            if let Some(buf) = map.get_mut(&cap).and_then(Vec::pop) {
+                return (buf, cap);
+            }
+        }
+        let buf = self.ctx.create_staging_read_buffer("staging-arena", cap);
+        (buf, cap)
+    }
+
+    /// Return an unmapped staging buffer to the pool. Callers MUST call `buffer.unmap()` first
+    /// if the buffer was mapped.
+    pub fn release(&self, buf: wgpu::Buffer, cap: u64) {
+        if cap > STAGING_MAX_POOLED_BYTES {
+            return;
+        }
+        let mut map = self.free.lock().unwrap();
+        let bucket = map.entry(cap).or_default();
+        if bucket.len() < STAGING_MAX_POOLED_PER_BUCKET {
+            bucket.push(buf);
+        }
+    }
+}
+
+/// Handle to a byte slice scheduled inside a `StagingArena`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StagingSlice {
+    pub chunk_idx: usize,
+    pub byte_offset: u64,
+    pub byte_len: u64,
+}
+
+struct StagingChunk {
+    buffer: wgpu::Buffer,
+    capacity: u64,
+    used: u64,
+}
+
+/// Packs multiple GPU-to-CPU readbacks from one `CommandEncoder` into a single pooled `MAP_READ`
+/// staging buffer (growing into additional chunks only if a forward exceeds the initial chunk),
+/// reading everything back in a single `map_async` batch.
+pub struct StagingArena {
+    ctx: Arc<GpuContext>,
+    pool: Arc<StagingPool>,
+    initial_hint: u64,
+    chunks: Vec<StagingChunk>,
+}
+
+impl StagingArena {
+    pub fn new(ctx: Arc<GpuContext>, pool: Arc<StagingPool>, initial_hint: u64) -> Self {
+        Self {
+            ctx,
+            pool,
+            initial_hint,
+            chunks: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chunks.iter().all(|c| c.used == 0)
+    }
+
+    pub fn num_chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    fn alloc(&mut self, byte_len: u64) -> (usize, u64) {
+        let aligned = (byte_len + 3) & !3;
+        if let Some((idx, chunk)) = self
+            .chunks
+            .iter_mut()
+            .enumerate()
+            .last()
+            .filter(|(_, c)| c.used + aligned <= c.capacity)
+        {
+            let offset = chunk.used;
+            chunk.used += aligned;
+            return (idx, offset);
+        }
+        let min_bytes = if self.chunks.is_empty() {
+            aligned.max(self.initial_hint)
+        } else {
+            aligned
+        };
+        let (buffer, capacity) = self.pool.acquire(min_bytes);
+        let idx = self.chunks.len();
+        self.chunks.push(StagingChunk {
+            buffer,
+            capacity,
+            used: aligned,
+        });
+        (idx, 0)
+    }
+
+    /// Record `copy_buffer_to_buffer` from `src[src_offset..src_offset+byte_len]` into this arena.
+    pub fn stage_copy(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::Buffer,
+        src_offset: u64,
+        byte_len: u64,
+    ) -> StagingSlice {
+        if byte_len == 0 {
+            return StagingSlice::default();
+        }
+        let (chunk_idx, byte_offset) = self.alloc(byte_len);
+        encoder.copy_buffer_to_buffer(
+            src,
+            src_offset,
+            &self.chunks[chunk_idx].buffer,
+            byte_offset,
+            byte_len,
+        );
+        StagingSlice {
+            chunk_idx,
+            byte_offset,
+            byte_len,
+        }
+    }
+
+    /// Map all used chunks in parallel, invoke `reader` with direct byte views of each chunk,
+    /// then unmap and return every chunk to the `StagingPool`.
+    pub async fn map_and_read_async<F, T>(self, reader: F) -> Result<T>
+    where
+        F: FnOnce(&[&[u8]]) -> T,
+    {
+        if self.is_empty() {
+            let empty: Vec<&[u8]> = vec![&[]; self.chunks.len()];
+            let out = reader(&empty);
+            for chunk in self.chunks {
+                self.pool.release(chunk.buffer, chunk.capacity);
+            }
+            return Ok(out);
+        }
+        self.ctx.check_not_lost()?;
+
+        let mut receivers = Vec::with_capacity(self.chunks.len());
+        for chunk in &self.chunks {
+            if chunk.used == 0 {
+                receivers.push(None);
+                continue;
+            }
+            let slice = chunk.buffer.slice(..chunk.used);
+            let (tx, rx) = futures_channel::oneshot::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            receivers.push(Some(rx));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+
+        for rx in receivers.into_iter().flatten() {
+            let map_res = rx
+                .await
+                .map_err(|_| self.ctx.classify_map_error("map_async channel dropped".into()))?;
+            map_res.map_err(|e| self.ctx.classify_map_error(format!("{e:?}")))?;
+        }
+
+        let mut views = Vec::with_capacity(self.chunks.len());
+        for chunk in &self.chunks {
+            if chunk.used > 0 {
+                let view = chunk
+                    .buffer
+                    .slice(..chunk.used)
+                    .get_mapped_range()
+                    .map_err(|e| self.ctx.classify_map_error(format!("{e:?}")))?;
+                views.push(Some(view));
+            } else {
+                views.push(None);
+            }
+        }
+        let byte_slices: Vec<&[u8]> = views.iter().map(|v| v.as_deref().unwrap_or(&[])).collect();
+        let out = reader(&byte_slices);
+        drop(byte_slices);
+        drop(views);
+
+        for chunk in self.chunks {
+            if chunk.used > 0 {
+                chunk.buffer.unmap();
+            }
+            self.pool.release(chunk.buffer, chunk.capacity);
+        }
+        Ok(out)
+    }
+
+    /// Extract a `StagingSlice` as `&[u8]` from the mapped chunk byte slices.
+    pub fn slice_bytes<'a>(chunks: &'a [&'a [u8]], s: StagingSlice) -> &'a [u8] {
+        if s.byte_len == 0 {
+            return &[];
+        }
+        let start = s.byte_offset as usize;
+        let end = start + s.byte_len as usize;
+        &chunks[s.chunk_idx][start..end]
+    }
+}
+
 /// GPU storage buffer optionally backed by a `BufferPool`.
 pub struct PooledBuffer {
     buffer: Option<wgpu::Buffer>,

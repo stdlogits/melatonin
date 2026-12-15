@@ -9,7 +9,8 @@ use crate::cache::{DeltaNetCache, KvCache, LayerCache, Session};
 use crate::device::{GpuContext, UniformArena};
 use crate::error::{MelatoninError, Result};
 use crate::hooks::{
-    ForwardOutput, HookProgram, LogitsMode, Phase, PreparedHookProgram, RunContext,
+    ForwardOutput, HookProgram, HostForwardOutput, LogitsMode, Phase, PreparedHookProgram,
+    RunContext,
 };
 use crate::model::ModelInfo;
 use crate::ops::Ops;
@@ -420,6 +421,7 @@ impl DecoderModel {
         hooks: &'a HookProgram,
         prepared: Option<&'a PreparedHookProgram>,
         logits_mode: &LogitsMode,
+        staging_hint: u64,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformArena,
     ) -> Result<(Tensor, HookRunner<'a>)> {
@@ -486,16 +488,23 @@ impl DecoderModel {
             HookRunner::new(&self.ops, hooks, run_ctx, None)
         };
 
-        let (logits, pending_reads, gpu_cache, payload_uploads) = {
+        let (logits, staging, pending_reads, gpu_cache, payload_uploads) = {
             let mut local_runner = if let Some(prep) = prepared {
-                HookRunner::with_prepared(
+                HookRunner::with_prepared_staging_hint(
                     &self.ops,
                     prep,
                     run_ctx,
                     Some(&active_session.state_bank),
+                    staging_hint,
                 )
             } else {
-                HookRunner::new(&self.ops, hooks, run_ctx, Some(&active_session.state_bank))
+                HookRunner::new_with_staging_hint(
+                    &self.ops,
+                    hooks,
+                    run_ctx,
+                    Some(&active_session.state_bank),
+                    staging_hint,
+                )
             };
 
             // Embeddings
@@ -773,8 +782,17 @@ impl DecoderModel {
                                 self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
                             drop(x);
                             local_runner.visit("norm_final", &norm_final, encoder, uniforms)?;
-                            self.ops
-                                .gather_token_rows(encoder, uniforms, &norm_final, &last_pos)?
+                            if seq_len == 1 {
+                                norm_final
+                            } else {
+                                self.ops
+                                    .gather_token_rows(encoder, uniforms, &norm_final, &last_pos)?
+                            }
+                        } else if seq_len == 1 {
+                            let normed =
+                                self.norm_final.apply(&self.ops, encoder, uniforms, &x)?;
+                            drop(x);
+                            normed
                         } else {
                             let x_sel = self
                                 .ops
@@ -863,6 +881,7 @@ impl DecoderModel {
 
             (
                 logits,
+                local_runner.staging,
                 local_runner.pending_reads,
                 local_runner.gpu_cache,
                 local_runner.payload_uploads,
@@ -873,6 +892,7 @@ impl DecoderModel {
         if phase == Phase::Decode {
             active_session.step += 1;
         }
+        runner.staging = staging;
         runner.pending_reads = pending_reads;
         runner.gpu_cache = gpu_cache;
         runner.payload_uploads = payload_uploads;
@@ -1479,6 +1499,7 @@ impl DecoderModel {
             hooks,
             None,
             logits_mode,
+            0,
             &mut encoder,
             &mut uniforms,
         )?;
@@ -1489,6 +1510,80 @@ impl DecoderModel {
         let (reads, gpu_cache) = runner.finish_reads_async().await?;
         Ok(ForwardOutput {
             logits,
+            reads,
+            gpu_cache,
+        })
+    }
+
+    fn estimate_host_staging_hint(
+        &self,
+        input_ids_len: usize,
+        batch_size: usize,
+        logits_mode: &LogitsMode,
+        read_logits: bool,
+    ) -> u64 {
+        let logits_rows = if !read_logits || batch_size == 0 {
+            0
+        } else {
+            let seq_len = input_ids_len / batch_size;
+            match logits_mode {
+                LogitsMode::None => 0,
+                LogitsMode::Last => batch_size,
+                LogitsMode::All => batch_size * seq_len,
+                LogitsMode::Positions(p) => batch_size * p.len(),
+            }
+        };
+        let logits_bytes = (logits_rows * self.info.vocab_size * std::mem::size_of::<f32>()) as u64;
+        (logits_bytes + 256 * 1024).min(16 * 1024 * 1024)
+    }
+
+    pub async fn forward_to_host_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+        logits_mode: &LogitsMode,
+        read_logits: bool,
+    ) -> Result<HostForwardOutput> {
+        let hint =
+            self.estimate_host_staging_hint(input_ids.len(), batch_size, logits_mode, read_logits);
+        let mut uniforms = self.ops.new_uniform_arena();
+        let mut encoder =
+            self.ops
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("decoder-forward-host"),
+                });
+
+        let (logits, mut runner) = self.encode_forward(
+            input_ids,
+            batch_size,
+            session,
+            hooks,
+            None,
+            logits_mode,
+            hint,
+            &mut encoder,
+            &mut uniforms,
+        )?;
+        let logits_shape = logits.shape().to_vec();
+        let logits_slice = if read_logits && logits.numel() > 0 {
+            Some(runner.stage_tensor_copy(&logits, &mut encoder))
+        } else {
+            None
+        };
+        drop(logits);
+
+        uniforms.upload();
+        self.ops.ctx.queue.submit([encoder.finish()]);
+
+        let (logits_vec, reads, gpu_cache) =
+            runner.finish_reads_with_logits_async(logits_slice).await?;
+        Ok(HostForwardOutput {
+            logits: logits_vec,
+            logits_shape,
             reads,
             gpu_cache,
         })
@@ -1535,6 +1630,7 @@ impl DecoderModel {
             prepared.program(),
             Some(prepared),
             logits_mode,
+            0,
             &mut encoder,
             &mut uniforms,
         )?;
@@ -1547,6 +1643,62 @@ impl DecoderModel {
         Ok((
             ForwardOutput {
                 logits,
+                reads,
+                gpu_cache,
+            },
+            uploads,
+        ))
+    }
+
+    pub async fn forward_prepared_to_host_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        prepared: &PreparedHookProgram,
+        logits_mode: &LogitsMode,
+        read_logits: bool,
+    ) -> Result<(HostForwardOutput, usize)> {
+        let hint =
+            self.estimate_host_staging_hint(input_ids.len(), batch_size, logits_mode, read_logits);
+        let mut uniforms = self.ops.new_uniform_arena();
+        let mut encoder =
+            self.ops
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("decoder-forward-prepared-host"),
+                });
+
+        let (logits, mut runner) = self.encode_forward(
+            input_ids,
+            batch_size,
+            session,
+            prepared.program(),
+            Some(prepared),
+            logits_mode,
+            hint,
+            &mut encoder,
+            &mut uniforms,
+        )?;
+        let uploads = runner.payload_uploads;
+        let logits_shape = logits.shape().to_vec();
+        let logits_slice = if read_logits && logits.numel() > 0 {
+            Some(runner.stage_tensor_copy(&logits, &mut encoder))
+        } else {
+            None
+        };
+        drop(logits);
+
+        uniforms.upload();
+        self.ops.ctx.queue.submit([encoder.finish()]);
+
+        let (logits_vec, reads, gpu_cache) =
+            runner.finish_reads_with_logits_async(logits_slice).await?;
+        Ok((
+            HostForwardOutput {
+                logits: logits_vec,
+                logits_shape,
                 reads,
                 gpu_cache,
             },
@@ -1592,6 +1744,7 @@ impl DecoderModel {
                 prepared.program(),
                 Some(&prepared),
                 &LogitsMode::Last,
+                0,
                 &mut encoder,
                 &mut uniforms,
             )?;

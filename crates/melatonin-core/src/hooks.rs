@@ -616,3 +616,12 @@ impl PreparedHookProgram {
         self.buffers.len()
     }
 }
+
+/// Output of a forward pass whose logits and hook reads were coalesced into a single GPU-to-CPU
+/// staging readback (`forward_to_host_*` / `forward_prepared_to_host_*`).
+pub struct HostForwardOutput {
+    pub logits: Vec<f32>,
+    pub logits_shape: Vec<usize>,
+    pub reads: HashMap<String, ReadResult>,
+    pub gpu_cache: HashMap<String, Tensor>,
+}

@@ -15,9 +15,9 @@ pub use cache::{LayerCache, Session, StateBank};
 pub use device::{DeviceLostInfo, GpuContext};
 pub use error::{MelatoninError, Result};
 pub use hooks::{
-    CustomWorkgroups, ForwardOutput, HOOK_FLAG_COLD, HookAction, HookProgram, LogitsMode,
-    PatchSource, Phase, PhaseFilter, PositionSpec, PreparedHookProgram, ReadResult, ReadSpec,
-    RunContext, SiteAction, WriteOp,
+    CustomWorkgroups, ForwardOutput, HOOK_FLAG_COLD, HookAction, HookProgram, HostForwardOutput,
+    LogitsMode, PatchSource, Phase, PhaseFilter, PositionSpec, PreparedHookProgram, ReadResult,
+    ReadSpec, RunContext, SiteAction, WriteOp,
 };
 pub use mlc::{
     MlcModelMeta, decode_mlc_f32_bytes, decode_mlc_u32_bytes, normalize_mlc_config,

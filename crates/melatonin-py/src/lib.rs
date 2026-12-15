@@ -1053,30 +1053,52 @@ impl PyModel {
             None => {
                 let empty = HookProgram::new();
                 self.inner
-                    .forward_with_logits_blocking(&ids, batch, sess, &empty, &logits_mode)
+                    .forward_to_host_blocking(
+                        &ids,
+                        batch,
+                        sess,
+                        &empty,
+                        &logits_mode,
+                        want_logits,
+                    )
                     .map_err(to_py_err)?
             }
             Some(obj) if obj.is_none() => {
                 let empty = HookProgram::new();
                 self.inner
-                    .forward_with_logits_blocking(&ids, batch, sess, &empty, &logits_mode)
+                    .forward_to_host_blocking(
+                        &ids,
+                        batch,
+                        sess,
+                        &empty,
+                        &logits_mode,
+                        want_logits,
+                    )
                     .map_err(to_py_err)?
             }
             Some(obj) => {
                 if let Ok(prep) = obj.extract::<PyRef<'_, PyPreparedHookProgram>>() {
                     self.inner
-                        .forward_prepared_with_logits_blocking(
+                        .forward_prepared_to_host_blocking(
                             &ids,
                             batch,
                             sess,
                             &prep.inner,
                             &logits_mode,
+                            want_logits,
                         )
                         .map_err(to_py_err)?
                         .0
                 } else if let Ok(prog) = obj.extract::<PyRef<'_, PyHookProgram>>() {
                     self.inner
-                        .forward_with_logits_blocking(&ids, batch, sess, &prog.inner, &logits_mode)
+                        .forward_to_host_blocking(
+                            &ids,
+                            batch,
+                            sess,
+                            &prog.inner,
+                            &logits_mode,
+                            want_logits,
+                        )
                         .map_err(to_py_err)?
                 } else {
                     return Err(PyValueError::new_err(
@@ -1086,7 +1108,7 @@ impl PyModel {
             }
         };
 
-        self.wrap_forward_output(py, out, want_logits)
+        self.wrap_host_forward_output(py, out, want_logits)
     }
 
     fn prepare_hooks(&self, hooks: &PyHookProgram) -> PyResult<PyPreparedHookProgram> {
@@ -1123,9 +1145,16 @@ impl PyModel {
         let (logits_mode, want_logits) = parse_logits_mode(logits, return_logits, logits_hooked)?;
         let (out, uploads) = self
             .inner
-            .forward_prepared_with_logits_blocking(&ids, batch, sess, &prepared.inner, &logits_mode)
+            .forward_prepared_to_host_blocking(
+                &ids,
+                batch,
+                sess,
+                &prepared.inner,
+                &logits_mode,
+                want_logits,
+            )
             .map_err(to_py_err)?;
-        Ok((self.wrap_forward_output(py, out, want_logits)?, uploads))
+        Ok((self.wrap_host_forward_output(py, out, want_logits)?, uploads))
     }
 
     fn create_lens_matrix(&self, matrix: &Bound<'_, PyAny>) -> PyResult<PyLensMatrix> {
@@ -1770,18 +1799,14 @@ impl PyModel {
 }
 
 impl PyModel {
-    fn wrap_forward_output<'py>(
+    fn wrap_host_forward_output<'py>(
         &self,
         py: Python<'py>,
-        out: melatonin_core::ForwardOutput,
+        out: melatonin_core::HostForwardOutput,
         return_logits: bool,
     ) -> PyResult<PyForwardOutput> {
         let logits = if return_logits {
-            let data = out
-                .logits
-                .to_vec_f32_blocking(self.inner.ctx())
-                .map_err(to_py_err)?;
-            Some(vec_to_numpy(py, out.logits.shape(), data)?)
+            Some(vec_to_numpy(py, &out.logits_shape, out.logits)?)
         } else {
             None
         };

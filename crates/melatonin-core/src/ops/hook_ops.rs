@@ -16,7 +16,7 @@ use crate::ops::shaders::{
     HOOK_SET_UNITS_WGSL, HOOK_UNIT_MEANS_WGSL,
 };
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
-use crate::tensor::{DType, Tensor};
+use crate::tensor::{DType, StagingArena, StagingSlice, Tensor};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -152,13 +152,45 @@ pub struct HookContextUniform {
     pub uniforms: [u32; 8],
 }
 
-/// Pending asynchronous staging readback scheduled during a forward pass.
+/// Pending asynchronous staging readback scheduled during a forward pass into the shared
+/// `StagingArena`.
 pub struct PendingRead {
     pub tag: String,
     pub shape: Vec<usize>,
-    pub staging: wgpu::Buffer,
+    pub slice: StagingSlice,
     pub numel: usize,
     pub dtype: DType,
+}
+
+/// If `pos` selects a contiguous byte range inside `[batch, seq_len, dim]` (`elem_bytes` per
+/// element), return `Some((src_byte_offset, byte_len))` so the read/cache can copy directly via
+/// `copy_buffer_to_buffer` with zero `gather_rows` shader dispatch or position buffer upload.
+fn contiguous_slice_bytes(
+    batch: usize,
+    seq_len: usize,
+    dim: usize,
+    pos: &[u32],
+    elem_bytes: usize,
+) -> Option<(u64, u64)> {
+    if pos.is_empty() {
+        return Some((0, 0));
+    }
+    let first = pos[0] as usize;
+    let is_contiguous = pos
+        .iter()
+        .enumerate()
+        .all(|(i, &p)| p as usize == first + i);
+    if !is_contiguous {
+        return None;
+    }
+    if first == 0 && pos.len() == seq_len {
+        return Some((0, (batch * seq_len * dim * elem_bytes) as u64));
+    }
+    if batch == 1 {
+        let row_bytes = (dim * elem_bytes) as u64;
+        return Some(((first as u64) * row_bytes, (pos.len() as u64) * row_bytes));
+    }
+    None
 }
 
 impl PreparedHookProgram {
@@ -367,7 +399,7 @@ impl PreparedHookProgram {
 }
 
 /// Executes attached hooks at named sites during a forward pass, collecting pending staging
-/// readbacks and GPU-cached tensors.
+/// readbacks (packed into a shared `StagingArena`) and GPU-cached tensors.
 pub struct HookRunner<'a> {
     ops: &'a Ops,
     program: &'a HookProgram,
@@ -375,6 +407,7 @@ pub struct HookRunner<'a> {
     run_ctx: RunContext,
     cold: bool,
     state_bank: Option<&'a StateBank>,
+    pub staging: StagingArena,
     pub pending_reads: Vec<PendingRead>,
     pub gpu_cache: HashMap<String, Tensor>,
     /// Number of host-to-GPU payload uploads performed during this pass (`0` for prepared decode steps).
@@ -388,6 +421,16 @@ impl<'a> HookRunner<'a> {
         run_ctx: RunContext,
         state_bank: Option<&'a StateBank>,
     ) -> Self {
+        Self::new_with_staging_hint(ops, program, run_ctx, state_bank, 0)
+    }
+
+    pub fn new_with_staging_hint(
+        ops: &'a Ops,
+        program: &'a HookProgram,
+        run_ctx: RunContext,
+        state_bank: Option<&'a StateBank>,
+        staging_hint: u64,
+    ) -> Self {
         Self {
             ops,
             program,
@@ -395,6 +438,7 @@ impl<'a> HookRunner<'a> {
             cold: run_ctx.is_cold(),
             run_ctx,
             state_bank,
+            staging: ops.new_staging_arena(staging_hint),
             pending_reads: Vec::new(),
             gpu_cache: HashMap::new(),
             payload_uploads: 0,
@@ -407,6 +451,16 @@ impl<'a> HookRunner<'a> {
         run_ctx: RunContext,
         state_bank: Option<&'a StateBank>,
     ) -> Self {
+        Self::with_prepared_staging_hint(ops, prepared, run_ctx, state_bank, 0)
+    }
+
+    pub fn with_prepared_staging_hint(
+        ops: &'a Ops,
+        prepared: &'a PreparedHookProgram,
+        run_ctx: RunContext,
+        state_bank: Option<&'a StateBank>,
+        staging_hint: u64,
+    ) -> Self {
         Self {
             ops,
             program: &prepared.program,
@@ -414,10 +468,23 @@ impl<'a> HookRunner<'a> {
             cold: run_ctx.is_cold(),
             run_ctx,
             state_bank,
+            staging: ops.new_staging_arena(staging_hint),
             pending_reads: Vec::new(),
             gpu_cache: HashMap::new(),
             payload_uploads: 0,
         }
+    }
+
+    /// Stage an additional GPU tensor (such as `logits`) into the same packed `StagingArena`
+    /// so it is read back alongside all hook reads in a single `queue.submit` and `map_async`.
+    pub fn stage_tensor_copy(
+        &mut self,
+        tensor: &Tensor,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> StagingSlice {
+        let byte_len = tensor.byte_size();
+        self.staging
+            .stage_copy(encoder, tensor.buffer(), 0, byte_len)
     }
 
     /// Explicitly override the `HOOK_FLAG_COLD` hint exposed in `HookContext::flags`.
@@ -653,23 +720,13 @@ impl<'a> HookRunner<'a> {
                     ReadSpec::Full => {
                         if is_identity {
                             let byte_len = tensor.byte_size();
-                            let staging = self
-                                .ops
-                                .ctx
-                                .create_staging_read_buffer(&format!("read:{tag}"), byte_len);
-                            if byte_len > 0 {
-                                encoder.copy_buffer_to_buffer(
-                                    tensor.buffer(),
-                                    0,
-                                    &staging,
-                                    0,
-                                    byte_len,
-                                );
-                            }
+                            let slice =
+                                self.staging
+                                    .stage_copy(encoder, tensor.buffer(), 0, byte_len);
                             self.pending_reads.push(PendingRead {
                                 tag: tag.to_owned(),
                                 shape: tensor.shape().to_vec(),
-                                staging,
+                                slice,
                                 numel: tensor.numel(),
                                 dtype: tensor.dtype(),
                             });
@@ -678,16 +735,32 @@ impl<'a> HookRunner<'a> {
                             out_shape.extend_from_slice(&trailing);
                             let numel: usize = out_shape.iter().product();
                             if local_pos.is_empty() {
-                                let staging = self
-                                    .ops
-                                    .ctx
-                                    .create_staging_read_buffer(&format!("read:{tag}"), 4);
                                 self.pending_reads.push(PendingRead {
                                     tag: tag.to_owned(),
                                     shape: out_shape,
-                                    staging,
+                                    slice: StagingSlice::default(),
                                     numel: 0,
-                                    dtype: DType::F32,
+                                    dtype: tensor.dtype(),
+                                });
+                            } else if let Some((src_off, byte_len)) = contiguous_slice_bytes(
+                                batch,
+                                compact_seq,
+                                dim,
+                                &local_pos,
+                                tensor.dtype().byte_size(),
+                            ) {
+                                let slice = self.staging.stage_copy(
+                                    encoder,
+                                    tensor.buffer(),
+                                    src_off,
+                                    byte_len,
+                                );
+                                self.pending_reads.push(PendingRead {
+                                    tag: tag.to_owned(),
+                                    shape: out_shape,
+                                    slice,
+                                    numel,
+                                    dtype: tensor.dtype(),
                                 });
                             } else {
                                 let gathered = self.gather_rows(
@@ -699,22 +772,16 @@ impl<'a> HookRunner<'a> {
                                     encoder,
                                     uniforms,
                                 )?;
-                                let byte_len = gathered.byte_size();
-                                let staging = self
-                                    .ops
-                                    .ctx
-                                    .create_staging_read_buffer(&format!("read:{tag}"), byte_len);
-                                encoder.copy_buffer_to_buffer(
+                                let slice = self.staging.stage_copy(
+                                    encoder,
                                     gathered.buffer(),
                                     0,
-                                    &staging,
-                                    0,
-                                    byte_len,
+                                    gathered.byte_size(),
                                 );
                                 self.pending_reads.push(PendingRead {
                                     tag: tag.to_owned(),
                                     shape: out_shape,
-                                    staging,
+                                    slice,
                                     numel,
                                     dtype: DType::F32,
                                 });
@@ -842,17 +909,13 @@ impl<'a> HookRunner<'a> {
             ReadSpec::Full => {
                 if matches!(positions, PositionSpec::All) {
                     let byte_len = tensor.byte_size();
-                    let staging = self
-                        .ops
-                        .ctx
-                        .create_staging_read_buffer(&format!("read:{tag}"), byte_len);
-                    if byte_len > 0 {
-                        encoder.copy_buffer_to_buffer(tensor.buffer(), 0, &staging, 0, byte_len);
-                    }
+                    let slice = self
+                        .staging
+                        .stage_copy(encoder, tensor.buffer(), 0, byte_len);
                     self.pending_reads.push(PendingRead {
                         tag: tag.to_owned(),
                         shape: tensor.shape().to_vec(),
-                        staging,
+                        slice,
                         numel: tensor.numel(),
                         dtype: tensor.dtype(),
                     });
@@ -865,32 +928,45 @@ impl<'a> HookRunner<'a> {
                 out_shape.extend_from_slice(&trailing);
                 let numel: usize = out_shape.iter().product();
                 if pos.is_empty() {
-                    let staging = self
-                        .ops
-                        .ctx
-                        .create_staging_read_buffer(&format!("read:{tag}"), 4);
                     self.pending_reads.push(PendingRead {
                         tag: tag.to_owned(),
                         shape: out_shape,
-                        staging,
+                        slice: StagingSlice::default(),
                         numel: 0,
-                        dtype: DType::F32,
+                        dtype: tensor.dtype(),
+                    });
+                    return Ok(());
+                }
+
+                if let Some((src_off, byte_len)) = contiguous_slice_bytes(
+                    batch,
+                    seq_len,
+                    dim,
+                    &pos,
+                    tensor.dtype().byte_size(),
+                ) {
+                    let slice =
+                        self.staging
+                            .stage_copy(encoder, tensor.buffer(), src_off, byte_len);
+                    self.pending_reads.push(PendingRead {
+                        tag: tag.to_owned(),
+                        shape: out_shape,
+                        slice,
+                        numel,
+                        dtype: tensor.dtype(),
                     });
                     return Ok(());
                 }
 
                 let gathered =
                     self.gather_rows(tensor, batch, seq_len, dim, &pos, encoder, uniforms)?;
-                let byte_len = gathered.byte_size();
-                let staging = self
-                    .ops
-                    .ctx
-                    .create_staging_read_buffer(&format!("read:{tag}"), byte_len);
-                encoder.copy_buffer_to_buffer(gathered.buffer(), 0, &staging, 0, byte_len);
+                let slice =
+                    self.staging
+                        .stage_copy(encoder, gathered.buffer(), 0, gathered.byte_size());
                 self.pending_reads.push(PendingRead {
                     tag: tag.to_owned(),
                     shape: out_shape,
-                    staging,
+                    slice,
                     numel,
                     dtype: DType::F32,
                 });
@@ -951,14 +1027,10 @@ impl<'a> HookRunner<'a> {
         };
         let numel: usize = out_shape.iter().product();
         if numel == 0 {
-            let staging = self
-                .ops
-                .ctx
-                .create_staging_read_buffer(&format!("read:{tag}"), 4);
             self.pending_reads.push(PendingRead {
                 tag: tag.to_owned(),
                 shape: out_shape,
-                staging,
+                slice: StagingSlice::default(),
                 numel: 0,
                 dtype: DType::F32,
             });
@@ -1040,16 +1112,13 @@ impl<'a> HookRunner<'a> {
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
-        let byte_len = gathered.byte_size();
-        let staging = self
-            .ops
-            .ctx
-            .create_staging_read_buffer(&format!("read:{tag}"), byte_len);
-        encoder.copy_buffer_to_buffer(gathered.buffer(), 0, &staging, 0, byte_len);
+        let slice = self
+            .staging
+            .stage_copy(encoder, gathered.buffer(), 0, gathered.byte_size());
         self.pending_reads.push(PendingRead {
             tag: tag.to_owned(),
             shape: out_shape,
-            staging,
+            slice,
             numel,
             dtype: DType::F32,
         });
@@ -1091,6 +1160,27 @@ impl<'a> HookRunner<'a> {
                 DType::F32,
             );
             self.gpu_cache.insert(slot.to_owned(), empty);
+            return Ok(());
+        }
+        if let Some((src_off, byte_len)) =
+            contiguous_slice_bytes(batch, seq_len, dim, &pos, tensor.dtype().byte_size())
+        {
+            let copy = Tensor::unpooled(
+                &self.ops.ctx,
+                &format!("cache:{slot}"),
+                out_shape,
+                tensor.dtype(),
+            );
+            if byte_len > 0 {
+                encoder.copy_buffer_to_buffer(
+                    tensor.buffer(),
+                    src_off,
+                    copy.buffer(),
+                    0,
+                    byte_len,
+                );
+            }
+            self.gpu_cache.insert(slot.to_owned(), copy);
             return Ok(());
         }
         let gathered = self.gather_rows(tensor, batch, seq_len, dim, &pos, encoder, uniforms)?;
@@ -2059,67 +2149,59 @@ impl<'a> HookRunner<'a> {
         Ok(())
     }
 
-    /// Asynchronously read back all scheduled read staging buffers after `queue.submit()`.
+    /// Asynchronously read back all scheduled read staging slices after `queue.submit()`,
+    /// mapping the packed `StagingArena` in a single `map_async` batch.
     pub async fn finish_reads_async(
         self,
     ) -> Result<(HashMap<String, ReadResult>, HashMap<String, Tensor>)> {
-        let mut receivers = Vec::with_capacity(self.pending_reads.len());
-        for p in &self.pending_reads {
-            if p.numel == 0 {
-                receivers.push(None);
-                continue;
-            }
-            let byte_len = (p.numel * std::mem::size_of::<f32>()) as u64;
-            let slice = p.staging.slice(..byte_len);
-            let (tx, rx) = futures_channel::oneshot::channel();
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-            receivers.push(Some((byte_len, rx)));
-        }
+        let (_, reads, gpu_cache) = self.finish_reads_with_logits_async(None).await?;
+        Ok((reads, gpu_cache))
+    }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if !self.pending_reads.is_empty() {
-            let _ = self
-                .ops
-                .ctx
-                .device
-                .poll(wgpu::PollType::wait_indefinitely());
-        }
-
-        let mut reads = HashMap::with_capacity(self.pending_reads.len());
-        for (p, recv) in self.pending_reads.into_iter().zip(receivers) {
-            let data = if let Some((byte_len, rx)) = recv {
-                let map_res = rx
-                    .await
-                    .map_err(|_| MelatoninError::BufferMap("map_async channel dropped".into()))?;
-                map_res.map_err(|e| MelatoninError::BufferMap(format!("{e:?}")))?;
-                let slice = p.staging.slice(..byte_len);
-                let mapped = slice
-                    .get_mapped_range()
-                    .map_err(|e| MelatoninError::BufferMap(format!("{e:?}")))?;
-                let v: Vec<f32> = match p.dtype {
-                    DType::F32 => bytemuck::cast_slice::<u8, f32>(&mapped).to_vec(),
-                    DType::U32 => bytemuck::cast_slice::<u8, u32>(&mapped)
-                        .iter()
-                        .map(|&x| x as f32)
-                        .collect(),
+    /// Asynchronously read back an optional staged `logits` tensor together with all scheduled
+    /// hook reads in a single `map_async` batch.
+    pub async fn finish_reads_with_logits_async(
+        self,
+        logits_slice: Option<StagingSlice>,
+    ) -> Result<(Vec<f32>, HashMap<String, ReadResult>, HashMap<String, Tensor>)> {
+        let pending = self.pending_reads;
+        let gpu_cache = self.gpu_cache;
+        let (logits_vec, reads) = self
+            .staging
+            .map_and_read_async(|chunks| {
+                let logits_vec = match logits_slice {
+                    Some(sl) if sl.byte_len > 0 => {
+                        bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl))
+                            .to_vec()
+                    }
+                    _ => Vec::new(),
                 };
-                drop(mapped);
-                p.staging.unmap();
-                v
-            } else {
-                Vec::new()
-            };
-            reads.insert(
-                p.tag,
-                ReadResult {
-                    shape: p.shape,
-                    data,
-                },
-            );
-        }
-        Ok((reads, self.gpu_cache))
+                let mut reads = HashMap::with_capacity(pending.len());
+                for p in pending {
+                    let data = if p.numel == 0 || p.slice.byte_len == 0 {
+                        Vec::new()
+                    } else {
+                        let bytes = StagingArena::slice_bytes(chunks, p.slice);
+                        match p.dtype {
+                            DType::F32 => bytemuck::cast_slice::<u8, f32>(bytes).to_vec(),
+                            DType::U32 => bytemuck::cast_slice::<u8, u32>(bytes)
+                                .iter()
+                                .map(|&x| x as f32)
+                                .collect(),
+                        }
+                    };
+                    reads.insert(
+                        p.tag,
+                        ReadResult {
+                            shape: p.shape,
+                            data,
+                        },
+                    );
+                }
+                (logits_vec, reads)
+            })
+            .await?;
+        Ok((logits_vec, reads, gpu_cache))
     }
 }
 

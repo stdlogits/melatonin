@@ -922,23 +922,15 @@ impl WasmModel {
         self.model.reset_pool_peak();
     }
 
-    async fn build_forward_js(
-        &self,
-        out: melatonin_core::ForwardOutput,
-    ) -> Result<JsValue, JsValue> {
-        let logits_arr = if out.logits.numel() == 0 {
+    fn build_host_forward_js(out: melatonin_core::HostForwardOutput) -> Result<JsValue, JsValue> {
+        let logits_arr = if out.logits.is_empty() {
             Float32Array::new_with_length(0)
         } else {
-            let logits_vec = out
-                .logits
-                .to_vec_f32_async(&self.ctx)
-                .await
-                .map_err(core_err)?;
-            Float32Array::from(logits_vec.as_slice())
+            Float32Array::from(out.logits.as_slice())
         };
         let result = Object::new();
         let logits_shape = Array::new();
-        for &d in out.logits.shape() {
+        for &d in &out.logits_shape {
             logits_shape.push(&JsValue::from_f64(d as f64));
         }
         Reflect::set(&result, &JsValue::from_str("logits"), &logits_arr)?;
@@ -974,10 +966,10 @@ impl WasmModel {
         let mode = parse_logits_mode(logits_mode)?;
         let out = self
             .model
-            .forward_with_logits_async(tokens, batch_size, None, &prog, &mode)
+            .forward_to_host_async(tokens, batch_size, None, &prog, &mode, true)
             .await
             .map_err(core_err)?;
-        self.build_forward_js(out).await
+        Self::build_host_forward_js(out)
     }
 
     /// Run a stateful forward pass using a persistent KV/recurrent `WasmSession`.
@@ -994,13 +986,20 @@ impl WasmModel {
         let mode = parse_logits_mode(logits_mode)?;
         let out = self
             .model
-            .forward_with_logits_async(tokens, batch_size, Some(&mut session.inner), &prog, &mode)
+            .forward_to_host_async(
+                tokens,
+                batch_size,
+                Some(&mut session.inner),
+                &prog,
+                &mode,
+                true,
+            )
             .await
             .map_err(core_err)?;
         for (slot, tensor) in &out.gpu_cache {
             session.gpu_cache.insert(slot.clone(), tensor.clone());
         }
-        self.build_forward_js(out).await
+        Self::build_host_forward_js(out)
     }
 
     /// Prefill `prompt` and decode `max_new_tokens` greedily on WebGPU.
@@ -1044,10 +1043,10 @@ impl WasmModel {
         let mode = parse_logits_mode(logits_mode)?;
         let (out, _uploads) = self
             .model
-            .forward_prepared_with_logits_async(tokens, batch_size, None, &prepared.inner, &mode)
+            .forward_prepared_to_host_async(tokens, batch_size, None, &prepared.inner, &mode, true)
             .await
             .map_err(core_err)?;
-        self.build_forward_js(out).await
+        Self::build_host_forward_js(out)
     }
 
     pub async fn forward_prepared_with_session(
@@ -1061,19 +1060,20 @@ impl WasmModel {
         let mode = parse_logits_mode(logits_mode)?;
         let (out, _uploads) = self
             .model
-            .forward_prepared_with_logits_async(
+            .forward_prepared_to_host_async(
                 tokens,
                 batch_size,
                 Some(&mut session.inner),
                 &prepared.inner,
                 &mode,
+                true,
             )
             .await
             .map_err(core_err)?;
         for (slot, tensor) in &out.gpu_cache {
             session.gpu_cache.insert(slot.clone(), tensor.clone());
         }
-        self.build_forward_js(out).await
+        Self::build_host_forward_js(out)
     }
 
     pub fn create_lens_matrix(&self, data: &[f32]) -> Result<WasmLensMatrix, JsValue> {

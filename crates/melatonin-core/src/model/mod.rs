@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::cache::Session;
 use crate::device::GpuContext;
 use crate::error::{MelatoninError, Result};
-use crate::hooks::{ForwardOutput, HookProgram, LogitsMode, PreparedHookProgram};
+use crate::hooks::{
+    ForwardOutput, HookProgram, HostForwardOutput, LogitsMode, PreparedHookProgram,
+};
 use crate::ops::Ops;
 use crate::ops::interp::{
     FootprintReadResult, LensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
@@ -532,6 +534,123 @@ impl LoadedModel {
             session,
             prepared,
             logits_mode,
+        ))
+    }
+
+    /// Execute one forward pass and coalesce both hook reads and optional host logits readback
+    /// into a single `CommandEncoder`, single `queue.submit`, and single `StagingArena` `map_async`.
+    pub async fn forward_to_host_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+        logits_mode: &LogitsMode,
+        read_logits: bool,
+    ) -> Result<HostForwardOutput> {
+        self.ctx().check_not_lost()?;
+        match self {
+            LoadedModel::Qwen3(m) => {
+                m.forward_to_host_async(
+                    input_ids,
+                    batch_size,
+                    session,
+                    hooks,
+                    logits_mode,
+                    read_logits,
+                )
+                .await
+            }
+            LoadedModel::Decoder(m) => {
+                m.forward_to_host_async(
+                    input_ids,
+                    batch_size,
+                    session,
+                    hooks,
+                    logits_mode,
+                    read_logits,
+                )
+                .await
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forward_to_host_blocking(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        hooks: &HookProgram,
+        logits_mode: &LogitsMode,
+        read_logits: bool,
+    ) -> Result<HostForwardOutput> {
+        pollster::block_on(self.forward_to_host_async(
+            input_ids,
+            batch_size,
+            session,
+            hooks,
+            logits_mode,
+            read_logits,
+        ))
+    }
+
+    /// Execute one prepared forward pass and coalesce both hook reads and optional host logits
+    /// readback into a single `CommandEncoder`, single `queue.submit`, and single `StagingArena`
+    /// `map_async`.
+    pub async fn forward_prepared_to_host_async(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        prepared: &PreparedHookProgram,
+        logits_mode: &LogitsMode,
+        read_logits: bool,
+    ) -> Result<(HostForwardOutput, usize)> {
+        self.ctx().check_not_lost()?;
+        match self {
+            LoadedModel::Qwen3(m) => {
+                m.forward_prepared_to_host_async(
+                    input_ids,
+                    batch_size,
+                    session,
+                    prepared,
+                    logits_mode,
+                    read_logits,
+                )
+                .await
+            }
+            LoadedModel::Decoder(m) => {
+                m.forward_prepared_to_host_async(
+                    input_ids,
+                    batch_size,
+                    session,
+                    prepared,
+                    logits_mode,
+                    read_logits,
+                )
+                .await
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forward_prepared_to_host_blocking(
+        &self,
+        input_ids: &[u32],
+        batch_size: usize,
+        session: Option<&mut Session>,
+        prepared: &PreparedHookProgram,
+        logits_mode: &LogitsMode,
+        read_logits: bool,
+    ) -> Result<(HostForwardOutput, usize)> {
+        pollster::block_on(self.forward_prepared_to_host_async(
+            input_ids,
+            batch_size,
+            session,
+            prepared,
+            logits_mode,
+            read_logits,
         ))
     }
 

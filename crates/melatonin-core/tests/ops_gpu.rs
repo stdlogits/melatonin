@@ -871,7 +871,7 @@ fn test_scale_shift_units_gpu_and_prepared() {
         PositionSpec::Indices(vec![0, 2]),
         PhaseFilter::Any,
     );
-    let prep = PreparedHookProgram::prepare(&ops, &prog).unwrap();
+    let prep = melatonin_core::PreparedHookProgram::prepare(&ops, &prog).unwrap();
     let t = Tensor::from_f32_slice(&ctx, "t_u1", vec![1, seq, dim], &init).unwrap();
     let run_ctx = RunContext {
         batch: 1,
@@ -2932,4 +2932,104 @@ fn test_v042_exact_top_k_logits_random_ties_extremes() {
             "extremes logit bit mismatch at rank {i}: got={g} exp={e}"
         );
     }
+}
+
+#[test]
+fn test_v05_packed_staging_contiguous_reads_and_host_forward() {
+    let ctx = GpuContext::new_blocking().expect("gpu context");
+    let ops = Ops::new(ctx.clone());
+
+    // 1. Verify HookRunner packs 26 contiguous reads (Last, Range, All) + non-contiguous Indices
+    //    into a single StagingArena chunk with zero payload uploads on PreparedHookProgram.
+    let (batch, seq_len, dim) = (1usize, 8usize, 64usize);
+    let data: Vec<f32> = (0..(batch * seq_len * dim))
+        .map(|i| (i as f32) * 0.25 - 10.0)
+        .collect();
+    let tensor = Tensor::from_f32_slice(&ctx, "m4-site", vec![batch, seq_len, dim], &data).unwrap();
+
+    let mut prog = HookProgram::new();
+    for l in 0..26 {
+        prog.read_full_tagged(
+            &format!("blocks.{l}.resid_post"),
+            &format!("r.{l}"),
+            PositionSpec::Last,
+            PhaseFilter::Any,
+        );
+    }
+    prog.read_full_tagged(
+        "blocks.0.resid_post",
+        "range_2_5",
+        PositionSpec::Range { start: 2, end: 5 },
+        PhaseFilter::Any,
+    );
+    prog.read_full_tagged(
+        "blocks.0.resid_post",
+        "indices_1_6",
+        PositionSpec::Indices(vec![1, 6]),
+        PhaseFilter::Any,
+    );
+    let prep = melatonin_core::PreparedHookProgram::prepare(&ops, &prog).unwrap();
+
+    let run_ctx = RunContext {
+        batch,
+        seq_len,
+        pos_offset: 0,
+        phase: Phase::Prefill,
+        step: 0,
+    };
+    let mut uniforms = ops.new_uniform_arena();
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("m4-packed-reads"),
+        });
+    let mut runner = HookRunner::with_prepared_staging_hint(&ops, &prep, run_ctx, None, 256 * 1024);
+    for l in 0..26 {
+        runner
+            .visit(
+                &format!("blocks.{l}.resid_post"),
+                &tensor,
+                &mut encoder,
+                &mut uniforms,
+            )
+            .unwrap();
+    }
+    // Also stage a simulated logits tensor in the exact same StagingArena
+    let fake_logits_data: Vec<f32> = (0..128).map(|i| (i as f32) * -0.5).collect();
+    let fake_logits =
+        Tensor::from_f32_slice(&ctx, "m4-logits", vec![1, 1, 128], &fake_logits_data).unwrap();
+    let logits_slice = runner.stage_tensor_copy(&fake_logits, &mut encoder);
+
+    assert_eq!(
+        runner.staging.num_chunks(),
+        1,
+        "26 last-position reads + range + indices + logits should pack into 1 staging chunk"
+    );
+    // Only the non-contiguous Indices([1, 6]) read should upload a position buffer (1 upload);
+    // all 26 Last reads and Range(2..5) take the zero-upload contiguous copy fast path.
+    assert_eq!(
+        runner.payload_uploads, 1,
+        "contiguous Last and Range reads must not upload position buffers"
+    );
+
+    uniforms.upload();
+    ctx.queue.submit([encoder.finish()]);
+    let (logits_out, reads, _) =
+        pollster::block_on(runner.finish_reads_with_logits_async(Some(logits_slice))).unwrap();
+    assert_eq!(logits_out, fake_logits_data);
+
+    let last_expected = &data[(seq_len - 1) * dim..seq_len * dim];
+    for l in 0..26 {
+        let r = &reads[&format!("r.{l}")];
+        assert_eq!(r.shape, vec![1, 1, dim]);
+        assert_eq!(r.data.as_slice(), last_expected);
+    }
+    let r_range = &reads["range_2_5"];
+    assert_eq!(r_range.shape, vec![1, 3, dim]);
+    assert_eq!(r_range.data.as_slice(), &data[2 * dim..5 * dim]);
+
+    let r_idx = &reads["indices_1_6"];
+    assert_eq!(r_idx.shape, vec![1, 2, dim]);
+    assert_eq!(&r_idx.data[0..dim], &data[dim..2 * dim]);
+    assert_eq!(&r_idx.data[dim..2 * dim], &data[6 * dim..7 * dim]);
 }
