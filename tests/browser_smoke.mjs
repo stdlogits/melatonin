@@ -234,6 +234,10 @@ v31_lens_mats = np.stack([
     np.eye(d3, dtype=np.float32) * 0.7 - 0.02,
 ], axis=0)
 v31_lens_h = m3.create_lens_matrix(v31_lens_mats)
+hwd_ref = m3.head_write_dots(1, nwd_vecs, [3, 0, 3])
+lt_rows = nwd_vecs.reshape(2, 1, -1)
+lt_ref_t = m3.lens_transport(lt_rows, [v31_lens_h, None], True, lens_layers=[1, 0])
+lt_ref_n = m3.lens_transport(lt_rows, [v31_lens_h, v31_lens_h], False, lens_layers=[1, 0])
 v31_lens_ref = m3.lens_read(
     np.asarray(out3_r.reads["blocks.1.resid_post"]).reshape(-1, d3),
     lens_matrix=v31_lens_h,
@@ -307,6 +311,9 @@ print(json.dumps({
     "q3_nw_down": np.asarray(nw_ref["down"]).ravel().tolist(),
     "q3_nwd_vecs": nwd_vecs.tolist(),
     "q3_nwd": np.asarray(nwd_ref).ravel().tolist(),
+    "q3_hwd": np.asarray(hwd_ref).ravel().tolist(),
+    "q3_lt_t": np.asarray(lt_ref_t).ravel().tolist(),
+    "q3_lt_n": np.asarray(lt_ref_n).ravel().tolist(),
     "q3_samp_tok": int(samp_ref["token_id"]),
     "q3_samp_ent": float(samp_ref["entropy"]),
     "q3_samp_top_probs": list(samp_ref["top_probs"]),
@@ -599,6 +606,9 @@ async function main() {
 
         // v0.3.1 M3: resident MelatoninLensMatrix (stacked 2 x d x d)
         const v31LensHandle = m3.createLensMatrix(new Float32Array(v31LensMats));
+        const hwdOut = await m3.headWriteDots(1, new Float32Array(nwdVecs), [3, 0, 3]);
+        const ltT = await m3.lensTransport(new Float32Array(nwdVecs), [v31LensHandle, null], { transpose: true, lensLayers: [1, 0] });
+        const ltN = await m3.lensTransport(new Float32Array(nwdVecs), [v31LensHandle, v31LensHandle], { transpose: false, lensLayers: [1, 0] });
         const v31LensOut = await m3.lensRead(out3R.reads["blocks.1.resid_post"].data, {
           nRows: q3Tokens.length,
           lensMatrix: v31LensHandle,
@@ -931,6 +941,9 @@ async function main() {
           q3EmbedRows: Array.from(embOut),
           q3NwDown: Array.from(nwOut.down),
           q3Nwd: Array.from(nwdOut),
+          q3Hwd: Array.from(hwdOut),
+          q3LtT: Array.from(ltT),
+          q3LtN: Array.from(ltN),
           q3SampTok: sampOut.tokenId,
           q3SampEnt: sampOut.entropy,
           q3SampTopProbs: Array.from(sampOut.topProbs),
@@ -999,6 +1012,9 @@ async function main() {
       ["qwen3_tiny f32 C2 embedRows", maxAbs(res.q3EmbedRows, ref.q3_embed_rows), cosSim(res.q3EmbedRows, ref.q3_embed_rows), 1e-6],
       ["qwen3_tiny f32 C2 neuronWeights.down", maxAbs(res.q3NwDown, ref.q3_nw_down), cosSim(res.q3NwDown, ref.q3_nw_down), 1e-6],
       ["qwen3_tiny f32 v0.5.2 neuronWriteDots", maxAbs(res.q3Nwd, ref.q3_nwd), cosSim(res.q3Nwd, ref.q3_nwd), 1e-5],
+      ["qwen3_tiny f32 v0.5.3 headWriteDots", maxAbs(res.q3Hwd, ref.q3_hwd), cosSim(res.q3Hwd, ref.q3_hwd), 1e-5],
+      ["qwen3_tiny f32 v0.5.3 lensTransport x@Mt", maxAbs(res.q3LtT, ref.q3_lt_t), cosSim(res.q3LtT, ref.q3_lt_t), 1e-5],
+      ["qwen3_tiny f32 v0.5.3 lensTransport x@M", maxAbs(res.q3LtN, ref.q3_lt_n), cosSim(res.q3LtN, ref.q3_lt_n), 1e-5],
       ["qwen3_tiny f32 C2 sampleNext probs", maxAbs(res.q3SampTopProbs, ref.q3_samp_top_probs), cosSim(res.q3SampTopProbs, ref.q3_samp_top_probs), 1e-6],
       ["v0.3.1 M1 runCustomWgsl data vs native", maxAbs(res.v31CustomData, ref.v31_out), cosSim(res.v31CustomData, ref.v31_out), 1e-5],
       ["v0.3.1 M2 logits='last' vs full", maxAbs(res.v31LastLogits, res.q3Logits.slice(-res.v31LastLogits.length)), cosSim(res.v31LastLogits, res.q3Logits.slice(-res.v31LastLogits.length)), 1e-5],

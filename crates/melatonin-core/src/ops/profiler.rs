@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::device::{GpuContext, OwnedBuffer};
+use crate::device::GpuContext;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::device::OwnedBuffer;
 use crate::error::{MelatoninError, Result};
 
 const MAX_QUERIES: u32 = wgpu::QUERY_SET_MAX_QUERIES; // 4096 -> up to 2048 compute passes

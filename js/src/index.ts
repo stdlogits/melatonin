@@ -1873,6 +1873,50 @@ export class MelatoninModel {
     return (await this.inner.head_weights(layer, ids)) as HeadWeights;
   }
 
+  /**
+   * Dots of `vectors` (`[m, hidden_size]`, row-major) with the write vectors of `headIds` at
+   * `layer` (each head's `head_dim` columns of `o_proj`), on the GPU without reading the weights
+   * back: `[m, headIds.length · head_dim]`, entry `(r, j·head_dim + c)` holding
+   * `vectors[r] · o_proj[:, headIds[j]·head_dim + c]`. Equal to a product over
+   * `headWeights(layer, headIds).o` to f32 rounding.
+   */
+  async headWriteDots(
+    layer: number,
+    vectors: Float32Array | number[],
+    headIds: number[] | Uint32Array,
+  ): Promise<Float32Array> {
+    const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
+    const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
+    return wrapGpuCall(this.ctx, () => this.inner.head_write_dots(layer, v, ids));
+  }
+
+  /**
+   * Rows through resident lens matrices in one GPU submission and one readback: `vectors` is
+   * `[c, m, hidden_size]` with one entry of `lensMatrices` per block of `m` rows, and block `b`'s
+   * rows come back times `M_b` (`x @ M_b`) or, with `transpose`, times `M_bᵀ` (`x @ M_bᵀ`, the
+   * orientation `lensRead` applies) → `[c, m, hidden_size]`. A `null` entry passes its rows
+   * through. `lensLayers` picks each entry's plane within a stacked matrix (default `0`).
+   * Neither orientation copies or transposes a matrix.
+   */
+  async lensTransport(
+    vectors: Float32Array | number[],
+    lensMatrices: ReadonlyArray<MelatoninLensMatrix | null>,
+    opts: { transpose: boolean; lensLayers?: number[] | Uint32Array },
+  ): Promise<Float32Array> {
+    const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
+    const list = new WasmLensMatrixList();
+    try {
+      lensMatrices.forEach((entry, b) => {
+        if (entry === null) list.push_identity();
+        else list.push(entry._inner, opts.lensLayers ? opts.lensLayers[b] : 0);
+      });
+    } catch (e) {
+      list.free();
+      throw e;
+    }
+    return wrapGpuCall(this.ctx, () => this.inner.lens_transport(v, list, opts.transpose));
+  }
+
   async sampleNext(
     tokens: number[] | Uint32Array,
     opts: SampleOptions = {},

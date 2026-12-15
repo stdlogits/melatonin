@@ -2,6 +2,25 @@
 
 All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin-wasm`, and `@stdlogits/melatonin`) are documented in this file.
 
+## [0.5.3] - 2026-12-15
+
+### Added
+- **Head write dots on the GPU (`head_write_dots` / `model.headWriteDots`).** `vectors [m, d]` dotted with each selected softmax-attention head's `head_dim` columns of `o_proj` → `[m, n·head_dim]`. It runs the column-dot kernel of `neuron_write_dots`, so nothing is read back but the dots. Its values equal a host product over `head_weights(..).o` to f32 rounding.
+  - drowse.ai's token anatomy computes each head's contribution `r · Σ_j ((g ⊙ γ)ᵀ W_O)[h·hd + j] · z[h·hd + j]` at every layer. Through `headWeights` that read back q, k, v and o for every head of every layer, then summed on the host; on Gemma 3 4B that stage took 2.8 s. Through `headWriteDots` it takes 0.11 s.
+- **Lens transport on the GPU (`lens_transport` / `model.lensTransport`).** Rows `[c, m, d]` through `c` resident lens matrices (or identity) in one submission and one readback: `x @ M`, or with `transpose` `x @ Mᵀ` (the orientation `lensRead` applies).
+  - `x @ Mᵀ` runs the linear kernels (GEMV up to 4 rows, tiled GEMM above).
+  - `x @ M` reads `M` by columns through the column-dot kernel, which gained per-dispatch vector and output offsets.
+  - Neither orientation copies or transposes a matrix. A transport larger than one storage binding runs in several passes (`Ops::lens_transport_in_passes_async`).
+  - drowse.ai held its lens layers on the host and sent each 26 MB matrix back to the GPU for every one-row product, transposing it on the host first for an R read. Its token anatomy ran 135 of those (8.9 s on Gemma 3 4B) plus 136 single-row readouts (1.0 s). With the matrices resident and every read in one transport and one readout, a steady anatomy takes 0.74–0.90 s rather than 13.2–13.8 s, and the first 10.0 s rather than 24.3 s (RTX 4090, headless Chromium on Vulkan).
+  - On the same rows, the transports agree with an f64 product to a median 8.0e-8 of each row's largest entry (worst 4.0e-6), against 6.5e-7 (worst 1.0e-5) for the old host-side path. Every read keeps its top-k tokens and every layer keeps its unit ranking.
+
+### Changed
+- A `LensMatrix`'s last holder destroys its planes on drop, so a lens freed in a browser leaves the GPU at once instead of at garbage collection.
+- `neuron_write_dots` reports device loss as a `MelatoninGpuError`, as the other GPU calls do.
+
+### Fixed
+- The wasm build no longer warns about an unused `OwnedBuffer` import in the pass profiler.
+
 ## [0.5.2] - 2026-12-15
 
 ### Added

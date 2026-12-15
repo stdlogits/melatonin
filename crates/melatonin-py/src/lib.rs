@@ -1760,6 +1760,65 @@ impl PyModel {
         vec_to_numpy(py, &[m, neuron_ids.len()], dots)
     }
 
+    /// Dots of `vectors [m, d]` with each head's `head_dim` columns of `o_proj` at `layer`:
+    /// `[m, len(head_ids) · head_dim]`.
+    fn head_write_dots<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        vectors: &Bound<'py, PyAny>,
+        head_ids: Vec<u32>,
+    ) -> PyResult<Py<PyArrayDyn<f32>>> {
+        let (_, vectors) = extract_f32_array(vectors)?;
+        let d_model = self.inner.info().hidden_size;
+        let m = vectors.len() / d_model.max(1);
+        let dots = self
+            .inner
+            .head_write_dots_blocking(layer, &vectors, &head_ids)
+            .map_err(to_py_err)?;
+        let width = dots.len() / m.max(1);
+        vec_to_numpy(py, &[m, width], dots)
+    }
+
+    /// Rows `[c, m, d]` through resident lens matrices, one entry of `lens_matrices` per block
+    /// (`None` passes its rows through): `x @ M`, or with `transpose` `x @ Mᵀ`. Returns the
+    /// input's shape. `lens_layers` picks each entry's plane in a stacked matrix (default 0).
+    #[pyo3(signature = (vectors, lens_matrices, transpose, lens_layers=None))]
+    fn lens_transport<'py>(
+        &self,
+        py: Python<'py>,
+        vectors: &Bound<'py, PyAny>,
+        lens_matrices: Vec<Option<PyRef<'py, PyLensMatrix>>>,
+        transpose: bool,
+        lens_layers: Option<Vec<usize>>,
+    ) -> PyResult<Py<PyArrayDyn<f32>>> {
+        let (shape, data) = extract_f32_array(vectors)?;
+        if let Some(ll) = &lens_layers
+            && ll.len() != lens_matrices.len()
+        {
+            return Err(PyValueError::new_err(format!(
+                "lens_layers len {} != lens_matrices len {}",
+                ll.len(),
+                lens_matrices.len()
+            )));
+        }
+        let mut owned: Vec<Option<melatonin_core::Matrix>> =
+            Vec::with_capacity(lens_matrices.len());
+        for (b, entry) in lens_matrices.iter().enumerate() {
+            let plane = lens_layers.as_ref().map_or(0, |ll| ll[b]);
+            owned.push(match entry {
+                Some(resident) => Some(resident.inner.layer(plane).map_err(to_py_err)?.clone()),
+                None => None,
+            });
+        }
+        let refs: Vec<Option<&melatonin_core::Matrix>> = owned.iter().map(Option::as_ref).collect();
+        let out = self
+            .inner
+            .lens_transport_blocking(&data, &refs, transpose)
+            .map_err(to_py_err)?;
+        vec_to_numpy(py, &shape, out)
+    }
+
     fn head_weights<'py>(
         &self,
         py: Python<'py>,

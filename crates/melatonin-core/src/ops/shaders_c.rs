@@ -559,7 +559,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// f16 or MLC `q4f32_1`), accumulated into `out [m, n_ids]`: for id `j` with column `c` and row
 /// base `b`, `out[r, j] += Σ_k vecs[r, k] · W[b + k, c]` over the `k < span` whose row `b + k`
 /// lies in this shard. A row base of `0xFFFFFFFF` skips the id (it belongs to another weight).
-/// Each workgroup covers 32 ids for one vector: 8 row slices per id, summed in workgroup memory,
+/// `vec_base` and `out_base` offset the vectors and the output (elements), so one dispatch per
+/// block can fill its part of a shared output. Each workgroup covers 32 ids for one vector: 8 row slices per id, summed in workgroup memory,
 /// so a warp reads 32 neighbouring columns of one row at a time.
 pub const MATRIX_COL_DOTS_WGSL: &str = r#"
 struct Uniforms {
@@ -569,8 +570,8 @@ struct Uniforms {
     row_start: u32,
     chunk_rows: u32,
     dtype: u32,
-    _pad0: u32,
-    _pad1: u32,
+    vec_base: u32,
+    out_base: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -612,7 +613,7 @@ fn main(
             live = true;
             let lo = max(base, u.row_start);
             let hi = min(base + u.span, u.row_start + u.chunk_rows);
-            let v0 = r * u.span;
+            let v0 = u.vec_base + r * u.span;
             for (var g = lo + lid.y; g < hi; g = g + SLICES) {
                 acc = acc + vecs[v0 + (g - base)] * weight_at(g - u.row_start, c);
             }
@@ -625,7 +626,8 @@ fn main(
         for (var y = 0u; y < SLICES; y = y + 1u) {
             s = s + partial[y * 32u + lid.x];
         }
-        out[r * u.n_ids + j] = out[r * u.n_ids + j] + s;
+        let o = u.out_base + r * u.n_ids + j;
+        out[o] = out[o] + s;
     }
 }
 "#;

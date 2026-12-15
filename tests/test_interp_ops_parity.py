@@ -437,6 +437,50 @@ def test_neuron_write_dots_parity():
     print("\n[C2 neuron_write_dots] qwen3 f32/f16 and qwen3_5_moe routed+shared vs HF and neuron_weights")
 
 
+
+def test_head_write_dots_and_lens_transport_parity():
+    """`head_write_dots` against HF's o_proj columns and `head_weights` (qwen3 f32/f16, gemma3's
+    `Decoder`), and `lens_transport` against numpy in both orientations, with identity blocks
+    and planes of a stacked lens matrix."""
+    rng = np.random.default_rng(1)
+    for name, wdtypes in [("qwen3_tiny", ["f32", "f16"]), ("gemma3_tiny", ["f32"])]:
+        ckpt = FIXTURES / name
+        hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
+        sd = {k.removeprefix("model.language_model.").removeprefix("model."): v for k, v in hf.state_dict().items()}
+        for wdtype in wdtypes:
+            lm = melatonin.Model.load(str(ckpt), weight_dtype=wdtype)
+            d = lm.info["hidden_size"]
+            hd = lm.info["head_dim"]
+            heads = [1, 0, 1]
+            cols = [h * hd + c for h in heads for c in range(hd)]
+            vectors = rng.standard_normal((3, d)).astype(np.float32)
+            dots = lm.head_write_dots(0, vectors, heads)
+            assert dots.shape == (3, len(cols))
+            o = sd["layers.0.self_attn.o_proj.weight"]
+            if wdtype == "f16":
+                o = o.to(torch.float16).to(torch.float32)
+            ref = vectors.astype(np.float64) @ o.numpy().astype(np.float64)[:, cols]
+            assert _max_abs(dots, ref) < 1e-5 * max(1.0, np.abs(ref).max())
+            via_weights = vectors.astype(np.float64) @ lm.head_weights(0, heads)["o"].reshape(-1, d).T.astype(np.float64)
+            assert _max_abs(dots, via_weights) < 1e-5 * max(1.0, np.abs(ref).max())
+            with pytest.raises(Exception):
+                lm.head_write_dots(0, vectors, [lm.info["num_attention_heads"]])
+
+    lm = melatonin.Model.load(str(FIXTURES / "qwen3_tiny"))
+    d = lm.info["hidden_size"]
+    planes = rng.standard_normal((2, d, d)).astype(np.float32) * 0.1
+    stacked = lm.create_lens_matrix(planes)
+    rows = rng.standard_normal((3, 2, d)).astype(np.float32)
+    for transpose in [False, True]:
+        got = lm.lens_transport(rows, [stacked, None, stacked], transpose, lens_layers=[1, 0, 0])
+        assert got.shape == rows.shape
+        mats = [planes[1], np.eye(d, dtype=np.float32), planes[0]]
+        ref = np.stack([rows[b].astype(np.float64) @ (mats[b].T if transpose else mats[b]).astype(np.float64) for b in range(3)])
+        assert _max_abs(got, ref) < 1e-5 * max(1.0, np.abs(ref).max())
+    with pytest.raises(Exception):
+        lm.lens_transport(rows, [stacked], False, lens_layers=[2])
+    print("\n[C2 head_write_dots, lens_transport] qwen3 f32/f16 and gemma3 vs HF and head_weights; transport vs numpy")
+
 def test_gpu_sampling_parity():
     """Verify GPU sampling (greedy, temperature, top-k, top-p, entropy, logprob, alternatives)."""
     ckpt = FIXTURES / "qwen3_tiny"

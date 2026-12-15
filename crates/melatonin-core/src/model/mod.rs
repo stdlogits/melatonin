@@ -91,6 +91,19 @@ impl LensMatrix {
     }
 }
 
+/// A lens matrix is the caller's to free, between calls (wgpu's WebGPU backend does not destroy a
+/// dropped buffer, so the page would hold its gigabyte of planes until garbage collection). The
+/// last holder of each plane destroys it.
+impl Drop for LensMatrix {
+    fn drop(&mut self) {
+        for chunk in self.matrices.iter().flat_map(|m| &m.chunks) {
+            if Arc::strong_count(&chunk.buffer) == 1 {
+                chunk.buffer.destroy();
+            }
+        }
+    }
+}
+
 /// Static read/write vectors for a set of MLP neurons at one layer (exact dequantized f32).
 #[derive(Debug, Clone)]
 pub struct NeuronWeights {
@@ -1536,6 +1549,69 @@ impl LoadedModel {
         ops.matrix_col_dots_async(down, vectors, neuron_ids).await
     }
 
+    /// Dots of `vectors [m, d_model]` with the write vectors of selected softmax attention heads at
+    /// `layer` (each head's `head_dim` columns of `o_proj`), computed on the GPU without reading the
+    /// weights back: `[m, head_ids.len() · head_dim]`, `out[r, j·hd + c] = vectors[r] ·
+    /// o_proj[:, head_ids[j]·hd + c]`. The values match a host product over
+    /// `head_weights_async(..).o` to f32 rounding.
+    pub async fn head_write_dots_async(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        head_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        let (o_proj, n_heads, hd) = match self {
+            LoadedModel::Qwen3(m) => (
+                m.layer_attn_matrices(layer)?.3,
+                self.info().num_attention_heads,
+                self.info().head_dim,
+            ),
+            LoadedModel::Decoder(m) => {
+                let blk = m.blocks.get(layer).ok_or_else(|| {
+                    MelatoninError::ShapeMismatch(format!(
+                        "layer {layer} out of range (num_layers={})",
+                        m.blocks.len()
+                    ))
+                })?;
+                match &blk.mixer {
+                    decoder::MixerLayer::SoftmaxAttn(a) => (&a.o_proj, a.n_heads, a.head_dim),
+                    decoder::MixerLayer::GatedDeltaNet(_) => {
+                        return Err(MelatoninError::Unsupported(format!(
+                            "layer {layer} is Gated DeltaNet, not softmax attention"
+                        )));
+                    }
+                }
+            }
+        };
+        let mut cols = Vec::with_capacity(head_ids.len() * hd);
+        for &h in head_ids {
+            if (h as usize) >= n_heads {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "head {h} out of range (n_heads={n_heads})"
+                )));
+            }
+            cols.extend((0..hd as u32).map(|c| h * hd as u32 + c));
+        }
+        self.ops()
+            .matrix_col_dots_async(o_proj, vectors, &cols)
+            .await
+    }
+
+    /// Rows through resident lens matrices, one per block of rows, in one GPU submission:
+    /// `vectors [c, m, d_model]` with `blocks [c]` → `[c, m, d_model]`, block `b`'s rows times
+    /// `M_b` (`x @ M_b`) or, with `transpose`, times `M_bᵀ` (`x @ M_bᵀ`, the orientation
+    /// `lens_read` applies). A `None` block passes its rows through unchanged.
+    pub async fn lens_transport_async(
+        &self,
+        vectors: &[f32],
+        blocks: &[Option<&Matrix>],
+        transpose: bool,
+    ) -> Result<Vec<f32>> {
+        self.ops()
+            .lens_transport_async(vectors, self.info().hidden_size, blocks, transpose)
+            .await
+    }
+
     /// Read static Q/K/V/O weight slices for selected softmax attention heads at `layer`.
     pub async fn head_weights_async(&self, layer: usize, head_ids: &[u32]) -> Result<HeadWeights> {
         let d_model = self.info().hidden_size;
@@ -1749,6 +1825,26 @@ impl LoadedModel {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn head_weights_blocking(&self, layer: usize, head_ids: &[u32]) -> Result<HeadWeights> {
         pollster::block_on(self.head_weights_async(layer, head_ids))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn head_write_dots_blocking(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        head_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        pollster::block_on(self.head_write_dots_async(layer, vectors, head_ids))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lens_transport_blocking(
+        &self,
+        vectors: &[f32],
+        blocks: &[Option<&Matrix>],
+        transpose: bool,
+    ) -> Result<Vec<f32>> {
+        pollster::block_on(self.lens_transport_async(vectors, blocks, transpose))
     }
 
     /// List canonical norm site names available on this model for `norm_weights_async`.

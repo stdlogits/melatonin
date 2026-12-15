@@ -791,7 +791,8 @@ impl WasmLensMatrix {
     }
 }
 
-/// Ordered list of optional per-layer GPU-resident lens matrices passed to `lens_read_layers`.
+/// Ordered list of optional GPU-resident lens matrices passed to `lens_read_layers` (one per
+/// row) and `lens_transport` (one per block of rows).
 #[wasm_bindgen]
 pub struct WasmLensMatrixList {
     entries: Vec<Option<melatonin_core::Matrix>>,
@@ -1602,7 +1603,42 @@ impl WasmModel {
             .model
             .neuron_write_dots_async(layer, vectors, neuron_ids)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
+        Ok(Float32Array::from(data.as_slice()))
+    }
+
+    /// Dots of `vectors [m, hidden_size]` with the write vectors of `head_ids` at `layer` (each
+    /// head's `head_dim` columns of `o_proj`), computed on the GPU: `[m, head_ids.len() · head_dim]`.
+    pub async fn head_write_dots(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        head_ids: &[u32],
+    ) -> Result<Float32Array, JsValue> {
+        let data = self
+            .model
+            .head_write_dots_async(layer, vectors, head_ids)
+            .await
+            .map_err(core_err)?;
+        Ok(Float32Array::from(data.as_slice()))
+    }
+
+    /// Rows through resident lens matrices, one entry of `lens_matrices` per block of rows
+    /// (`vectors [c, m, hidden_size]`; an identity entry passes its rows through): `x @ M`, or
+    /// with `transpose` `x @ Mᵀ`, in one GPU submission → `[c, m, hidden_size]`.
+    pub async fn lens_transport(
+        &self,
+        vectors: &[f32],
+        lens_matrices: WasmLensMatrixList,
+        transpose: bool,
+    ) -> Result<Float32Array, JsValue> {
+        let refs: Vec<Option<&melatonin_core::Matrix>> =
+            lens_matrices.entries.iter().map(|m| m.as_ref()).collect();
+        let data = self
+            .model
+            .lens_transport_async(vectors, &refs, transpose)
+            .await
+            .map_err(core_err)?;
         Ok(Float32Array::from(data.as_slice()))
     }
 

@@ -3533,41 +3533,15 @@ fn test_v052_matrix_col_dots_match_gathered_columns() {
     assert!(pollster::block_on(ops.matrix_col_dots_async(&q4, &vectors[..n - 1], &[0])).is_err());
 }
 
-#[test]
-fn test_v052_neuron_write_dots_match_neuron_weights() {
-    use melatonin_core::{LoadedModel, PreloadedWeightSource, WeightDtype};
-
-    let ctx = GpuContext::new_blocking().expect("GPU context");
-
-    // Dense gated MLP (qwen3, d = 32, 64 neurons).
-    let d = 32usize;
-    let model = LoadedModel::load(ctx.clone(), &build_tiny_qwen3_source(64, d, 64, 2)).unwrap();
-    let vectors: Vec<f32> = (0..2 * d)
-        .map(|i| ((i * 7 + 3) % 13) as f32 * 0.1 - 0.6)
-        .collect();
-    let ids = [63u32, 0, 1, 31, 32, 5, 5];
-    for layer in 0..2 {
-        let down = model.neuron_weights_blocking(layer, &ids).unwrap().down;
-        let got = model
-            .neuron_write_dots_blocking(layer, &vectors, &ids)
-            .unwrap();
-        assert_dots_close(
-            &format!("qwen3 layer {layer}"),
-            &got,
-            &host_col_dots(&vectors, &down, d),
-            1e-6,
-        );
-    }
-    assert!(
-        model
-            .neuron_write_dots_blocking(0, &vectors, &[64])
-            .is_err()
-    );
-    assert!(model.neuron_write_dots_blocking(2, &vectors, &[0]).is_err());
-
-    // Routed MoE neurons `e·I + i` (qwen3_moe, 4 experts of width 32): columns of the stacked
-    // `[E, D, I]` down projection.
-    let (vocab, num_experts, moe_i) = (64usize, 4usize, 32usize);
+/// A one-layer qwen3_moe (a `Decoder` with softmax attention, 2 heads of 16, and a sparse MLP of
+/// `num_experts` experts of width `moe_i`) over deterministic weights.
+fn build_tiny_qwen3_moe_source(
+    vocab: usize,
+    d: usize,
+    num_experts: usize,
+    moe_i: usize,
+) -> melatonin_core::PreloadedWeightSource {
+    use melatonin_core::{PreloadedWeightSource, WeightDtype};
     let cfg = format!(
         r#"{{
             "model_type": "qwen3_moe", "vocab_size": {vocab}, "hidden_size": {d},
@@ -3628,6 +3602,45 @@ fn test_v052_neuron_write_dots_match_neuron_weights() {
         vec![num_experts, d, moe_i],
         fill(num_experts * d * moe_i, 29),
     );
+    src
+}
+
+#[test]
+fn test_v052_neuron_write_dots_match_neuron_weights() {
+    use melatonin_core::LoadedModel;
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+
+    // Dense gated MLP (qwen3, d = 32, 64 neurons).
+    let d = 32usize;
+    let model = LoadedModel::load(ctx.clone(), &build_tiny_qwen3_source(64, d, 64, 2)).unwrap();
+    let vectors: Vec<f32> = (0..2 * d)
+        .map(|i| ((i * 7 + 3) % 13) as f32 * 0.1 - 0.6)
+        .collect();
+    let ids = [63u32, 0, 1, 31, 32, 5, 5];
+    for layer in 0..2 {
+        let down = model.neuron_weights_blocking(layer, &ids).unwrap().down;
+        let got = model
+            .neuron_write_dots_blocking(layer, &vectors, &ids)
+            .unwrap();
+        assert_dots_close(
+            &format!("qwen3 layer {layer}"),
+            &got,
+            &host_col_dots(&vectors, &down, d),
+            1e-6,
+        );
+    }
+    assert!(
+        model
+            .neuron_write_dots_blocking(0, &vectors, &[64])
+            .is_err()
+    );
+    assert!(model.neuron_write_dots_blocking(2, &vectors, &[0]).is_err());
+
+    // Routed MoE neurons `e·I + i` (qwen3_moe, 4 experts of width 32): columns of the stacked
+    // `[E, D, I]` down projection.
+    let (num_experts, moe_i) = (4usize, 32usize);
+    let src = build_tiny_qwen3_moe_source(64, d, num_experts, moe_i);
     let moe = LoadedModel::load(ctx.clone(), &src).expect("load MoE");
     let moe_ids = [0u32, 31, 32, 2 * 32 + 7, 3 * 32 + 31, 31];
     let down = moe.neuron_weights_blocking(0, &moe_ids).unwrap().down;
@@ -3643,5 +3656,152 @@ fn test_v052_neuron_write_dots_match_neuron_weights() {
     assert!(
         moe.neuron_write_dots_blocking(0, &vectors, &[(num_experts * moe_i) as u32])
             .is_err()
+    );
+}
+
+#[test]
+fn test_v053_head_write_dots_match_head_weights() {
+    use melatonin_core::LoadedModel;
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let d = 32usize;
+    let vectors: Vec<f32> = (0..3 * d)
+        .map(|i| ((i * 5 + 1) % 17) as f32 * 0.1 - 0.8)
+        .collect();
+
+    // Qwen3 (2 heads of 16) and the qwen3_moe `Decoder` (2 heads of 16): each head's columns of
+    // o_proj, against the gathered `o` rows, in any order and with repeats.
+    let qwen3 = LoadedModel::load(ctx.clone(), &build_tiny_qwen3_source(64, d, 64, 2)).unwrap();
+    let moe = LoadedModel::load(ctx.clone(), &build_tiny_qwen3_moe_source(64, d, 4, 32)).unwrap();
+    for (label, model, layers) in [("qwen3", &qwen3, 2usize), ("qwen3_moe", &moe, 1)] {
+        for layer in 0..layers {
+            for heads in [&[0u32, 1][..], &[1], &[1, 0, 1]] {
+                let o = model.head_weights_blocking(layer, heads).unwrap().o;
+                let got = model
+                    .head_write_dots_blocking(layer, &vectors, heads)
+                    .unwrap();
+                assert_eq!(got.len(), 3 * heads.len() * 16);
+                assert_dots_close(
+                    &format!("{label} layer {layer} heads {heads:?}"),
+                    &got,
+                    &host_col_dots(&vectors, &o, d),
+                    1e-6,
+                );
+            }
+        }
+        assert!(model.head_write_dots_blocking(0, &vectors, &[2]).is_err());
+        assert!(
+            model
+                .head_write_dots_blocking(layers, &vectors, &[0])
+                .is_err()
+        );
+    }
+}
+
+/// Host `[c, m, d]` rows through `planes[b]` (`None`: identity): `x @ M`, or `x @ Mᵀ`.
+fn host_lens_transport(
+    vectors: &[f32],
+    d: usize,
+    planes: &[Option<&[f32]>],
+    transpose: bool,
+) -> Vec<f64> {
+    let m = vectors.len() / (planes.len() * d);
+    let mut out = vec![0.0f64; vectors.len()];
+    for (b, plane) in planes.iter().enumerate() {
+        for r in 0..m {
+            let x = &vectors[(b * m + r) * d..(b * m + r + 1) * d];
+            for j in 0..d {
+                out[(b * m + r) * d + j] = match plane {
+                    None => x[j] as f64,
+                    Some(p) => (0..d)
+                        .map(|i| {
+                            let w = if transpose {
+                                p[j * d + i]
+                            } else {
+                                p[i * d + j]
+                            };
+                            x[i] as f64 * w as f64
+                        })
+                        .sum(),
+                };
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn test_v053_lens_transport_both_orientations_blocks_and_passes() {
+    use melatonin_core::LoadedModel;
+    use melatonin_core::tensor::Matrix;
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let d = 32usize;
+    let model = LoadedModel::load(ctx.clone(), &build_tiny_qwen3_source(64, d, 64, 2)).unwrap();
+    let stacked: Vec<f32> = (0..2 * d * d)
+        .map(|i| ((i * 29 + 7) % 31) as f32 * 0.03 - 0.45)
+        .collect();
+    let lens = model.create_lens_matrix(&stacked).unwrap();
+    let (p0, p1) = (&stacked[..d * d], &stacked[d * d..]);
+    let (m0, m1) = (lens.layer(0).unwrap(), lens.layer(1).unwrap());
+
+    // Four blocks (planes 0, identity, 1, 0) of 1, 3 and 8 rows: GEMV, GEMV and tiled `x @ Mᵀ`.
+    for m in [1usize, 3, 8] {
+        let vectors: Vec<f32> = (0..4 * m * d)
+            .map(|i| ((i * 13 + m) % 19) as f32 * 0.1 - 0.9)
+            .collect();
+        let blocks = [Some(m0), None, Some(m1), Some(m0)];
+        let planes = [Some(p0), None, Some(p1), Some(p0)];
+        for transpose in [false, true] {
+            let want = host_lens_transport(&vectors, d, &planes, transpose);
+            let got = model
+                .lens_transport_blocking(&vectors, &blocks, transpose)
+                .unwrap();
+            let label = format!("m={m} transpose={transpose}");
+            assert_dots_close(&label, &got, &want, 1e-6);
+            // Passes that cut blocks give the same rows.
+            for pass_rows in [1usize, 2, 5] {
+                let split =
+                    pollster::block_on(model.ops().lens_transport_in_passes_async(
+                        &vectors, d, &blocks, transpose, pass_rows,
+                    ))
+                    .unwrap();
+                assert_dots_close(&format!("{label} pass {pass_rows}"), &split, &want, 1e-6);
+            }
+        }
+    }
+
+    // A plane outlives a dropped holder while a clone still holds it.
+    let held = lens.clone();
+    drop(lens);
+    let x: Vec<f32> = (0..d).map(|i| i as f32 * 0.05).collect();
+    let got = model
+        .lens_transport_blocking(&x, &[Some(held.layer(1).unwrap())], true)
+        .unwrap();
+    assert_dots_close(
+        "clone after drop",
+        &got,
+        &host_lens_transport(&x, d, &[Some(p1)], true),
+        1e-6,
+    );
+
+    // Refusals: a ragged input, a non-square matrix, no blocks.
+    assert!(
+        model
+            .lens_transport_blocking(&x[..d - 1], &[Some(held.layer(0).unwrap())], false)
+            .is_err()
+    );
+    let wide = Matrix::from_f32(&ctx, "wide", d, 2 * d, &vec![0.5; 2 * d * d]).unwrap();
+    assert!(
+        model
+            .lens_transport_blocking(&x, &[Some(&wide)], false)
+            .is_err()
+    );
+    assert!(model.lens_transport_blocking(&x, &[], false).is_err());
+    assert!(
+        model
+            .lens_transport_blocking(&[], &[Some(held.layer(0).unwrap())], true)
+            .unwrap()
+            .is_empty()
     );
 }

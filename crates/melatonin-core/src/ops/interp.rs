@@ -192,8 +192,8 @@ struct MatrixColDotsUniforms {
     row_start: u32,
     chunk_rows: u32,
     dtype: u32,
-    _pad0: u32,
-    _pad1: u32,
+    vec_base: u32,
+    out_base: u32,
 }
 
 /// A weight `[rows, cols]` resident on the GPU, as `col_segment_dots_async` reads it: its element
@@ -227,8 +227,48 @@ impl<'a> DotWeight<'a> {
     }
 }
 
+impl DotWeight<'_> {
+    /// The kernel's dtype code, or the refusal for a q4 weight it cannot read.
+    fn kernel_dtype(&self) -> Result<u32> {
+        Ok(match self.dtype {
+            WeightDtype::F32 => 0,
+            WeightDtype::F16 => 1,
+            WeightDtype::Q4F32 => {
+                if !self.cols.is_multiple_of(32) || self.shards.iter().any(|s| s.1.is_none()) {
+                    return Err(MelatoninError::WeightLoad(
+                        "Q4F32 column dots need 32-aligned columns and a scales buffer per shard"
+                            .into(),
+                    ));
+                }
+                2
+            }
+        })
+    }
+}
+
 /// The row base `col_segment_dots_async` reads as "this id is not in this weight".
 pub(crate) const DOT_SKIP: u32 = u32::MAX;
+
+/// One dispatch's slice of a column-dot product: `m` vectors `span` wide from element
+/// `vec_base`, written from element `out_base`.
+#[derive(Clone, Copy)]
+struct ColDotsBlock {
+    m: usize,
+    span: usize,
+    vec_base: usize,
+    out_base: usize,
+}
+
+/// The column-dot grid is `[ids / 32, vectors]` workgroups, each under WebGPU's 65535.
+fn check_col_dots_grid(m: usize, n_ids: usize) -> Result<()> {
+    if m > 65535 || n_ids.div_ceil(32) > 65535 {
+        return Err(MelatoninError::ShapeMismatch(format!(
+            "column dots take at most 65535 vectors and {} ids, got {m} and {n_ids}",
+            65535 * 32
+        )));
+    }
+    Ok(())
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -2663,13 +2703,7 @@ impl Ops {
         if m == 0 || n_ids == 0 {
             return Ok(Vec::new());
         }
-        let id_groups = n_ids.div_ceil(32);
-        if m > 65535 || id_groups > 65535 {
-            return Err(MelatoninError::ShapeMismatch(format!(
-                "column dots take at most 65535 vectors and {} ids, got {m} and {n_ids}",
-                65535 * 32
-            )));
-        }
+        check_col_dots_grid(m, n_ids)?;
         for (w, ids) in parts {
             if ids.len() != 2 * n_ids {
                 return Err(MelatoninError::ShapeMismatch(format!(
@@ -2678,14 +2712,7 @@ impl Ops {
                     2 * n_ids
                 )));
             }
-            if w.dtype == WeightDtype::Q4F32
-                && (w.cols % 32 != 0 || w.shards.iter().any(|s| s.1.is_none()))
-            {
-                return Err(MelatoninError::WeightLoad(
-                    "Q4F32 column dots need 32-aligned columns and a scales buffer per shard"
-                        .into(),
-                ));
-            }
+            w.kernel_dtype()?;
         }
 
         let vec_t = Tensor::from_f32_slice(&self.ctx, "mcd-vecs", vec![m, span], vectors)?;
@@ -2703,78 +2730,23 @@ impl Ops {
                 label: Some("matrix-col-dots"),
             });
         enc.clear_buffer(out.buffer(), 0, Some(out.byte_size()));
-        let entries = [
-            bgl_uniform_dynamic(0),
-            bgl_storage(1, true),
-            bgl_storage(2, true),
-            bgl_storage(3, true),
-            bgl_storage(4, true),
-            bgl_storage(5, false),
-        ];
-        let cached = self.kernels.get_or_compile_with_layout(
-            "matrix-col-dots",
-            MATRIX_COL_DOTS_WGSL,
-            "main",
-            &entries,
-        );
         for ((w, _), ids_t) in parts.iter().zip(&id_ts) {
-            let dtype = match w.dtype {
-                WeightDtype::F32 => 0,
-                WeightDtype::F16 => 1,
-                WeightDtype::Q4F32 => 2,
+            let block = ColDotsBlock {
+                m,
+                span,
+                vec_base: 0,
+                out_base: 0,
             };
-            for &(buffer, scales, row_start, rows) in &w.shards {
-                let u = MatrixColDotsUniforms {
-                    n_ids: n_ids as u32,
-                    cols: w.cols as u32,
-                    span: span as u32,
-                    row_start: row_start as u32,
-                    chunk_rows: rows as u32,
-                    dtype,
-                    _pad0: 0,
-                    _pad1: 0,
-                };
-                let (uc, uo) = uniforms.push(&u);
-                let bg = self
-                    .ctx
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("matrix-col-dots"),
-                        layout: &cached.bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: uniforms.binding(uc),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: ids_t.buffer().as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: vec_t.buffer().as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: buffer.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: scales
-                                    .unwrap_or(&self.ctx.dummy_storage)
-                                    .as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 5,
-                                resource: out.buffer().as_entire_binding(),
-                            },
-                        ],
-                    });
-                let mut pass = self.begin_pass(&mut enc, "matrix-col-dots");
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bg, &[uo]);
-                pass.dispatch_workgroups(id_groups as u32, m as u32, 1);
-            }
+            self.encode_col_dots(
+                &mut enc,
+                &mut uniforms,
+                w,
+                ids_t,
+                n_ids,
+                &vec_t,
+                &out,
+                block,
+            )?;
         }
 
         let staging = self
@@ -2789,6 +2761,250 @@ impl Ops {
             t.destroy_transient();
         }
         dots
+    }
+
+    /// Encode `MATRIX_COL_DOTS_WGSL` over every shard of `w`: `block.m` rows of `vecs` from
+    /// element `block.vec_base` (each `block.span` wide) dotted with the columns `ids` selects
+    /// (`[n_ids, 2]`), added into `out` from element `block.out_base` as `[m, n_ids]`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_col_dots(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        w: &DotWeight<'_>,
+        ids: &Tensor,
+        n_ids: usize,
+        vecs: &Tensor,
+        out: &Tensor,
+        block: ColDotsBlock,
+    ) -> Result<()> {
+        let dtype = w.kernel_dtype()?;
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, true),
+            bgl_storage(4, true),
+            bgl_storage(5, false),
+        ];
+        let cached = self.kernels.get_or_compile_with_layout(
+            "matrix-col-dots",
+            MATRIX_COL_DOTS_WGSL,
+            "main",
+            &entries,
+        );
+        for &(buffer, scales, row_start, rows) in &w.shards {
+            let u = MatrixColDotsUniforms {
+                n_ids: n_ids as u32,
+                cols: w.cols as u32,
+                span: block.span as u32,
+                row_start: row_start as u32,
+                chunk_rows: rows as u32,
+                dtype,
+                vec_base: block.vec_base as u32,
+                out_base: block.out_base as u32,
+            };
+            let (uc, uo) = uniforms.push(&u);
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("matrix-col-dots"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: ids.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: vecs.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: scales
+                                .unwrap_or(&self.ctx.dummy_storage)
+                                .as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: out.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
+            let mut pass = self.begin_pass(enc, "matrix-col-dots");
+            pass.set_pipeline(&cached.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(n_ids.div_ceil(32) as u32, block.m as u32, 1);
+        }
+        Ok(())
+    }
+
+    /// Rows through resident `[d, d]` matrices, one matrix per block of rows, in one submission
+    /// and one readback per buffer-sized pass: `vectors [c, m, d]` with `blocks [c]` →
+    /// `[c, m, d]`, block `b`'s rows times `M_b` (`x @ M_b`) or, with `transpose`, times `M_bᵀ`
+    /// (`x @ M_bᵀ`, the orientation a lens read applies). A `None` block passes its rows through.
+    /// `x @ Mᵀ` runs the linear kernels; `x @ M` reads `M` by columns (`MATRIX_COL_DOTS_WGSL`),
+    /// so neither orientation transposes or copies the matrix.
+    pub async fn lens_transport_async(
+        &self,
+        vectors: &[f32],
+        d: usize,
+        blocks: &[Option<&Matrix>],
+        transpose: bool,
+    ) -> Result<Vec<f32>> {
+        // Rows per submission: each pass's input and output stay under one storage binding.
+        let row_bytes = (d.max(1) * std::mem::size_of::<f32>()) as u64;
+        let pass_rows = (self.ctx.limits.max_storage_buffer_binding_size / row_bytes) as usize;
+        self.lens_transport_in_passes_async(vectors, d, blocks, transpose, pass_rows)
+            .await
+    }
+
+    /// `lens_transport_async` with at most `pass_rows` rows per submission (a pass may cut a block).
+    pub async fn lens_transport_in_passes_async(
+        &self,
+        vectors: &[f32],
+        d: usize,
+        blocks: &[Option<&Matrix>],
+        transpose: bool,
+        pass_rows: usize,
+    ) -> Result<Vec<f32>> {
+        self.ctx.check_not_lost()?;
+        let c = blocks.len();
+        if d == 0 || c == 0 || !vectors.len().is_multiple_of(c * d) {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "lens transport vectors hold {} values, not [{c}, m, {d}]",
+                vectors.len()
+            )));
+        }
+        let m = vectors.len() / (c * d);
+        for (b, mat) in blocks.iter().enumerate() {
+            if let Some(mat) = mat
+                && (mat.rows != d || mat.cols != d)
+            {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "lens transport matrix {b} is [{}, {}], not [{d}, {d}]",
+                    mat.rows, mat.cols
+                )));
+            }
+        }
+        let total = c * m;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let row_bytes = (d * std::mem::size_of::<f32>()) as u64;
+        let pass_rows = pass_rows.clamp(1, 65535);
+        let mut result = Vec::with_capacity(total * d);
+        let identity: Vec<u32> = (0..d as u32).flat_map(|j| [j, 0]).collect();
+        let ids_t = Tensor::from_u32_slice(&self.ctx, "lens-transport-ids", vec![d, 2], &identity)?;
+        let mut first = 0;
+        while first < total {
+            let last = (first + pass_rows).min(total);
+            let rows = last - first;
+            let span = first / m..last.div_ceil(m);
+            // The pass's rows on the device, for the column dots and the pass-through copies (the
+            // linear kernels take each block's rows as their own tensor).
+            let vec_t = if !transpose || blocks[span.clone()].iter().any(Option::is_none) {
+                Some(Tensor::from_f32_slice(
+                    &self.ctx,
+                    "lens-transport-in",
+                    vec![rows, d],
+                    &vectors[first * d..last * d],
+                )?)
+            } else {
+                None
+            };
+            let out = self.alloc_tensor("lens-transport-out", vec![rows, d], DType::F32);
+            let mut uniforms = self.new_uniform_arena();
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("lens-transport"),
+                });
+            if !transpose {
+                enc.clear_buffer(out.buffer(), 0, Some(out.byte_size()));
+            }
+            let mut inputs = Vec::new();
+            for b in span {
+                let lo = (b * m).max(first);
+                let hi = ((b + 1) * m).min(last);
+                let at = (lo - first) * d;
+                match blocks[b] {
+                    None => enc.copy_buffer_to_buffer(
+                        vec_t
+                            .as_ref()
+                            .expect("a pass-through block has the pass's rows")
+                            .buffer(),
+                        at as u64 * 4,
+                        out.buffer(),
+                        at as u64 * 4,
+                        (hi - lo) as u64 * row_bytes,
+                    ),
+                    Some(mat) if transpose => {
+                        let x = Tensor::from_f32_slice(
+                            &self.ctx,
+                            "lens-transport-block",
+                            vec![hi - lo, d],
+                            &vectors[lo * d..hi * d],
+                        )?;
+                        let y = self.linear(&mut enc, &mut uniforms, &x, mat, None)?;
+                        enc.copy_buffer_to_buffer(
+                            y.buffer(),
+                            0,
+                            out.buffer(),
+                            at as u64 * 4,
+                            (hi - lo) as u64 * row_bytes,
+                        );
+                        inputs.push(x);
+                    }
+                    Some(mat) => {
+                        let block = ColDotsBlock {
+                            m: hi - lo,
+                            span: d,
+                            vec_base: at,
+                            out_base: at,
+                        };
+                        let w = DotWeight::of_matrix(mat);
+                        self.encode_col_dots(
+                            &mut enc,
+                            &mut uniforms,
+                            &w,
+                            &ids_t,
+                            d,
+                            vec_t.as_ref().expect("column dots have the pass's rows"),
+                            &out,
+                            block,
+                        )?;
+                    }
+                }
+            }
+            let staging = self
+                .ctx
+                .create_staging_read_buffer("lens-transport-stg", out.byte_size());
+            enc.copy_buffer_to_buffer(out.buffer(), 0, &staging, 0, out.byte_size());
+            uniforms.upload();
+            self.ctx.queue.submit([enc.finish()]);
+            let part = self.ctx.read_staging_f32_async(&staging, out.numel()).await;
+            if let Some(t) = vec_t {
+                t.destroy_transient();
+            }
+            for x in inputs {
+                x.destroy_transient();
+            }
+            result.extend(part?);
+            first = last;
+        }
+        ids_t.destroy_transient();
+        Ok(result)
     }
 
     /// GPU-accelerated sampling from the last position of `logits [1, T, V]` (or `[1, V]`):
