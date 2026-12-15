@@ -1255,6 +1255,16 @@ export class MelatoninSae {
     return this._inner.n_features();
   }
 
+  /** Whether decoder weights (`wDec`) are resident (`false` for encoder-only SAEs). */
+  get hasDecoder(): boolean {
+    return this._inner.has_decoder();
+  }
+
+  /** Total GPU buffer bytes held by this SAE's weights. */
+  get byteSize(): number {
+    return this._inner.byte_size();
+  }
+
   async encode(x: Float32Array | number[], nRows?: number): Promise<Float32Array> {
     const arr = toF32(x);
     const rows = nRows ?? Math.floor(arr.length / this.dModel);
@@ -1669,12 +1679,30 @@ export class MelatoninModel {
     });
   }
 
+  /**
+   * S-lens embedding-space footprint read over `[nRows, d_model]` residual vectors `h`:
+   * `z(v) = (embed_scale * (u · E[v]) - u · meanE) / sqrt(max(varU, 1e-30))`
+   * where `u = (h - neutralMean) @ kMatrix^T` (or `h - neutralMean` when `kMatrix` is omitted).
+   *
+   * **Orientation of `kMatrix`:** `kMatrix` is row-major `[d_embed, d_resid]` (`[d_model, d_model]`,
+   * matching `lensMatrix` in `lensRead` and PyTorch `nn.Linear`), so row `j` of `kMatrix` is dotted
+   * with `(h - neutralMean)` to produce embedding-basis coordinate `u[j]`. Callers whose S-lens
+   * matrix is stored in `[d_resid, d_embed]` layout for `(h - neutralMean) @ K` must transpose it
+   * before passing `kMatrix` (or before calling `createLensMatrix`).
+   */
   async sLensFootprint(
     vectors: Float32Array | number[],
     meanE: Float32Array | number[],
     opts: {
       nRows?: number;
+      /**
+       * Optional row-major `[d_embed, d_resid]` (`[d_model, d_model]`) projection matrix applied as
+       * `u = (h - neutralMean) @ kMatrix^T` (transpose first if stored as `[d_resid, d_embed]` for
+       * right-multiplication `(h - neutralMean) @ K`). Accepts a GPU-resident `MelatoninLensMatrix`
+       * or an inline flat float32 array; omit for identity projection.
+       */
       kMatrix?: MelatoninLensMatrix | Float32Array | number[];
+      /** Layer index within a stacked `MelatoninLensMatrix` `kMatrix` (default `0`). */
       kLayer?: number;
       neutralMean?: Float32Array | number[];
       covE?: Float32Array | number[];
@@ -1726,15 +1754,39 @@ export class MelatoninModel {
     )) as FootprintReadResult;
   }
 
+  /**
+   * Upload a GPU-resident Sparse Autoencoder (ReLU when `threshold` is omitted, JumpReLU when provided).
+   *
+   * - Omit `wDec` to create an **encoder-only** SAE (roughly halves GPU weight memory; `encode` and
+   *   `encodeTopK` work identically, `bDec` may still be provided when `subtractBDec: true`, and
+   *   calling `decode()` throws an unsupported error).
+   * - `maxAct` (optional `[nFeatures]`): when provided, `encode` and `encodeTopK` divide every
+   *   post-activation feature value by `max(maxAct[j], 1e-30)` (normalized `activation / maxAct`).
+   *   Omit `maxAct` when raw unnormalized activations are desired (matching native drowse's SAE readout).
+   */
   createSae(opts: {
     dModel: number;
     nFeatures: number;
+    /** Row-major `[nFeatures, dModel]` encoder weight matrix (`pre = x_in @ wEnc^T + bEnc`). */
     wEnc: Float32Array | number[];
+    /** `[nFeatures]` encoder bias vector. */
     bEnc: Float32Array | number[];
-    wDec: Float32Array | number[];
+    /**
+     * Optional row-major `[dModel, nFeatures]` decoder weight matrix (`recon = acts @ wDec^T + bDec`).
+     * Omit to create an encoder-only SAE (halves GPU VRAM; `decode()` will throw).
+     */
+    wDec?: Float32Array | number[];
+    /** Optional `[dModel]` decoder bias vector (also subtracted from inputs when `subtractBDec: true`). */
     bDec?: Float32Array | number[];
+    /** Optional `[nFeatures]` JumpReLU threshold vector (`a > threshold[j] ? a : 0`). Omit for ReLU. */
     threshold?: Float32Array | number[];
+    /**
+     * Optional `[nFeatures]` per-feature maximum activation scale. When provided, every
+     * post-activation feature value is divided by `max(maxAct[j], 1e-30)` during `encode` and
+     * `encodeTopK`. Omit to return raw unnormalized activations (as native drowse's SAE readout does).
+     */
     maxAct?: Float32Array | number[];
+    /** When `true` and `bDec` is provided, subtract `bDec` from input vectors before `wEnc`. */
     subtractBDec?: boolean;
   }): MelatoninSae {
     const inner = this.inner.create_sae(
@@ -1742,7 +1794,7 @@ export class MelatoninModel {
       opts.nFeatures,
       toF32(opts.wEnc),
       toF32(opts.bEnc),
-      toF32(opts.wDec),
+      opts.wDec ? toF32(opts.wDec) : undefined,
       opts.bDec ? toF32(opts.bDec) : undefined,
       opts.threshold ? toF32(opts.threshold) : undefined,
       opts.maxAct ? toF32(opts.maxAct) : undefined,

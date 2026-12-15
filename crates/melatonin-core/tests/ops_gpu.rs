@@ -3278,3 +3278,114 @@ fn test_v05_multi_layer_lens_read_and_fused_aggregate() {
     );
     assert!(fl_agg.strengths[0] > fl_agg.strengths[1]);
 }
+
+#[test]
+fn test_v05_encoder_only_sae_and_max_act() {
+    let ctx = GpuContext::new_blocking().expect("gpu context");
+    let ops = Ops::new(ctx.clone());
+
+    let (d, f, n_rows) = (32usize, 128usize, 4usize);
+    let mut seed: u64 = 0x5ae0_1234_9999_abcd;
+    let mut next_f32 = || -> f32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+        (u - 0.5) * 2.0
+    };
+    let w_enc: Vec<f32> = (0..(f * d)).map(|_| next_f32() * 0.3).collect();
+    let b_enc: Vec<f32> = (0..f).map(|_| next_f32() * 0.1).collect();
+    let w_dec: Vec<f32> = (0..(d * f)).map(|_| next_f32() * 0.3).collect();
+    let b_dec: Vec<f32> = (0..d).map(|_| next_f32() * 0.1).collect();
+    let thresh: Vec<f32> = (0..f).map(|_| next_f32().abs() * 0.2).collect();
+    let max_act: Vec<f32> = (0..f).map(|i| 1.5 + (i as f32) * 0.05).collect();
+    let x: Vec<f32> = (0..(n_rows * d)).map(|_| next_f32()).collect();
+    let x_t = Tensor::from_f32_slice(&ctx, "sae-x", vec![n_rows, d], &x).unwrap();
+
+    let full_sae = melatonin_core::SaeWeights::from_f32(
+        &ctx,
+        d,
+        f,
+        &w_enc,
+        &b_enc,
+        Some(&w_dec),
+        Some(&b_dec),
+        Some(&thresh),
+        None,
+        true,
+    )
+    .unwrap();
+    let enc_only = melatonin_core::SaeWeights::from_f32(
+        &ctx,
+        d,
+        f,
+        &w_enc,
+        &b_enc,
+        None,
+        Some(&b_dec),
+        Some(&thresh),
+        None,
+        true,
+    )
+    .unwrap();
+    let enc_norm = melatonin_core::SaeWeights::from_f32(
+        &ctx,
+        d,
+        f,
+        &w_enc,
+        &b_enc,
+        None,
+        Some(&b_dec),
+        Some(&thresh),
+        Some(&max_act),
+        true,
+    )
+    .unwrap();
+
+    assert!(full_sae.has_decoder());
+    assert!(!enc_only.has_decoder());
+    assert!(
+        enc_only.byte_size() < full_sae.byte_size() * 6 / 10,
+        "encoder-only SAE should drop w_dec (~half VRAM): enc_only={} full={}",
+        enc_only.byte_size(),
+        full_sae.byte_size()
+    );
+
+    // Encode + encode_topk must match full SAE bit-for-bit
+    let mut u = ops.new_uniform_arena();
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("sae-enc-cmp"),
+        });
+    let a_full = ops.sae_encode(&mut enc, &mut u, &x_t, &full_sae).unwrap();
+    let a_only = ops.sae_encode(&mut enc, &mut u, &x_t, &enc_only).unwrap();
+    let a_norm = ops.sae_encode(&mut enc, &mut u, &x_t, &enc_norm).unwrap();
+    // Calling sae_decode on encoder-only SAE must fail cleanly with Unsupported
+    let dec_err = ops.sae_decode(&mut enc, &mut u, &a_only, &enc_only);
+    assert!(matches!(
+        dec_err,
+        Err(melatonin_core::MelatoninError::Unsupported(_))
+    ));
+    u.upload();
+    ctx.queue.submit([enc.finish()]);
+
+    let v_full = a_full.to_vec_f32_blocking(&ctx).unwrap();
+    let v_only = a_only.to_vec_f32_blocking(&ctx).unwrap();
+    let v_norm = a_norm.to_vec_f32_blocking(&ctx).unwrap();
+    assert_eq!(v_full, v_only, "encoder-only SAE must match full SAE encode");
+    for r in 0..n_rows {
+        for j in 0..f {
+            let expected = v_only[r * f + j] / max_act[j];
+            assert!(
+                (v_norm[r * f + j] - expected).abs() < 1e-6,
+                "max_act division mismatch at ({r}, {j})"
+            );
+        }
+    }
+
+    let tk_full = pollster::block_on(ops.sae_encode_topk_async(&x_t, &full_sae, 16)).unwrap();
+    let tk_only = pollster::block_on(ops.sae_encode_topk_async(&x_t, &enc_only, 16)).unwrap();
+    assert_eq!(tk_full.ids, tk_only.ids);
+    assert_eq!(tk_full.acts, tk_only.acts);
+}

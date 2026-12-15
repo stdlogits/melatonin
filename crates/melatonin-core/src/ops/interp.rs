@@ -330,12 +330,18 @@ pub struct FootprintReadResult {
     pub probe_scores: Vec<f32>,
 }
 
-/// GPU-resident Sparse Autoencoder weights (supports both ReLU and JumpReLU, optional `b_dec` centering
-/// and `max_act` normalization).
+/// GPU-resident Sparse Autoencoder weights (supports both ReLU and JumpReLU, optional `b_dec`
+/// input centering, optional `max_act` normalization, and encoder-only mode when `w_dec` is `None`).
+///
+/// ### `max_act` normalization
+/// When `max_act` (`[n_features]`) is provided, `sae_encode` and `sae_encode_topk` divide every
+/// post-activation feature value by `max(max_act[j], 1e-30)` (producing normalized `act / max_act`
+/// scores). Omit `max_act` (`None`) when raw unnormalized activations are desired (matching native
+/// drowse's SAE readout).
 pub struct SaeWeights {
     pub w_enc: Matrix,             // [n_features, d_model]
     pub b_enc: Tensor,             // [n_features]
-    pub w_dec: Matrix,             // [d_model, n_features]
+    pub w_dec: Option<Matrix>,     // [d_model, n_features]; None for encoder-only SAEs
     pub b_dec: Option<Tensor>,     // [d_model]
     pub threshold: Option<Tensor>, // [n_features] (if Some -> JumpReLU, else ReLU)
     pub max_act: Option<Tensor>,   // [n_features]
@@ -343,6 +349,14 @@ pub struct SaeWeights {
 }
 
 impl SaeWeights {
+    /// Upload SAE weights onto the GPU.
+    ///
+    /// Pass `w_dec = None` to construct an encoder-only SAE (halving GPU weight memory; `sae_encode`
+    /// and `sae_encode_topk` work identically, `b_dec` can still be supplied for `subtract_b_dec`,
+    /// and `sae_decode` returns `MelatoninError::Unsupported`).
+    ///
+    /// When `max_act` is `Some`, every post-activation feature value `a[j]` is divided by
+    /// `max(max_act[j], 1e-30)`. Pass `max_act = None` to keep raw unnormalized activations.
     #[allow(clippy::too_many_arguments)]
     pub fn from_f32(
         ctx: &GpuContext,
@@ -350,7 +364,7 @@ impl SaeWeights {
         n_features: usize,
         w_enc: &[f32],
         b_enc: &[f32],
-        w_dec: &[f32],
+        w_dec: Option<&[f32]>,
         b_dec: Option<&[f32]>,
         threshold: Option<&[f32]>,
         max_act: Option<&[f32]>,
@@ -358,7 +372,10 @@ impl SaeWeights {
     ) -> Result<Self> {
         let w_enc_m = Matrix::from_f32(ctx, "sae-w-enc", n_features, d_model, w_enc)?;
         let b_enc_t = Tensor::from_f32_slice(ctx, "sae-b-enc", vec![n_features], b_enc)?;
-        let w_dec_m = Matrix::from_f32(ctx, "sae-w-dec", d_model, n_features, w_dec)?;
+        let w_dec_m = match w_dec {
+            Some(v) => Some(Matrix::from_f32(ctx, "sae-w-dec", d_model, n_features, v)?),
+            None => None,
+        };
         let b_dec_t = match b_dec {
             Some(v) => Some(Tensor::from_f32_slice(ctx, "sae-b-dec", vec![d_model], v)?),
             None => None,
@@ -398,6 +415,21 @@ impl SaeWeights {
 
     pub fn n_features(&self) -> usize {
         self.w_enc.rows
+    }
+
+    /// Returns `true` if decoder weights (`w_dec`) are loaded and `sae_decode` is available.
+    pub fn has_decoder(&self) -> bool {
+        self.w_dec.is_some()
+    }
+
+    /// Total GPU buffer bytes occupied by this SAE's weights.
+    pub fn byte_size(&self) -> u64 {
+        self.w_enc.byte_size()
+            + self.b_enc.byte_size()
+            + self.w_dec.as_ref().map_or(0, Matrix::byte_size)
+            + self.b_dec.as_ref().map_or(0, Tensor::byte_size)
+            + self.threshold.as_ref().map_or(0, Tensor::byte_size)
+            + self.max_act.as_ref().map_or(0, Tensor::byte_size)
     }
 }
 
@@ -2024,6 +2056,7 @@ impl Ops {
     }
 
     /// Decode SAE feature activations `[..., F]` back to `[..., d_model]`.
+    /// Returns `MelatoninError::Unsupported` if `sae` was created without decoder weights (`w_dec = None`).
     pub fn sae_decode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2031,7 +2064,12 @@ impl Ops {
         acts: &Tensor,
         sae: &SaeWeights,
     ) -> Result<Tensor> {
-        self.linear(encoder, uniforms, acts, &sae.w_dec, sae.b_dec.as_ref())
+        let w_dec = sae.w_dec.as_ref().ok_or_else(|| {
+            MelatoninError::Unsupported(
+                "cannot decode with an encoder-only SAE (created without w_dec)".to_owned(),
+            )
+        })?;
+        self.linear(encoder, uniforms, acts, w_dec, sae.b_dec.as_ref())
     }
 
     /// Per-position unit activity reducer (neuron-lens `act_top` per `+` and `-` pole).

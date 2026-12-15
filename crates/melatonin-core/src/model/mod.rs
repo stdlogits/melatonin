@@ -28,7 +28,14 @@ use crate::tensor::{Matrix, Tensor};
 use crate::weights::WeightSource;
 
 /// GPU-resident lens projection matrix (`[d_model, d_model]` or stacked `[num_layers, d_model, d_model]`)
-/// created once and reused across `lens_read` and `s_lens_footprint` calls without per-call upload.
+/// created once and reused across `lens_read`, `lens_read_layers`, and `s_lens_footprint` calls
+/// without per-call upload.
+///
+/// ### Matrix orientation
+/// Every `[d_model, d_model]` plane is stored row-major in `[out_dim, in_dim]` (PyTorch `nn.Linear`
+/// weight) layout and applied as `y = x @ M^T` (row `j` of `M` produces output coordinate `y[j]`).
+/// Callers storing a right-multiply matrix `K` for `x @ K` (`[in_dim, out_dim]`, e.g. S-lens pack
+/// files) must transpose `K` before passing it here.
 #[derive(Clone)]
 pub struct LensMatrix {
     matrices: Vec<Matrix>,
@@ -869,6 +876,12 @@ impl LoadedModel {
     }
 
     /// S-lens footprint read using a GPU-resident `k_matrix` (`None` uses identity projection).
+    ///
+    /// ### `k_matrix` orientation
+    /// `k_matrix` is row-major `[d_embed, d_resid]` (`[d_model, d_model]`, matching `lens_read`
+    /// and PyTorch `nn.Linear`) and is applied as `u = (h - neutral_mean) @ k_matrix^T`, so row `j`
+    /// of `k_matrix` produces embedding-basis coordinate `u[j]`. Callers whose S-lens matrix is
+    /// stored as `[d_resid, d_embed]` for `(h - neutral_mean) @ K` must transpose it first.
     #[allow(clippy::too_many_arguments)]
     pub async fn s_lens_footprint_with_matrix_async(
         &self,
@@ -1033,7 +1046,9 @@ impl LoadedModel {
     /// S-lens footprint read (`z_L(v) = (s_E*(u·E[v]) - u·mean_E) / sqrt(max(var_u, 1e-30))`).
     /// - `vectors`: `[n_rows, d_model]` site activations `h`.
     /// - `neutral_mean`: optional `[d_model]` centering vector subtracted from `h`.
-    /// - `k_matrix`: optional `[d_model, d_model]` row-major projection (`u = (h - μ) @ K^T`).
+    /// - `k_matrix`: optional `[d_model, d_model]` row-major `[d_embed, d_resid]` projection
+    ///   applied as `u = (h - μ) @ k_matrix^T` (row `j` produces embedding coordinate `u[j]`;
+    ///   transpose first if your matrix is stored in `[d_resid, d_embed]` layout for `(h - μ) @ K`).
     /// - `mean_e`: `[d_model]` mean scaled embedding vector (`E[s_E * E[v]]`).
     /// - `cov_e`: optional `[d_model, d_model]` scaled embedding covariance (used if `var_u` is `None`).
     /// - `var_u`: optional `[n_rows]` precomputed denominator variance `u^T Σ_E u`.

@@ -838,6 +838,14 @@ impl WasmSae {
     pub fn n_features(&self) -> usize {
         self.inner.n_features()
     }
+
+    pub fn has_decoder(&self) -> bool {
+        self.inner.has_decoder()
+    }
+
+    pub fn byte_size(&self) -> f64 {
+        self.inner.byte_size() as f64
+    }
 }
 
 /// Loaded WebGPU interpretability model in the browser.
@@ -1389,12 +1397,13 @@ impl WasmModel {
         n_features: usize,
         w_enc: &[f32],
         b_enc: &[f32],
-        w_dec: &[f32],
+        w_dec: Option<Float32Array>,
         b_dec: Option<Float32Array>,
         threshold: Option<Float32Array>,
         max_act: Option<Float32Array>,
         subtract_b_dec: bool,
     ) -> Result<WasmSae, JsValue> {
+        let wd = w_dec.map(|a| a.to_vec());
         let bd = b_dec.map(|a| a.to_vec());
         let th = threshold.map(|a| a.to_vec());
         let ma = max_act.map(|a| a.to_vec());
@@ -1404,7 +1413,7 @@ impl WasmModel {
             n_features,
             w_enc,
             b_enc,
-            w_dec,
+            wd.as_deref(),
             bd.as_deref(),
             th.as_deref(),
             ma.as_deref(),

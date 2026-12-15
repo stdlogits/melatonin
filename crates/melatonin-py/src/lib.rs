@@ -330,6 +330,16 @@ impl PySae {
     fn n_features(&self) -> usize {
         self.inner.n_features()
     }
+
+    #[getter]
+    fn has_decoder(&self) -> bool {
+        self.inner.has_decoder()
+    }
+
+    #[getter]
+    fn byte_size(&self) -> u64 {
+        self.inner.byte_size()
+    }
 }
 
 /// GPU-resident `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens matrix.
@@ -1381,6 +1391,11 @@ impl PyModel {
         Ok(dict)
     }
 
+    /// S-lens footprint read across `[N, d_model]` residual vectors.
+    ///
+    /// `k_matrix` is row-major `[d_embed, d_resid]` (`[d_model, d_model]`) and is applied as
+    /// `u = (h - neutral_mean) @ k_matrix.T` (row `j` produces embedding coordinate `u[j]`).
+    /// Transpose first if your matrix is stored in `[d_resid, d_embed]` layout for `(h - mu) @ K`.
     #[pyo3(signature = (vectors, mean_e, k_matrix=None, neutral_mean=None, cov_e=None, var_u=None, mask_ids=None, top_k=10, probe_token_ids=None, k_layer=0))]
     #[allow(clippy::too_many_arguments)]
     fn s_lens_footprint<'py>(
@@ -1491,13 +1506,21 @@ impl PyModel {
         Ok(dict)
     }
 
-    #[pyo3(signature = (w_enc, b_enc, w_dec, b_dec=None, threshold=None, max_act=None, subtract_b_dec=false))]
+    /// Create a GPU-resident Sparse Autoencoder (ReLU or JumpReLU).
+    ///
+    /// - `w_dec`: optional `[d_model, n_features]` decoder weight matrix. Omit (`None`) to create
+    ///   an encoder-only SAE (halves GPU memory; `sae_encode` / `sae_encode_topk` work identically,
+    ///   `b_dec` still centers inputs when `subtract_b_dec=True`, and `sae_decode` raises an error).
+    /// - `max_act`: optional `[n_features]` per-feature scale. When provided, `sae_encode` and
+    ///   `sae_encode_topk` divide every post-activation value by `max(max_act[j], 1e-30)`. Omit
+    ///   (`None`) to return raw unnormalized activations (matching native drowse's SAE readout).
+    #[pyo3(signature = (w_enc, b_enc, w_dec=None, b_dec=None, threshold=None, max_act=None, subtract_b_dec=false))]
     #[allow(clippy::too_many_arguments)]
     fn create_sae(
         &self,
         w_enc: &Bound<'_, PyAny>,
         b_enc: &Bound<'_, PyAny>,
-        w_dec: &Bound<'_, PyAny>,
+        w_dec: Option<&Bound<'_, PyAny>>,
         b_dec: Option<&Bound<'_, PyAny>>,
         threshold: Option<&Bound<'_, PyAny>>,
         max_act: Option<&Bound<'_, PyAny>>,
@@ -1511,7 +1534,10 @@ impl PyModel {
         }
         let (n_features, d_model) = (we_shape[0], we_shape[1]);
         let (_, be_data) = extract_f32_array(b_enc)?;
-        let (_, wd_data) = extract_f32_array(w_dec)?;
+        let wd = match w_dec {
+            Some(x) if !x.is_none() => Some(extract_f32_array(x)?.1),
+            _ => None,
+        };
         let bd = match b_dec {
             Some(x) if !x.is_none() => Some(extract_f32_array(x)?.1),
             _ => None,
@@ -1530,7 +1556,7 @@ impl PyModel {
             n_features,
             &we_data,
             &be_data,
-            &wd_data,
+            wd.as_deref(),
             bd.as_deref(),
             th.as_deref(),
             ma.as_deref(),
