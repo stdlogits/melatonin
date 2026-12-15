@@ -106,6 +106,56 @@ sess_v2.write_state("foot", foot)
 prep_v2 = m3.prepare_hooks_from_wire(v2_wire_json, v2_wire_bufs)
 out3_v2, _ = m3.forward_prepared(q3_tokens, prepared=prep_v2, session=sess_v2)
 
+# v0.3 native reference: declared state_slots + uniform barrier loop + HOOK_FLAG_COLD + before_writes read
+v3_wgsl = """
+struct HookContext {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+    n_pos: u32, n_rows: u32, grid_x: u32, flags: u32,
+    u0: u32, u1: u32, u2: u32, u3: u32,
+    u4: u32, u5: u32, u6: u32, u7: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@group(0) @binding(4) var<storage, read> positions: array<u32>;
+var<workgroup> sh_u: array<f32, 64>;
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.y * ctx.grid_x + wg.x;
+    if (row >= ctx.n_rows) { return; }
+    let b = row / ctx.n_pos;
+    let p = positions[row % ctx.n_pos];
+    let base = (b * ctx.seq_len + p) * ctx.dim;
+    var acc: f32 = 0.0;
+    for (var tile: u32 = 0u; tile < ctx.u0; tile = tile + 1u) {
+        sh_u[lid.x] = f32(tile + 1u) * params[0];
+        workgroupBarrier();
+        acc = acc + sh_u[(lid.x + 1u) & 63u];
+        workgroupBarrier();
+    }
+    var j = lid.x;
+    while (j < ctx.dim) {
+        x[base + j] = x[base + j] + acc;
+        j += 64u;
+    }
+    if (row == ctx.n_rows - 1u && lid.x == 0u) {
+        state[0] = state[0] + 1.0;
+        state[1] = select(0.0, 1.0, (ctx.flags & 1u) != 0u);
+    }
+}
+"""
+hp3_v3 = melatonin.HookProgram()
+hp3_v3.declare_state("v3_slot", 4)
+hp3_v3.custom_wgsl("blocks.1.resid_post", v3_wgsl, params=[0.02], uniforms=[4, 0], state_slot="v3_slot", workgroups="per_row")
+hp3_v3.read("blocks.1.resid_post", tag="pre_post", before_writes=True)
+hp3_v3.read("blocks.1.resid_post", tag="after_post", before_writes=False)
+v3_wire_json, v3_wire_bufs = hp3_v3.to_wire()
+sess_v3 = m3.new_session(max_seq=32)
+prep_v3 = m3.prepare_hooks_from_wire(v3_wire_json, v3_wire_bufs)
+out3_v3, _ = m3.forward_prepared(q3_tokens, prepared=prep_v3, session=sess_v3)
+
 # C2 native references on qwen3_tiny
 hp3_r = melatonin.HookProgram()
 hp3_r.read("blocks.1.resid_post")
@@ -153,6 +203,11 @@ print(json.dumps({
     "q3_v2_wire_bufs": [b.tolist() for b in v2_wire_bufs],
     "q3_v2_foot": foot.tolist(),
     "q3_v2_logits": np.asarray(out3_v2.logits).ravel().tolist(),
+    "q3_v3_wire_json": v3_wire_json,
+    "q3_v3_wire_bufs": [b.tolist() for b in v3_wire_bufs],
+    "q3_v3_logits": np.asarray(out3_v3.logits).ravel().tolist(),
+    "q3_v3_pre": np.asarray(out3_v3.reads["pre_post"]).ravel().tolist(),
+    "q3_v3_after": np.asarray(out3_v3.reads["after_post"]).ravel().tolist(),
     "q3_greedy": g3,
     "q3_lens_ids": np.asarray(lens_ref["top_ids"]).ravel().tolist(),
     "q3_lens_probs": np.asarray(lens_ref["top_probs"]).ravel().tolist(),
@@ -329,7 +384,7 @@ async function main() {
 
     await page.goto(url);
     const res = await page.evaluate(
-      async ({ baseUrl, q3Tokens, q35Tokens, tokText, tokWord, tokSpacedWord, v2WireJson, v2WireBufs, v2Foot }) => {
+      async ({ baseUrl, q3Tokens, q35Tokens, tokText, tokWord, tokSpacedWord, v2WireJson, v2WireBufs, v2Foot, v3WireJson, v3WireBufs }) => {
         const mod = await import(`${baseUrl}/dist/index.js`);
         const ctx = await mod.initMelatonin(`${baseUrl}/dist/wasm/melatonin_wasm_bg.wasm`);
 
@@ -380,6 +435,22 @@ async function main() {
         const hasAfterReset = sessV2.hasState("foot");
         sessV2.free();
         prepV2.free();
+
+        // v0.3: declared state_slots surviving reset, uniform barrier loop + HOOK_FLAG_COLD, before_writes read
+        const prepV3 = m3.prepareHooksFromWire(v3WireJson, v3WireBufs);
+        const sessV3 = m3.newSession(32);
+        const out3V3 = await m3.forward(q3Tokens, { session: sessV3, hooks: prepV3 });
+        const v3StateCold = Array.from(await sessV3.getState("v3_slot"));
+        await m3.forward([q3Tokens[0]], { session: sessV3, hooks: prepV3 });
+        const v3StateWarm = Array.from(await sessV3.getState("v3_slot"));
+        sessV3.reset();
+        const v3HasAfterReset = sessV3.hasState("v3_slot");
+        const v3StateAfterReset = Array.from(await sessV3.getState("v3_slot"));
+        const out3V3Replay = await m3.forward(q3Tokens, { session: sessV3, hooks: prepV3 });
+        sessV3.clearState();
+        const v3HasAfterClear = sessV3.hasState("v3_slot");
+        sessV3.free();
+        prepV3.free();
 
         const g3 = Array.from(await m3.generateGreedy(q3Tokens.slice(0, 4), 16));
 
@@ -464,6 +535,17 @@ async function main() {
             hasAfterReset,
             footZeroMax: Math.max(...footZeroed.map((v) => Math.abs(v))),
           },
+          q3V3Logits: Array.from(out3V3.logits),
+          q3V3ReplayLogits: Array.from(out3V3Replay.logits),
+          q3V3Pre: Array.from(out3V3.reads["pre_post"].data),
+          q3V3After: Array.from(out3V3.reads["after_post"].data),
+          v3Checks: {
+            v3StateCold,
+            v3StateWarm,
+            v3HasAfterReset,
+            v3StateAfterReset,
+            v3HasAfterClear,
+          },
           q3Greedy: g3,
           q3LensIds: Array.from(lensOut.topIds),
           q3LensProbs: Array.from(lensOut.topProbs),
@@ -497,6 +579,8 @@ async function main() {
         v2WireJson: ref.q3_v2_wire_json,
         v2WireBufs: ref.q3_v2_wire_bufs,
         v2Foot: ref.q3_v2_foot,
+        v3WireJson: ref.q3_v3_wire_json,
+        v3WireBufs: ref.q3_v3_wire_bufs,
       },
     );
 
@@ -508,6 +592,10 @@ async function main() {
       ["qwen3_tiny f32 hooks (add+setUnits)", maxAbs(res.q3HookLogits, ref.q3_hook_logits), cosSim(res.q3HookLogits, ref.q3_hook_logits), 1e-5],
       ["qwen3_tiny f32 hooks inactive mask", maxAbs(res.q3HookOffLogits, res.q3Logits), cosSim(res.q3HookOffLogits, res.q3Logits), 0],
       ["qwen3_tiny f32 wire v1 (scaleShift+PerRow)", maxAbs(res.q3V2Logits, ref.q3_v2_logits), cosSim(res.q3V2Logits, ref.q3_v2_logits), 1e-5],
+      ["qwen3_tiny f32 v0.3 wire (uniforms+state)", maxAbs(res.q3V3Logits, ref.q3_v3_logits), cosSim(res.q3V3Logits, ref.q3_v3_logits), 1e-5],
+      ["qwen3_tiny f32 v0.3 replay after reset", maxAbs(res.q3V3ReplayLogits, res.q3V3Logits), cosSim(res.q3V3ReplayLogits, res.q3V3Logits), 0],
+      ["qwen3_tiny f32 v0.3 beforeWrites read", maxAbs(res.q3V3Pre, ref.q3_v3_pre), cosSim(res.q3V3Pre, ref.q3_v3_pre), 1e-5],
+      ["qwen3_tiny f32 v0.3 post-write read", maxAbs(res.q3V3After, ref.q3_v3_after), cosSim(res.q3V3After, ref.q3_v3_after), 1e-5],
       ["qwen3_tiny f32 C2 lensRead probs", maxAbs(res.q3LensProbs, ref.q3_lens_probs), cosSim(res.q3LensProbs, ref.q3_lens_probs), 1e-6],
       ["qwen3_tiny f32 C2 lensRead probes", maxAbs(res.q3LensProbes, ref.q3_lens_probes), cosSim(res.q3LensProbes, ref.q3_lens_probes), 1e-6],
       ["qwen3_tiny f32 C2 topUnits scores", maxAbs(res.q3TopuPosScores, ref.q3_topu_pos_scores), cosSim(res.q3TopuPosScores, ref.q3_topu_pos_scores), 1e-6],
@@ -551,6 +639,17 @@ async function main() {
     }
     if (!res.v2Checks.rejectedBadWire || !res.v2Checks.hasBeforeReset || res.v2Checks.hasAfterReset || res.v2Checks.footZeroMax !== 0) {
       throw new Error(`v0.2 browser wire/state checks failed: ${JSON.stringify(res.v2Checks)}`);
+    }
+    if (
+      res.v3Checks.v3StateCold[0] !== 1 ||
+      res.v3Checks.v3StateCold[1] !== 1 ||
+      res.v3Checks.v3StateWarm[0] !== 2 ||
+      res.v3Checks.v3StateWarm[1] !== 0 ||
+      !res.v3Checks.v3HasAfterReset ||
+      Math.max(...res.v3Checks.v3StateAfterReset.map((v) => Math.abs(v))) !== 0 ||
+      res.v3Checks.v3HasAfterClear
+    ) {
+      throw new Error(`v0.3 browser state/cold checks failed: ${JSON.stringify(res.v3Checks)}`);
     }
     console.log(`  greedy 16 tokens: qwen3(f32)=match, qwen3(f16)=match, qwen3_5(f32)=match; C2 sampleNext token+entropy=exact match`);
 

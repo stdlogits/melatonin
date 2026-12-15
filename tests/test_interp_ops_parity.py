@@ -795,3 +795,253 @@ fn main(
     with pytest.raises(ValueError):
         sess.read_state("foot")
     print(f"\n[per_row custom_wgsl + session state] d={d}<256 hf_err={err:.2e}, reset clears StateBank")
+
+
+def test_v03_declared_state_slots_survive_reset():
+    """Verify declared wire v1 state_slots auto-allocate, survive Session.reset (zeroed in place), and drop on clear_state."""
+    import json
+
+    ckpt = FIXTURES / "qwen3_tiny"
+    lm = melatonin.Model.load(str(ckpt))
+    tokens = [2, 8, 15, 29]
+
+    wgsl = """
+struct HookContext {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+    n_pos: u32, n_rows: u32, grid_x: u32, flags: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@group(0) @binding(4) var<storage, read> positions: array<u32>;
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.y * ctx.grid_x + wg.x;
+    if (row >= ctx.n_rows) { return; }
+    let b = row / ctx.n_pos;
+    let p = positions[row % ctx.n_pos];
+    let base = (b * ctx.seq_len + p) * ctx.dim;
+    let bump = params[0] * (state[0] + 1.0);
+    var j = lid.x;
+    while (j < ctx.dim) {
+        x[base + j] = x[base + j] + bump;
+        j += 64u;
+    }
+    if (row == ctx.n_rows - 1u && lid.x == 0u) {
+        state[0] = state[0] + 1.0;
+        state[1] = select(0.0, 1.0, (ctx.flags & 1u) != 0u);
+    }
+}
+"""
+    wire = {
+        "format": 1,
+        "state_slots": {"counter": 4},
+        "actions": [
+            {
+                "op": "custom_wgsl",
+                "site": "blocks.0.resid_post",
+                "source": wgsl,
+                "entry_point": "main",
+                "params_buf_idx": 0,
+                "state_slot": "counter",
+                "workgroups": {"kind": "per_row"},
+                "positions": {"kind": "all"},
+                "phase": {"kind": "any"},
+            }
+        ],
+    }
+    prep = lm.prepare_hooks_from_wire(json.dumps(wire), [np.array([0.05], dtype=np.float32)])
+    assert prep.state_slots == {"counter": 4}
+
+    sess = lm.new_session(max_seq=32)
+    # Ad-hoc slot should drop on reset; declared slot auto-allocates on first forward without create_state_zeros!
+    sess.create_state_zeros("adhoc", 2)
+    out1, _ = lm.forward_prepared(tokens, prepared=prep, session=sess)
+    assert sess.has_state("counter")
+    st1 = sess.read_state("counter")
+    assert st1[0] == 1.0 and st1[1] == 1.0  # cold prefill flag set!
+
+    # Decode step continues sequence -> warm (cold flag == 0) and state[0] increments to 2.0
+    lm.forward_prepared([7], prepared=prep, session=sess)
+    st2 = sess.read_state("counter")
+    assert st2[0] == 2.0 and st2[1] == 0.0
+
+    # Session.reset zeroes declared slot in place and drops ad-hoc slot; no re-creation needed!
+    sess.reset()
+    assert not sess.has_state("adhoc")
+    assert sess.has_state("counter")
+    assert _max_abs(sess.read_state("counter"), np.zeros(4, dtype=np.float32)) == 0.0
+
+    # Re-running reused PreparedHookProgram matches the first prefill bit-for-bit!
+    out2, _ = lm.forward_prepared(tokens, prepared=prep, session=sess)
+    assert _max_abs(out1.logits, out2.logits) == 0.0
+    assert sess.read_state("counter")[0] == 1.0
+
+    # Explicit clear_state drops declared slots too
+    sess.clear_state()
+    assert not sess.has_state("counter")
+    print("\n[v0.3 declared state_slots] auto-allocated, survived reset zeroed in place, dropped on clear_state")
+
+
+def test_v03_custom_wgsl_uniforms_cold_hint_and_standalone_runner():
+    """Verify melatonin.run_custom_wgsl without a model: uniform barrier loop, cold flag, odd d, >65535 rows."""
+    assert melatonin.HOOK_FLAG_COLD == 1
+
+    wgsl = """
+struct HookContext {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+    n_pos: u32, n_rows: u32, grid_x: u32, flags: u32,
+    u0: u32, u1: u32, u2: u32, u3: u32,
+    u4: u32, u5: u32, u6: u32, u7: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@group(0) @binding(4) var<storage, read> positions: array<u32>;
+
+var<workgroup> sh: array<f32, 32>;
+
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.y * ctx.grid_x + wg.x;
+    if (row >= ctx.n_rows) { return; }
+    let b = row / ctx.n_pos;
+    let p = positions[row % ctx.n_pos];
+    let base = (b * ctx.seq_len + p) * ctx.dim;
+
+    var acc: f32 = 0.0;
+    for (var tile: u32 = 0u; tile < ctx.u0; tile = tile + 1u) {
+        sh[lid.x] = f32(tile + 1u) * params[0];
+        workgroupBarrier();
+        acc = acc + sh[(lid.x + 1u) & 31u];
+        workgroupBarrier();
+    }
+    var j = lid.x;
+    while (j < ctx.dim) {
+        x[base + j] = x[base + j] + acc + f32(p) * f32(ctx.u1);
+        j += 32u;
+    }
+    if (row == ctx.n_rows - 1u && lid.x == 0u) {
+        state[0] = select(0.0, 1.0, (ctx.flags & 1u) != 0u);
+        state[1] = f32(ctx.u0);
+    }
+}
+"""
+    # 1. Odd small dim (d = 17 < 256), non-contiguous positions, cold vs warm
+    x = np.arange(19 * 17, dtype=np.float32).reshape(19, 17) * 0.01
+    out_cold, st_cold = melatonin.run_custom_wgsl(
+        wgsl,
+        x,
+        params=[0.5],
+        uniforms=[6, 2],  # acc = (1+2+3+4+5+6)*0.5 = 10.5
+        state=np.zeros(2, dtype=np.float32),
+        positions=[0, 5, 18],
+        workgroups="per_row",
+        phase="prefill",
+        pos_offset=0,
+    )
+    assert out_cold.shape == (19, 17)
+    assert st_cold is not None and st_cold.tolist() == [1.0, 6.0]
+    expected = x.copy()
+    for p in [0, 5, 18]:
+        expected[p] += 10.5 + p * 2.0
+    assert _max_abs(out_cold, expected) < 1e-5
+
+    _, st_warm = melatonin.run_custom_wgsl(
+        wgsl,
+        x[:1],
+        params=[0.5],
+        uniforms=[3, 1],
+        state=np.zeros(2, dtype=np.float32),
+        workgroups="per_row",
+        phase="decode",
+        pos_offset=5,
+    )
+    assert st_warm is not None and st_warm.tolist() == [0.0, 3.0]
+
+    # 2. > 65,535 rows without any model fixture
+    big_x = np.zeros((70_000, 2), dtype=np.float32)
+    big_out, big_st = melatonin.run_custom_wgsl(
+        wgsl,
+        big_x,
+        params=[1.0],
+        uniforms=[2, 1],  # acc = (1+2)*1.0 = 3.0
+        positions="all",
+        workgroups="per_row",
+    )
+    assert big_st is None
+    assert big_out.shape == (70_000, 2)
+    for r in [0, 1, 65_534, 65_535, 69_999]:
+        assert abs(big_out[r, 0] - (3.0 + r)) < 1e-2
+    print("\n[v0.3 run_custom_wgsl] uniform barrier loop, cold flag, d=17, and 70,000 rows passed")
+
+
+def test_v03_moe_last_read_compact_parity():
+    """Verify read-only Last and subset reads on MoE mlp.act match full ReadFull bit-for-bit."""
+    ckpt_moe = FIXTURES / "qwen3_moe_tiny"
+    lm = melatonin.Model.load(str(ckpt_moe))
+    tokens = [1, 7, 15, 23, 31, 42]
+
+    hp_all = melatonin.HookProgram()
+    hp_all.read("blocks.0.mlp.act", tag="all")
+    all_act = lm.forward(tokens, hooks=hp_all).reads["all"]  # [1, 6, E*I]
+
+    # Last ReadUnits + inactive ScaleShiftUnits write on the same site
+    n_ids = [0, 3, all_act.shape[-1] // 2, all_act.shape[-1] - 1]
+    hp_last = melatonin.HookProgram()
+    hp_last.scale_shift_units("blocks.0.mlp.act", [3], 0.0, 9.0)
+    hp_last.read_units("blocks.0.mlp.act", n_ids, tag="last_u", positions="last")
+    prep = lm.prepare_hooks(hp_last)
+    prep.set_active([False, True])
+    out_last, uploads = lm.forward_prepared(tokens, prepared=prep)
+    assert uploads == 0
+    assert _max_abs(out_last.reads["last_u"], all_act[:, -1:, n_ids]) == 0.0
+
+    # Sparse subset ReadFull
+    hp_sub = melatonin.HookProgram()
+    hp_sub.read("blocks.0.mlp.act", tag="sub", positions=[0, 2, 5])
+    out_sub = lm.forward(tokens, hooks=hp_sub)
+    assert _max_abs(out_sub.reads["sub"], all_act[:, [0, 2, 5], :]) == 0.0
+    print("\n[v0.3 MoE compact read] Last ReadUnits (0 uploads) & subset ReadFull bit-exact (0.0 diff)")
+
+
+def test_v03_before_writes_read_on_live_model():
+    """Verify before_writes=True reads run before writes on the same site even when appended after writes."""
+    import json
+
+    ckpt = FIXTURES / "qwen3_tiny"
+    lm = melatonin.Model.load(str(ckpt))
+    d = lm.info["hidden_size"]
+    tokens = [3, 11, 27, 45]
+    vec = np.linspace(-0.25, 0.25, d, dtype=np.float32)
+
+    hp_base = melatonin.HookProgram()
+    hp_base.read("blocks.0.resid_post", tag="base")
+    base_resid = lm.forward(tokens, hooks=hp_base).reads["base"]
+
+    # Append before_writes=True and post-write reads AFTER an Add write (preserving write's action_id=0)
+    hp = melatonin.HookProgram()
+    hp.add("blocks.0.resid_post", vec, scale=1.0)
+    hp.read("blocks.0.resid_post", tag="pre", before_writes=True)
+    hp.read("blocks.0.resid_post", tag="post", before_writes=False)
+    wire_json, wire_bufs = hp.to_wire()
+    parsed = json.loads(wire_json)
+    assert parsed["actions"][0]["op"] == "add"
+    assert parsed["actions"][1]["before_writes"] is True
+    assert "before_writes" not in parsed["actions"][2]
+
+    prep = lm.prepare_hooks_from_wire(wire_json, wire_bufs)
+    out, _ = lm.forward_prepared(tokens, prepared=prep)
+    assert _max_abs(out.reads["pre"], base_resid) == 0.0
+    assert _max_abs(out.reads["post"], base_resid + vec) < 1e-6
+
+    # Disable action_id=0 (the write) while keeping both reads active -> both match base_resid
+    prep.set_active([False, True, True])
+    out_off, _ = lm.forward_prepared(tokens, prepared=prep)
+    assert _max_abs(out_off.reads["pre"], base_resid) == 0.0
+    assert _max_abs(out_off.reads["post"], base_resid) == 0.0
+    print("\n[v0.3 before_writes] appended pre-write read matched unsteered resid_post (0.0 diff)")

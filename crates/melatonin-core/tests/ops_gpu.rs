@@ -1443,3 +1443,637 @@ fn test_hook_program_wire_v1_roundtrip_and_validation() {
     )
     .is_err());
 }
+
+#[test]
+fn test_v03_declared_state_slots_survive_session_reset_and_wire() {
+    use melatonin_core::{
+        PreparedHookProgram, Session, decode_hook_program_wire, encode_hook_program_wire,
+    };
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let ops = Ops::new(ctx.clone());
+
+    let bump_wgsl = r#"
+struct HookContext {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+    n_pos: u32, n_rows: u32, grid_x: u32, flags: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@group(0) @binding(4) var<storage, read> positions: array<u32>;
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>) {
+    if (wg.x == 0u && wg.y == 0u) {
+        state[0] = state[0] + 1.0;
+        x[0] = x[0] + state[0];
+    }
+}
+"#;
+
+    let mut prog = HookProgram::new();
+    prog.declare_state("foot", 4);
+    prog.write(
+        "s",
+        WriteOp::CustomWgsl {
+            source: bump_wgsl.to_owned(),
+            entry_point: "main".to_owned(),
+            params: vec![],
+            uniforms: [0; 8],
+            state_slot: Some("foot".to_owned()),
+            workgroups: CustomWorkgroups::PerRow,
+        },
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
+
+    // Wire round-trip includes state_slots and rejects length 0
+    let (json, bufs) = encode_hook_program_wire(&prog).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["state_slots"]["foot"], 4);
+    let refs: Vec<&[f32]> = bufs.iter().map(Vec::as_slice).collect();
+    let decoded = decode_hook_program_wire(&json, &refs, None).unwrap();
+    assert_eq!(decoded.state_slots().get("foot"), Some(&4));
+    assert!(
+        decode_hook_program_wire(
+            r#"{"format": 1, "state_slots": {"bad": 0}, "actions": []}"#,
+            &[],
+            None
+        )
+        .is_err()
+    );
+
+    let prepared = PreparedHookProgram::prepare(&ops, &decoded).unwrap();
+    let mut sess = Session::new(vec![], 1, 32);
+    // Ad-hoc slot should be dropped on reset; declared slot should survive zeroed in place
+    sess.state_bank.create_zeros(&ctx, "adhoc", 2);
+    sess.ensure_state_slots(&ctx, prepared.state_slots())
+        .unwrap();
+    let foot_ptr = sess.state_bank.get("foot").unwrap().buffer() as *const wgpu::Buffer;
+
+    let run_once = |s: &Session| -> f32 {
+        let t = Tensor::from_f32_slice(&ctx, "t", vec![1, 1, 4], &[10.0, 0.0, 0.0, 0.0]).unwrap();
+        let rctx = RunContext {
+            batch: 1,
+            seq_len: 1,
+            pos_offset: s.pos,
+            phase: if s.pos == 0 {
+                Phase::Prefill
+            } else {
+                Phase::Decode
+            },
+            step: s.step,
+        };
+        let mut runner = HookRunner::with_prepared(&ops, &prepared, rctx, Some(&s.state_bank));
+        let mut u = ops.new_uniform_arena();
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        runner.visit("s", &t, &mut enc, &mut u).unwrap();
+        u.upload();
+        ctx.queue.submit([enc.finish()]);
+        t.to_vec_f32_blocking(&ctx).unwrap()[0]
+    };
+
+    assert_eq!(run_once(&sess), 11.0);
+    assert_eq!(run_once(&sess), 12.0);
+    assert_eq!(
+        sess.state_bank
+            .get("foot")
+            .unwrap()
+            .to_vec_f32_blocking(&ctx)
+            .unwrap()[0],
+        2.0
+    );
+
+    // Session::reset drops adhoc slot and zeroes declared slot in place without reallocating!
+    sess.reset(&ctx);
+    assert!(!sess.state_bank.contains("adhoc"));
+    assert!(sess.state_bank.contains("foot"));
+    assert!(std::ptr::eq(
+        sess.state_bank.get("foot").unwrap().buffer() as *const wgpu::Buffer,
+        foot_ptr
+    ));
+    assert_eq!(
+        sess.state_bank
+            .get("foot")
+            .unwrap()
+            .to_vec_f32_blocking(&ctx)
+            .unwrap(),
+        vec![0.0; 4]
+    );
+    // Re-running reused PreparedHookProgram works with zero host re-creation
+    assert_eq!(run_once(&sess), 11.0);
+
+    // Explicit clear_state drops declared slots too
+    sess.clear_state();
+    assert!(sess.state_bank.is_empty());
+    assert!(!sess.state_bank.contains("foot"));
+}
+
+#[test]
+fn test_v03_custom_wgsl_uniforms_barrier_loop_and_cold_flag() {
+    use melatonin_core::{
+        CustomWgslCall, HOOK_FLAG_COLD, decode_hook_program_wire, encode_hook_program_wire,
+    };
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let ops = Ops::new(ctx.clone());
+
+    // Kernel loops over uniform `ctx.u0` with `workgroupBarrier()` INSIDE the loop —
+    // only valid in WGSL uniformity analysis because `ctx.u0` is in `var<uniform>`.
+    // Also verifies `ctx.flags & 1u` (HOOK_FLAG_COLD) and all 8 uniform slots (`u0..u7`).
+    let barrier_wgsl = r#"
+struct HookContext {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+    n_pos: u32, n_rows: u32, grid_x: u32, flags: u32,
+    u0: u32, u1: u32, u2: u32, u3: u32,
+    u4: u32, u5: u32, u6: u32, u7: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@group(0) @binding(4) var<storage, read> positions: array<u32>;
+
+var<workgroup> sh_tile: array<f32, 32>;
+
+@compute @workgroup_size(32, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.y * ctx.grid_x + wg.x;
+    if (row >= ctx.n_rows) { return; }
+    let b = row / ctx.n_pos;
+    let p = positions[row % ctx.n_pos];
+    let base = (b * ctx.seq_len + p) * ctx.dim;
+
+    var acc: f32 = 0.0;
+    for (var tile: u32 = 0u; tile < ctx.u0; tile = tile + 1u) {
+        sh_tile[lid.x] = f32(tile + 1u) * f32(ctx.u1);
+        workgroupBarrier();
+        acc = acc + sh_tile[(lid.x + 1u) & 31u];
+        workgroupBarrier();
+    }
+    let tail_sum = f32(ctx.u2 + ctx.u3 + ctx.u4 + ctx.u5 + ctx.u6 + ctx.u7);
+    var j = lid.x;
+    while (j < ctx.dim) {
+        x[base + j] = x[base + j] + acc + tail_sum;
+        j += 32u;
+    }
+    if (row == 0u && lid.x == 0u) {
+        let is_cold = (ctx.flags & 1u) != 0u;
+        state[0] = select(200.0, 100.0, is_cold);
+    }
+}
+"#;
+
+    let uniforms = [5u32, 3, 1, 2, 3, 4, 5, 6]; // tiles sum = (1+2+3+4+5)*3 = 45, tail = 21 -> +66
+    let data = vec![1.0f32; 4 * 17]; // arbitrary odd dim = 17 < 256
+    let init_state = [0.0f32; 1];
+
+    // 1. Cold prefill (pos_offset=0, phase=Prefill, cold=None -> HOOK_FLAG_COLD set)
+    assert_eq!(HOOK_FLAG_COLD, 1);
+    let out_cold = ops
+        .run_custom_wgsl_blocking(CustomWgslCall {
+            source: barrier_wgsl,
+            entry_point: "main",
+            data: &data,
+            shape: &[4, 17],
+            params: &[],
+            uniforms,
+            state: Some(&init_state),
+            positions: PositionSpec::All,
+            workgroups: CustomWorkgroups::PerRow,
+            pos_offset: 0,
+            phase: Phase::Prefill,
+            step: 0,
+            cold: None,
+        })
+        .unwrap();
+    assert_eq!(out_cold.shape, vec![4, 17]);
+    assert!(out_cold.data.iter().all(|&v| (v - 67.0).abs() < 1e-5));
+    assert_eq!(out_cold.state.unwrap(), vec![100.0]);
+
+    // 2. Continuation decode (pos_offset=4, phase=Decode, cold=None -> HOOK_FLAG_COLD cleared)
+    let out_warm = ops
+        .run_custom_wgsl_blocking(CustomWgslCall {
+            source: barrier_wgsl,
+            entry_point: "main",
+            data: &data[..17],
+            shape: &[1, 17],
+            params: &[],
+            uniforms,
+            state: Some(&init_state),
+            positions: PositionSpec::All,
+            workgroups: CustomWorkgroups::PerRow,
+            pos_offset: 4,
+            phase: Phase::Decode,
+            step: 1,
+            cold: None,
+        })
+        .unwrap();
+    assert_eq!(out_warm.state.unwrap(), vec![200.0]);
+
+    // 3. Explicit cold overrides
+    let out_force_cold = ops
+        .run_custom_wgsl_blocking(CustomWgslCall {
+            source: barrier_wgsl,
+            entry_point: "main",
+            data: &data[..17],
+            shape: &[1, 17],
+            params: &[],
+            uniforms,
+            state: Some(&init_state),
+            positions: PositionSpec::All,
+            workgroups: CustomWorkgroups::PerRow,
+            pos_offset: 4,
+            phase: Phase::Decode,
+            step: 1,
+            cold: Some(true),
+        })
+        .unwrap();
+    assert_eq!(out_force_cold.state.unwrap(), vec![100.0]);
+
+    // 4. Wire round-trip for uniforms and rejection of > 8 values
+    let mut prog = HookProgram::new();
+    prog.write(
+        "s",
+        WriteOp::CustomWgsl {
+            source: barrier_wgsl.to_owned(),
+            entry_point: "main".to_owned(),
+            params: vec![],
+            uniforms,
+            state_slot: None,
+            workgroups: CustomWorkgroups::PerRow,
+        },
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
+    let (json, _) = encode_hook_program_wire(&prog).unwrap();
+    let decoded = decode_hook_program_wire(&json, &[], None).unwrap();
+    let (json2, _) = encode_hook_program_wire(&decoded).unwrap();
+    assert_eq!(json, json2);
+    assert!(decode_hook_program_wire(
+        r#"{"format": 1, "actions": [{"op": "custom_wgsl", "site": "s", "source": "", "uniforms": [1,2,3,4,5,6,7,8,9]}]}"#,
+        &[],
+        None
+    )
+    .is_err());
+}
+
+#[test]
+fn test_v03_standalone_custom_wgsl_over_65535_rows_and_adversarial() {
+    use melatonin_core::CustomWgslCall;
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let ops = Ops::new(ctx.clone());
+
+    let big_wgsl = r#"
+struct HookContext {
+    batch: u32, seq_len: u32, dim: u32, pos_offset: u32,
+    phase: u32, step: u32, pos_start: u32, pos_end: u32,
+    n_pos: u32, n_rows: u32, grid_x: u32, flags: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> ctx: HookContext;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+@group(0) @binding(4) var<storage, read> positions: array<u32>;
+
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>) {
+    let row = wg.y * ctx.grid_x + wg.x;
+    if (row >= ctx.n_rows) { return; }
+    let b = row / ctx.n_pos;
+    let p = positions[row % ctx.n_pos];
+    let base = (b * ctx.seq_len + p) * ctx.dim;
+    x[base] = x[base] + f32(p) + params[0];
+}
+"#;
+
+    let rows = 70_000usize;
+    let dim = 3usize;
+    let mut data = vec![0.0f32; rows * dim];
+    data[0] = -0.0;
+    data[65_535 * dim] = 1e-6;
+    data[(rows - 1) * dim] = 100.0;
+    let out = ops
+        .run_custom_wgsl_blocking(CustomWgslCall {
+            source: big_wgsl,
+            entry_point: "main",
+            data: &data,
+            shape: &[rows, dim],
+            params: &[0.5],
+            uniforms: [0; 8],
+            state: None,
+            positions: PositionSpec::All,
+            workgroups: CustomWorkgroups::PerRow,
+            pos_offset: 0,
+            phase: Phase::Prefill,
+            step: 0,
+            cold: None,
+        })
+        .unwrap();
+    assert_eq!(out.shape, vec![rows, dim]);
+    assert!(out.state.is_none());
+    assert!((out.data[0] - 0.5).abs() < 1e-6);
+    assert!((out.data[65_534 * dim] - 65_534.5).abs() < 1e-2);
+    assert!((out.data[65_535 * dim] - 65_535.5).abs() < 1e-2);
+    assert!((out.data[(rows - 1) * dim] - (rows as f32 - 1.0 + 100.5)).abs() < 1e-1);
+}
+
+#[test]
+fn test_v03_moe_last_read_skips_full_dense_materialization() {
+    use melatonin_core::{LoadedModel, PreloadedWeightSource, WeightDtype};
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+
+    // Target shape matching drowse's MoE prefill benchmark: T=512, 64 experts, width 64
+    // (full dense mlp.act = 512 * 64 * 64 * 4 = 8.00 MiB; Last-only compact = 16 KiB).
+    let vocab = 256usize;
+    let d = 64usize;
+    let n_heads = 4usize;
+    let n_kv = 2usize;
+    let head_dim = 16usize;
+    let num_experts = 64usize;
+    let moe_i = 64usize;
+    let top_k = 2usize;
+    let prefill_len = 512usize;
+
+    let cfg_json = format!(
+        r#"{{
+            "model_type": "qwen3_moe",
+            "vocab_size": {vocab},
+            "hidden_size": {d},
+            "intermediate_size": {moe_i},
+            "moe_intermediate_size": {moe_i},
+            "num_hidden_layers": 2,
+            "num_attention_heads": {n_heads},
+            "num_key_value_heads": {n_kv},
+            "head_dim": {head_dim},
+            "num_experts": {num_experts},
+            "num_experts_per_tok": {top_k},
+            "decoder_sparse_step": 1,
+            "norm_topk_prob": true,
+            "tie_word_embeddings": true,
+            "max_position_embeddings": 1024
+        }}"#
+    );
+
+    let mut src = PreloadedWeightSource::new(cfg_json, WeightDtype::F32);
+    let fill = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i.wrapping_mul(31) + seed) % 23) as f32 - 11.0) * 0.02)
+            .collect()
+    };
+    src.insert_f32(
+        "model.embed_tokens.weight".into(),
+        vec![vocab, d],
+        fill(vocab * d, 1),
+    );
+    src.insert_f32("model.norm.weight".into(), vec![d], vec![1.0; d]);
+    for l in 0..2 {
+        let lp = format!("model.layers.{l}");
+        src.insert_f32(
+            format!("{lp}.input_layernorm.weight"),
+            vec![d],
+            vec![1.0; d],
+        );
+        src.insert_f32(
+            format!("{lp}.post_attention_layernorm.weight"),
+            vec![d],
+            vec![1.0; d],
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.q_proj.weight"),
+            vec![n_heads * head_dim, d],
+            fill(n_heads * head_dim * d, 3 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.k_proj.weight"),
+            vec![n_kv * head_dim, d],
+            fill(n_kv * head_dim * d, 5 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.v_proj.weight"),
+            vec![n_kv * head_dim, d],
+            fill(n_kv * head_dim * d, 7 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.o_proj.weight"),
+            vec![d, n_heads * head_dim],
+            fill(d * n_heads * head_dim, 11 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.q_norm.weight"),
+            vec![head_dim],
+            vec![1.0; head_dim],
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.k_norm.weight"),
+            vec![head_dim],
+            vec![1.0; head_dim],
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.gate.weight"),
+            vec![num_experts, d],
+            fill(num_experts * d, 13 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.experts.gate_up_proj"),
+            vec![num_experts, 2 * moe_i, d],
+            fill(num_experts * 2 * moe_i * d, 17 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.experts.down_proj"),
+            vec![num_experts, d, moe_i],
+            fill(num_experts * d * moe_i, 29 + l),
+        );
+    }
+
+    let model = LoadedModel::load(ctx.clone(), &src).expect("load 64x64 MoE");
+    let tokens: Vec<u32> = (0..prefill_len).map(|i| (i % vocab) as u32).collect();
+    let empty = HookProgram::new();
+
+    // Warm pool and pipelines
+    let _ = model.forward_blocking(&tokens, 1, None, &empty).unwrap();
+
+    // 1. Bare unsteered peak
+    model.reset_pool_peak();
+    let _ = model.forward_blocking(&tokens, 1, None, &empty).unwrap();
+    let bare_peak = model.memory_stats(None).pool_peak_allocated_bytes;
+
+    // 2. Last-position ReadUnits + inactive ScaleShiftUnits on blocks.1.mlp.act
+    let neuron_ids = vec![0u32, 5, 64 + 7, 63 * 64 + 63];
+    let mut prog_last = HookProgram::new();
+    prog_last.write(
+        "blocks.1.mlp.act",
+        WriteOp::ScaleShiftUnits {
+            indices: vec![5],
+            scale: vec![0.0],
+            shift: vec![1.0],
+            unit_width: 1,
+        },
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
+    prog_last.read_units(
+        "blocks.1.mlp.act",
+        "gate_neurons",
+        neuron_ids.clone(),
+        1,
+        PositionSpec::Last,
+        PhaseFilter::Any,
+    );
+    let mut prep_last = model.prepare_hooks(&prog_last).unwrap();
+    prep_last.set_active(&[false, true]).unwrap();
+
+    model.reset_pool_peak();
+    let (out_last, uploads_last) = model
+        .forward_prepared_blocking(&tokens, 1, None, &prep_last)
+        .unwrap();
+    let last_read_peak = model.memory_stats(None).pool_peak_allocated_bytes;
+    assert_eq!(
+        uploads_last, 0,
+        "prepared Last ReadUnits on MoE mlp.act should upload 0 buffers"
+    );
+
+    // 3. Sparse multi-position ReadFull (Indices([0, 127, 511]))
+    let mut prog_sparse = HookProgram::new();
+    prog_sparse.read_full_tagged(
+        "blocks.1.mlp.act",
+        "sparse_rows",
+        PositionSpec::Indices(vec![0, 127, 511]),
+        PhaseFilter::Any,
+    );
+    model.reset_pool_peak();
+    let out_sparse = model
+        .forward_blocking(&tokens, 1, None, &prog_sparse)
+        .unwrap();
+    let sparse_read_peak = model.memory_stats(None).pool_peak_allocated_bytes;
+
+    // 4. Full dense ReadFull (All) — materializes the full 8 MiB dense buffer
+    let mut prog_all = HookProgram::new();
+    prog_all.read_full("blocks.1.mlp.act");
+    model.reset_pool_peak();
+    let out_all = model.forward_blocking(&tokens, 1, None, &prog_all).unwrap();
+    let full_dense_peak = model.memory_stats(None).pool_peak_allocated_bytes;
+
+    let dense_bytes = (prefill_len * num_experts * moe_i * 4) as u64;
+    eprintln!(
+        "[v0.3 MoE T={prefill_len} E={num_experts} I={moe_i}] bare={:.2} MiB, last_read={:.2} MiB, sparse3_read={:.2} MiB, full_dense={:.2} MiB (dense={:.2} MiB)",
+        bare_peak as f64 / 1048576.0,
+        last_read_peak as f64 / 1048576.0,
+        sparse_read_peak as f64 / 1048576.0,
+        full_dense_peak as f64 / 1048576.0,
+        dense_bytes as f64 / 1048576.0,
+    );
+
+    assert!(
+        last_read_peak.saturating_sub(bare_peak) < dense_bytes / 16,
+        "Last read materialized dense MoE buffer! bare={bare_peak} last={last_read_peak}"
+    );
+    assert!(
+        sparse_read_peak.saturating_sub(bare_peak) < dense_bytes / 8,
+        "3-pos read materialized dense MoE buffer! bare={bare_peak} sparse={sparse_read_peak}"
+    );
+    assert!(
+        full_dense_peak.saturating_sub(last_read_peak) >= dense_bytes - 256 * 1024,
+        "expected full_dense to be ~8 MiB above last_read: full={full_dense_peak} last={last_read_peak}"
+    );
+
+    // Exact bit-for-bit parity against full dense ReadFull
+    let width = num_experts * moe_i;
+    let all_data = &out_all.reads["blocks.1.mlp.act"].data;
+    let got_last = &out_last.reads["gate_neurons"].data;
+    assert_eq!(
+        out_last.reads["gate_neurons"].shape,
+        vec![1, 1, neuron_ids.len()]
+    );
+    for (k, &n_id) in neuron_ids.iter().enumerate() {
+        let ref_v = all_data[(prefill_len - 1) * width + n_id as usize];
+        assert_eq!(got_last[k], ref_v, "neuron {n_id} mismatch at Last");
+    }
+    let got_sparse = &out_sparse.reads["sparse_rows"].data;
+    assert_eq!(out_sparse.reads["sparse_rows"].shape, vec![1, 3, width]);
+    for (ri, &pos) in [0usize, 127, 511].iter().enumerate() {
+        assert_eq!(
+            max_abs_diff(
+                &got_sparse[ri * width..(ri + 1) * width],
+                &all_data[pos * width..(pos + 1) * width],
+            ),
+            0.0
+        );
+    }
+}
+
+#[test]
+fn test_v03_read_before_writes_ordering_and_wire() {
+    use melatonin_core::{PreparedHookProgram, decode_hook_program_wire, encode_hook_program_wire};
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let ops = Ops::new(ctx.clone());
+    let dim = 8usize;
+    let init: Vec<f32> = (0..2 * dim).map(|i| (i as f32) * 0.5 - 2.0).collect();
+
+    // Register write FIRST (id = 0), then append before_writes read (id = 1),
+    // post-write read (id = 2), and before_writes cache (id = 3).
+    let mut prog = HookProgram::new();
+    prog.write(
+        "s",
+        WriteOp::Add {
+            vector: vec![10.0; dim],
+            scale: 1.0,
+        },
+        PositionSpec::All,
+        PhaseFilter::Any,
+    );
+    prog.read_full_before_writes("s", "pre", PositionSpec::All, PhaseFilter::Any);
+    prog.read_full_tagged("s", "post", PositionSpec::All, PhaseFilter::Any);
+    prog.cache_to_gpu_before_writes("s", "pre_cache", PositionSpec::All, PhaseFilter::Any);
+    assert_eq!(prog.action_count(), 4);
+
+    // Wire round-trip preserves before_writes=true and omits it when false
+    let (json, bufs) = encode_hook_program_wire(&prog).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["actions"][1]["before_writes"], true);
+    assert!(parsed["actions"][2].get("before_writes").is_none());
+    assert_eq!(parsed["actions"][3]["before_writes"], true);
+    let refs: Vec<&[f32]> = bufs.iter().map(Vec::as_slice).collect();
+    let decoded = decode_hook_program_wire(&json, &refs, None).unwrap();
+
+    let prep = PreparedHookProgram::prepare(&ops, &decoded).unwrap();
+    let t = Tensor::from_f32_slice(&ctx, "t_bw", vec![1, 2, dim], &init).unwrap();
+    let rctx = RunContext {
+        batch: 1,
+        seq_len: 2,
+        pos_offset: 0,
+        phase: Phase::Prefill,
+        step: 0,
+    };
+    let mut runner = HookRunner::with_prepared(&ops, &prep, rctx, None);
+    let mut u = ops.new_uniform_arena();
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    runner.visit("s", &t, &mut enc, &mut u).unwrap();
+    u.upload();
+    ctx.queue.submit([enc.finish()]);
+    let (reads, cache) = pollster::block_on(runner.finish_reads_async()).unwrap();
+
+    let expected_post: Vec<f32> = init.iter().map(|&v| v + 10.0).collect();
+    assert_eq!(max_abs_diff(&reads["pre"].data, &init), 0.0);
+    assert_eq!(max_abs_diff(&reads["post"].data, &expected_post), 0.0);
+    assert_eq!(
+        max_abs_diff(
+            &cache["pre_cache"].to_vec_f32_blocking(&ctx).unwrap(),
+            &init
+        ),
+        0.0
+    );
+}
