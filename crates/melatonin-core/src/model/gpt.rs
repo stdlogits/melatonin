@@ -4,14 +4,14 @@ use serde::Deserialize;
 
 use crate::device::GpuContext;
 use crate::error::Result;
-use crate::model::decoder::{
-    build_decoder_sites, detect_prefix, load_matrix, load_matrix_transposed, load_opt_vec,
-    load_vec, DecoderBlock, DecoderModel, MixerLayer, MlpLayer, NormLayer, QkvProjection,
-    RopeConfig, SoftmaxAttnWeights, UngatedAct,
-};
 use crate::model::ModelInfo;
-use crate::ops::rope::build_default_inv_freq;
+use crate::model::decoder::{
+    DecoderBlock, DecoderModel, MixerLayer, MlpLayer, NormLayer, QkvProjection, RopeConfig,
+    SoftmaxAttnWeights, UngatedAct, build_decoder_sites, detect_prefix, load_matrix,
+    load_matrix_transposed, load_opt_vec, load_vec,
+};
 use crate::ops::Ops;
+use crate::ops::rope::build_default_inv_freq;
 use crate::weights::WeightSource;
 
 fn default_ln_eps() -> f32 {
@@ -153,11 +153,7 @@ pub fn load_gpt_neox(
                     source,
                     &format!("{lp}.post_attention_layernorm.weight"),
                 )?,
-                bias: load_opt_vec(
-                    &ctx,
-                    source,
-                    &format!("{lp}.post_attention_layernorm.bias"),
-                )?,
+                bias: load_opt_vec(&ctx, source, &format!("{lp}.post_attention_layernorm.bias"))?,
                 eps: cfg.layer_norm_eps,
             }),
             post2: None,

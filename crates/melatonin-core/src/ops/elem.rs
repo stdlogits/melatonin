@@ -3,14 +3,12 @@ use bytemuck::{Pod, Zeroable};
 use crate::device::UniformArena;
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
-use crate::ops::shaders::{
-    ADD_WGSL, ARGMAX_LAST_WGSL, EMBED_F16_WGSL, EMBED_WGSL, SILU_MUL_WGSL,
-};
+use crate::ops::shaders::{ADD_WGSL, ARGMAX_LAST_WGSL, EMBED_F16_WGSL, EMBED_WGSL, SILU_MUL_WGSL};
 use crate::ops::shaders_b::{
     ADD_POS_EMBED_WGSL, CONCAT_3_WGSL, GELU_MUL_WGSL, SCALE_WGSL, SIGMOID_MUL_WGSL,
-    SLICE_LAST_WGSL, SOFTCAP_WGSL, SPLIT_3_WGSL, SPLIT_QKV_WGSL, SPLIT_Q_GATE_WGSL, UNARY_ACT_WGSL,
+    SLICE_LAST_WGSL, SOFTCAP_WGSL, SPLIT_3_WGSL, SPLIT_Q_GATE_WGSL, SPLIT_QKV_WGSL, UNARY_ACT_WGSL,
 };
-use crate::ops::{dispatch_2d, dispatch_rows, Ops};
+use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
 
 #[repr(C)]
@@ -89,28 +87,31 @@ impl Ops {
                 chunk_rows: chunk.rows as u32,
             };
             let (u_chunk, u_off) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("embed"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(u_chunk),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: token_ids.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: chunk.buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: out.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("embed"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(u_chunk),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: token_ids.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: chunk.buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: out.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let mut pass = self.begin_pass(encoder, "embed");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[u_off]);
@@ -159,28 +160,31 @@ impl Ops {
             _pad2: 0,
         };
         let (u_chunk, u_off) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("add"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(u_chunk),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: a.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: b.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("add"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: a.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: b.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "add");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
@@ -217,9 +221,9 @@ impl Ops {
             bgl_storage(2, true),
             bgl_storage(3, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("silu-mul", SILU_MUL_WGSL, "main", &entries);
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("silu-mul", SILU_MUL_WGSL, "main", &entries);
 
         let u = LenUniforms {
             len: len as u32,
@@ -228,28 +232,31 @@ impl Ops {
             _pad2: 0,
         };
         let (u_chunk, u_off) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("silu-mul"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(u_chunk),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: gate.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: up.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("silu-mul"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: gate.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: up.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "silu-mul");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
@@ -297,24 +304,27 @@ impl Ops {
             grid_x,
         };
         let (u_chunk, u_off) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("argmax-last"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(u_chunk),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: logits.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("argmax-last"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: logits.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "argmax-last");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[u_off]);
@@ -359,24 +369,27 @@ impl Ops {
             _p0: 0,
             _p1: 0,
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scale"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scale"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "scale");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -411,33 +424,36 @@ impl Ops {
             bgl_storage(1, true),
             bgl_storage(2, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("softcap", SOFTCAP_WGSL, "main", &entries);
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("softcap", SOFTCAP_WGSL, "main", &entries);
         let (uc, uo) = uniforms.push(&U {
             len: len as u32,
             cap,
             _p0: 0,
             _p1: 0,
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("softcap"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("softcap"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "softcap");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -472,33 +488,36 @@ impl Ops {
             bgl_storage(1, true),
             bgl_storage(2, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("unary-act", UNARY_ACT_WGSL, "main", &entries);
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("unary-act", UNARY_ACT_WGSL, "main", &entries);
         let (uc, uo) = uniforms.push(&U {
             len: len as u32,
             mode,
             _p0: 0,
             _p1: 0,
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("unary-act"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("unary-act"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "unary-act");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -542,37 +561,40 @@ impl Ops {
             bgl_storage(2, true),
             bgl_storage(3, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("gelu-mul", GELU_MUL_WGSL, "main", &entries);
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("gelu-mul", GELU_MUL_WGSL, "main", &entries);
         let (uc, uo) = uniforms.push(&U {
             len: len as u32,
             mode,
             _p0: 0,
             _p1: 0,
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gelu-mul"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: gate.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: up.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gelu-mul"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: gate.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: up.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "gelu-mul");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -619,37 +641,43 @@ impl Ops {
             bgl_storage(2, true),
             bgl_storage(3, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("sigmoid-mul", SIGMOID_MUL_WGSL, "main", &entries);
+        let cached = self.kernels.get_or_compile_with_layout(
+            "sigmoid-mul",
+            SIGMOID_MUL_WGSL,
+            "main",
+            &entries,
+        );
         let (uc, uo) = uniforms.push(&U {
             len: len as u32,
             broadcast_dim: broadcast_dim as u32,
             _p0: 0,
             _p1: 0,
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sigmoid-mul"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: gate.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sigmoid-mul"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: gate.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "sigmoid-mul");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -699,28 +727,31 @@ impl Ops {
             dim: dim as u32,
             pos_offset: pos_offset as u32,
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("add-pos-embed"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: tok_emb.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wpe.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("add-pos-embed"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: tok_emb.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wpe.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "add-pos-embed");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -739,8 +770,16 @@ impl Ops {
     ) -> Result<(Tensor, Tensor)> {
         let s = qg.shape();
         let (batch, seq_len) = (s[0], s[1]);
-        let q = self.alloc_tensor("split-q", vec![batch, seq_len, n_heads, head_dim], DType::F32);
-        let g = self.alloc_tensor("split-g", vec![batch, seq_len, n_heads * head_dim], DType::F32);
+        let q = self.alloc_tensor(
+            "split-q",
+            vec![batch, seq_len, n_heads, head_dim],
+            DType::F32,
+        );
+        let g = self.alloc_tensor(
+            "split-g",
+            vec![batch, seq_len, n_heads * head_dim],
+            DType::F32,
+        );
         let n_heads_total = batch * seq_len * n_heads;
         let (wx, wy) = dispatch_2d(n_heads_total * head_dim, 256);
         if wx == 0 {
@@ -772,28 +811,31 @@ impl Ops {
             _p0: 0,
             _p1: 0,
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("split-q-gate"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: qg.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: q.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: g.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("split-q-gate"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: qg.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: q.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: g.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "split-q-gate");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -839,41 +881,44 @@ impl Ops {
             bgl_storage(3, false),
             bgl_storage(4, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("split-qkv", SPLIT_QKV_WGSL, "main", &entries);
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("split-qkv", SPLIT_QKV_WGSL, "main", &entries);
         let (uc, uo) = uniforms.push(&U {
             n_tokens: n_tokens as u32,
             n_heads: n_heads as u32,
             head_dim: head_dim as u32,
             mode: u32::from(!interleaved),
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("split-qkv"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: qkv.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: q.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: k.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: v.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("split-qkv"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: qkv.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: q.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: k.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: v.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "split-qkv");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -914,41 +959,44 @@ impl Ops {
             bgl_storage(3, true),
             bgl_storage(4, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("concat-3", CONCAT_3_WGSL, "main", &entries);
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("concat-3", CONCAT_3_WGSL, "main", &entries);
         let (uc, uo) = uniforms.push(&U {
             n_rows: n_rows as u32,
             d0: d0 as u32,
             d1: d1 as u32,
             d2: d2 as u32,
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("concat-3"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: a.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: b.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: c.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("concat-3"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: a.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: b.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: c.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "concat-3");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -992,41 +1040,44 @@ impl Ops {
             bgl_storage(3, false),
             bgl_storage(4, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("split-3", SPLIT_3_WGSL, "main", &entries);
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("split-3", SPLIT_3_WGSL, "main", &entries);
         let (uc, uo) = uniforms.push(&U {
             n_rows: n_rows as u32,
             d0: d0 as u32,
             d1: d1 as u32,
             d2: d2 as u32,
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("split-3"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: src.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: a.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: b.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: c.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("split-3"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: a.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: b.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: c.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "split-3");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -1064,33 +1115,39 @@ impl Ops {
             bgl_storage(1, true),
             bgl_storage(2, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("slice-last", SLICE_LAST_WGSL, "main", &entries);
+        let cached = self.kernels.get_or_compile_with_layout(
+            "slice-last",
+            SLICE_LAST_WGSL,
+            "main",
+            &entries,
+        );
         let (uc, uo) = uniforms.push(&U {
             n_rows: n_rows as u32,
             total_dim: total_dim as u32,
             offset: offset as u32,
             slice_dim: slice_dim as u32,
         });
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("slice-last"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: src.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("slice-last"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "slice-last");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);

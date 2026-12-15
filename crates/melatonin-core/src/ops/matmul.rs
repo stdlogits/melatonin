@@ -6,7 +6,7 @@ use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders::{
     MATMUL_GEMV_F16_WGSL, MATMUL_GEMV_WGSL, MATMUL_TILED_F16_WGSL, MATMUL_TILED_WGSL,
 };
-use crate::ops::{dispatch_rows, Ops};
+use crate::ops::{Ops, dispatch_rows};
 use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
 
 #[repr(C)]
@@ -37,7 +37,9 @@ impl Ops {
     ) -> Result<Tensor> {
         let shape = x.shape();
         if shape.is_empty() {
-            return Err(MelatoninError::ShapeMismatch("linear input has rank 0".into()));
+            return Err(MelatoninError::ShapeMismatch(
+                "linear input has rank 0".into(),
+            ));
         }
         let k = *shape.last().unwrap();
         if k != w.cols {
@@ -96,32 +98,35 @@ impl Ops {
                 _pad1: 0,
             };
             let (u_chunk, u_off) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(u_chunk),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: x.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: chunk.buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: bias_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: out.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(u_chunk),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: x.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: chunk.buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: bias_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: out.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
 
             let pass_label = if self.profiler.is_active() {
                 if n_total >= 32_768 {

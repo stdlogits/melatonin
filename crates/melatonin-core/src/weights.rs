@@ -5,7 +5,7 @@ use half::{bf16, f16};
 use safetensors::{Dtype as StDtype, SafeTensors};
 
 use crate::error::{MelatoninError, Result};
-use crate::tensor::{pack_f32_rows_to_f16, Matrix, Tensor, WeightDtype};
+use crate::tensor::{Matrix, Tensor, WeightDtype, pack_f32_rows_to_f16};
 
 /// Abstract source of model configuration and safetensors weights.
 ///
@@ -122,7 +122,8 @@ pub fn decode_raw_f16_packed(
             for r in 0..rows {
                 let row = &elems[r * cols..(r + 1) * cols];
                 for j in 0..k_packed {
-                    let lo = f16::from_f32(bf16::from_le_bytes(row[j * 2]).to_f32()).to_bits() as u32;
+                    let lo =
+                        f16::from_f32(bf16::from_le_bytes(row[j * 2]).to_f32()).to_bits() as u32;
                     let hi = if j * 2 + 1 < cols {
                         f16::from_f32(bf16::from_le_bytes(row[j * 2 + 1]).to_f32()).to_bits() as u32
                     } else {
@@ -173,7 +174,10 @@ fn st_dtype_str(dt: StDtype) -> &'static str {
 }
 
 /// Decode a safetensors tensor view (`BF16`, `F16`, or `F32`) into `Vec<f32>`.
-fn decode_view_f32(name: &str, view: safetensors::tensor::TensorView<'_>) -> Result<(Vec<usize>, Vec<f32>)> {
+fn decode_view_f32(
+    name: &str,
+    view: safetensors::tensor::TensorView<'_>,
+) -> Result<(Vec<usize>, Vec<f32>)> {
     let shape = view.shape().to_vec();
     let out = decode_raw_f32(name, st_dtype_str(view.dtype()), view.data())?;
     Ok((shape, out))
@@ -189,7 +193,13 @@ fn decode_view_f16_packed(
             "tensor {name}: expected 2D shape for f16 packing, got {shape:?}"
         )));
     }
-    let out = decode_raw_f16_packed(name, st_dtype_str(view.dtype()), shape[0], shape[1], view.data())?;
+    let out = decode_raw_f16_packed(
+        name,
+        st_dtype_str(view.dtype()),
+        shape[0],
+        shape[1],
+        view.data(),
+    )?;
     Ok((shape, out))
 }
 

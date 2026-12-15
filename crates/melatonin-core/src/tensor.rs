@@ -61,7 +61,8 @@ impl BufferPool {
             Some(b) => b,
             None => {
                 let alloc = self.allocated_bytes.fetch_add(size, Ordering::Relaxed) + size;
-                self.peak_allocated_bytes.fetch_max(alloc, Ordering::Relaxed);
+                self.peak_allocated_bytes
+                    .fetch_max(alloc, Ordering::Relaxed);
                 self.ctx.create_storage_buffer(label, size)
             }
         };
@@ -102,8 +103,10 @@ impl BufferPool {
     }
 
     pub fn reset_peak(&self) {
-        self.peak_allocated_bytes
-            .store(self.allocated_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.peak_allocated_bytes.store(
+            self.allocated_bytes.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         self.peak_in_use_bytes
             .store(self.in_use_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
     }
@@ -332,9 +335,8 @@ impl Matrix {
             } else {
                 format!("{label}#chunk{}", chunks.len())
             };
-            let buffer = Arc::new(
-                ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)),
-            );
+            let buffer =
+                Arc::new(ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)));
             chunks.push(MatrixChunk {
                 buffer,
                 row_start,
@@ -389,9 +391,8 @@ impl Matrix {
             } else {
                 format!("{label}#f16chunk{}", chunks.len())
             };
-            let buffer = Arc::new(
-                ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)),
-            );
+            let buffer =
+                Arc::new(ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)));
             chunks.push(MatrixChunk {
                 buffer,
                 row_start,

@@ -15,7 +15,7 @@ use crate::ops::shaders_c::{
     BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_WGSL,
     SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
 };
-use crate::ops::{dispatch_2d, dispatch_rows, Ops};
+use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
 
 #[repr(C)]
@@ -173,11 +173,21 @@ impl SaeWeights {
             None => None,
         };
         let threshold_t = match threshold {
-            Some(v) => Some(Tensor::from_f32_slice(ctx, "sae-thresh", vec![n_features], v)?),
+            Some(v) => Some(Tensor::from_f32_slice(
+                ctx,
+                "sae-thresh",
+                vec![n_features],
+                v,
+            )?),
             None => None,
         };
         let max_act_t = match max_act {
-            Some(v) => Some(Tensor::from_f32_slice(ctx, "sae-max-act", vec![n_features], v)?),
+            Some(v) => Some(Tensor::from_f32_slice(
+                ctx,
+                "sae-max-act",
+                vec![n_features],
+                v,
+            )?),
             None => None,
         };
         Ok(Self {
@@ -328,9 +338,12 @@ impl Ops {
             bgl_storage(2, true),
             bgl_storage(3, false),
         ];
-        let cached =
-            self.kernels
-                .get_or_compile_with_layout("bias-shift", BIAS_SHIFT_WGSL, "main", &entries);
+        let cached = self.kernels.get_or_compile_with_layout(
+            "bias-shift",
+            BIAS_SHIFT_WGSL,
+            "main",
+            &entries,
+        );
         let u = BiasShiftUniforms {
             n_rows: n_rows as u32,
             dim: dim as u32,
@@ -338,28 +351,31 @@ impl Ops {
             _pad0: 0,
         };
         let (uc, uo) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bias-shift"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: bias.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bias-shift"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: bias.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "bias-shift");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -386,7 +402,8 @@ impl Ops {
         let k_clamped = k_block.clamp(1, 256).min(cols);
 
         let block_stats = self.alloc_tensor("vb-stats", vec![n_rows * n_blocks * 4], DType::F32);
-        let top_vals = self.alloc_tensor("vb-tvals", vec![n_rows * n_blocks * k_clamped], DType::F32);
+        let top_vals =
+            self.alloc_tensor("vb-tvals", vec![n_rows * n_blocks * k_clamped], DType::F32);
         let top_ids = self.alloc_tensor("vb-tids", vec![n_rows * n_blocks * k_clamped], DType::U32);
         let probe_out = if n_probes > 0 {
             Some(Tensor::from_f32_slice(
@@ -433,32 +450,35 @@ impl Ops {
                 grid_x,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("vocab-block-stats-topk"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: scores.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: block_stats.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: top_vals.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: top_ids.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vocab-block-stats-topk"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: scores.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: block_stats.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: top_vals.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: top_ids.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let mut pass = self.begin_pass(&mut enc, "vocab-block-stats-topk");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
@@ -490,28 +510,31 @@ impl Ops {
                 _pad2: 0,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("vocab-gather-cols"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: scores.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: pbuf.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: pout.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vocab-gather-cols"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: scores.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: pbuf.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: pout.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let mut pass = self.begin_pass(&mut enc, "vocab-gather-cols");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
@@ -528,7 +551,13 @@ impl Ops {
         let st_ids = self
             .ctx
             .create_staging_read_buffer("vb-ids-stg", top_ids.byte_size());
-        enc.copy_buffer_to_buffer(block_stats.buffer(), 0, &st_stats, 0, block_stats.byte_size());
+        enc.copy_buffer_to_buffer(
+            block_stats.buffer(),
+            0,
+            &st_stats,
+            0,
+            block_stats.byte_size(),
+        );
         enc.copy_buffer_to_buffer(top_vals.buffer(), 0, &st_vals, 0, top_vals.byte_size());
         enc.copy_buffer_to_buffer(top_ids.buffer(), 0, &st_ids, 0, top_ids.byte_size());
 
@@ -558,7 +587,9 @@ impl Ops {
             .read_staging_u32_async(&st_ids, top_ids.numel())
             .await?;
         let probes_vec = if let Some(s) = &st_probes {
-            self.ctx.read_staging_f32_async(s, n_rows * n_probes).await?
+            self.ctx
+                .read_staging_f32_async(s, n_rows * n_probes)
+                .await?
         } else {
             Vec::new()
         };
@@ -631,11 +662,7 @@ impl Ops {
                 }
             }
 
-            let row_lse = if sum_e > 0.0 {
-                g_max + sum_e.ln()
-            } else {
-                0.0
-            };
+            let row_lse = if sum_e > 0.0 { g_max + sum_e.ln() } else { 0.0 };
             let row_ent = if sum_e > 0.0 {
                 (row_lse - sum_xe / sum_e).max(0.0)
             } else {
@@ -645,9 +672,7 @@ impl Ops {
             entropy[row] = row_ent as f32;
 
             // Exact sort: value descending, token id ascending on ties
-            candidates.sort_by(|a, b| {
-                b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-            });
+            candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             for i in 0..top_k {
                 if let Some(&(v, id)) = candidates.get(i) {
                     top_vals.push(v);
@@ -796,7 +821,12 @@ impl Ops {
         let u_dot_mean_t = Tensor::from_f32_slice(&self.ctx, "sl-udm", vec![n_rows], u_dot_mean)?;
         let inv_denom_t = Tensor::from_f32_slice(&self.ctx, "sl-invd", vec![n_rows], inv_denom)?;
         let mask_t = if !mask_ids.is_empty() {
-            Some(Tensor::from_u32_slice(&self.ctx, "sl-mask", vec![mask_ids.len()], mask_ids)?)
+            Some(Tensor::from_u32_slice(
+                &self.ctx,
+                "sl-mask",
+                vec![mask_ids.len()],
+                mask_ids,
+            )?)
         } else {
             None
         };
@@ -831,8 +861,7 @@ impl Ops {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("slens-shard"),
                 });
-            let shard_scores =
-                self.linear(&mut enc, &mut uniforms, u_vectors, &shard_mat, None)?;
+            let shard_scores = self.linear(&mut enc, &mut uniforms, u_vectors, &shard_mat, None)?;
 
             // Apply (scale_e * dot - u_dot_mean) * inv_denom and mask excluded IDs in-place
             {
@@ -864,32 +893,35 @@ impl Ops {
                     .as_ref()
                     .map(|t| t.buffer())
                     .unwrap_or(&self.ctx.dummy_storage);
-                let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("footprint-affine"),
-                    layout: &cached.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniforms.binding(uc),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: shard_scores.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: u_dot_mean_t.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: inv_denom_t.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: mask_buf.as_entire_binding(),
-                        },
-                    ],
-                });
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("footprint-affine"),
+                        layout: &cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: shard_scores.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: u_dot_mean_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: inv_denom_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: mask_buf.as_entire_binding(),
+                            },
+                        ],
+                    });
                 let (wx, wy) = dispatch_2d(n_rows * chunk.rows, 256);
                 let mut pass = self.begin_pass(&mut enc, "footprint-affine");
                 pass.set_pipeline(&cached.pipeline);
@@ -971,28 +1003,31 @@ impl Ops {
             .as_ref()
             .map(|t| t.buffer())
             .unwrap_or(&self.ctx.dummy_storage);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sae-act"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: acts.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: thresh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: max_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sae-act"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: acts.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: thresh_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: max_buf.as_entire_binding(),
+                    },
+                ],
+            });
         let (wx, wy) = dispatch_2d(acts.numel(), 256);
         if wx > 0 {
             let mut pass = self.begin_pass(encoder, "sae-act");
@@ -1057,7 +1092,9 @@ impl Ops {
     ) -> Result<TopUnitsResult> {
         let shape = acts.shape();
         if shape.is_empty() {
-            return Err(MelatoninError::ShapeMismatch("top_units expects rank >= 1".into()));
+            return Err(MelatoninError::ShapeMismatch(
+                "top_units expects rank >= 1".into(),
+            ));
         }
         let n_units = *shape.last().unwrap();
         let n_rows = acts.numel() / n_units.max(1);
@@ -1079,7 +1116,12 @@ impl Ops {
 
         let sp_t = Tensor::from_f32_slice(&self.ctx, "tu-sp", vec![n_units], scale_pos)?;
         let sn_t = match scale_neg {
-            Some(sn) => Some(Tensor::from_f32_slice(&self.ctx, "tu-sn", vec![n_units], sn)?),
+            Some(sn) => Some(Tensor::from_f32_slice(
+                &self.ctx,
+                "tu-sn",
+                vec![n_units],
+                sn,
+            )?),
             None => None,
         };
         let out_ids = self.alloc_tensor("tu-ids", vec![n_rows * 2 * k], DType::U32);
@@ -1125,40 +1167,43 @@ impl Ops {
             .as_ref()
             .map(|t| t.buffer())
             .unwrap_or(&self.ctx.dummy_storage);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("top-units-pole"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: acts.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: sp_t.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: sn_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: out_ids.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: out_scores.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: out_raw.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("top-units-pole"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: acts.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: sp_t.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: sn_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out_ids.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: out_scores.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: out_raw.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         if wx > 0 {
             let mut pass = self.begin_pass(&mut enc, "top-units-pole");
             pass.set_pipeline(&cached.pipeline);
@@ -1176,7 +1221,13 @@ impl Ops {
             .ctx
             .create_staging_read_buffer("tu-raw-stg", out_raw.byte_size());
         enc.copy_buffer_to_buffer(out_ids.buffer(), 0, &st_ids, 0, out_ids.byte_size());
-        enc.copy_buffer_to_buffer(out_scores.buffer(), 0, &st_scores, 0, out_scores.byte_size());
+        enc.copy_buffer_to_buffer(
+            out_scores.buffer(),
+            0,
+            &st_scores,
+            0,
+            out_scores.byte_size(),
+        );
         enc.copy_buffer_to_buffer(out_raw.buffer(), 0, &st_raw, 0, out_raw.byte_size());
 
         uniforms.upload();
@@ -1280,28 +1331,31 @@ impl Ops {
                 _pad2: 0,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("matrix-gather-rows"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: ids_t.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: chunk.buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: out.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("matrix-gather-rows"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: ids_t.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: chunk.buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: out.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let mut pass = self.begin_pass(&mut enc, "matrix-gather-rows");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
@@ -1373,28 +1427,31 @@ impl Ops {
                 _pad1: 0,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("matrix-gather-cols"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: ids_t.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: chunk.buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: out.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("matrix-gather-cols"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: ids_t.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: chunk.buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: out.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let mut pass = self.begin_pass(&mut enc, "matrix-gather-cols");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
@@ -1446,7 +1503,11 @@ impl Ops {
         };
 
         let greedy = params.temperature <= 0.0;
-        let inv_temp = if greedy { 1.0 } else { 1.0 / params.temperature };
+        let inv_temp = if greedy {
+            1.0
+        } else {
+            1.0 / params.temperature
+        };
         let pool_k = if greedy {
             params.return_top_k.max(1).min(vocab)
         } else {

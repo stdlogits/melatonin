@@ -9,7 +9,7 @@ use crate::ops::shaders_b::{
     DELTANET_GATE_WEIGHT_WGSL, DELTANET_QUERY_KEY_WGSL, DELTANET_QUERY_READ_REDUCE_WGSL,
     DELTANET_RULE_WGSL, DELTANET_RULE_WITH_READ_WGSL,
 };
-use crate::ops::{dispatch_2d, dispatch_rows, Ops};
+use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Tensor};
 
 #[repr(C)]
@@ -143,32 +143,35 @@ impl Ops {
                 kernel_size: kernel_size as u32,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("causal-conv1d"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: x.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: cache.conv_tail.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: weight.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: out.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("causal-conv1d"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: x.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: cache.conv_tail.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: weight.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: out.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let (wx, wy) = dispatch_2d(batch * seq_len * channels, 256);
             if wx > 0 {
                 let mut pass = self.begin_pass(encoder, "causal-conv1d");
@@ -180,8 +183,11 @@ impl Ops {
 
         // Pass 2: compute new tail into scratch buffer, then copy into `cache.conv_tail`
         if tail_len > 0 {
-            let new_tail =
-                self.alloc_tensor("conv1d-new-tail", vec![batch, channels, tail_len], DType::F32);
+            let new_tail = self.alloc_tensor(
+                "conv1d-new-tail",
+                vec![batch, channels, tail_len],
+                DType::F32,
+            );
             let entries = [
                 bgl_uniform_dynamic(0),
                 bgl_storage(1, true),
@@ -201,28 +207,31 @@ impl Ops {
                 tail_len: tail_len as u32,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("conv1d-tail-update"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: x.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: cache.conv_tail.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: new_tail.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("conv1d-tail-update"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: x.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: cache.conv_tail.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: new_tail.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let (wx, wy) = dispatch_2d(batch * channels * tail_len, 256);
             {
                 let mut pass = self.begin_pass(encoder, "conv1d-tail-update");
@@ -289,40 +298,43 @@ impl Ops {
             _pad: 0,
         };
         let (uc, uo) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("deltanet-beta-decay"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: a_raw.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: b_raw.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: a_log.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: dt_bias.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: beta.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: decay.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("deltanet-beta-decay"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: a_raw.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: b_raw.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: a_log.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: dt_bias.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: beta.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: decay.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let (wx, wy) = dispatch_2d(n_tokens * n_v_heads, 256);
         if wx > 0 {
             let mut pass = self.begin_pass(encoder, "deltanet-beta-decay");
@@ -371,28 +383,31 @@ impl Ops {
             _pad2: 0,
         };
         let (uc, uo) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("deltanet-query-key"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: beta.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: k.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: query_key.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("deltanet-query-key"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: beta.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: k.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: query_key.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let (wx, wy) = dispatch_2d(batch * seq_len * n_k_heads * d_k, 256);
         if wx > 0 {
             let mut pass = self.begin_pass(encoder, "deltanet-query-key");
@@ -422,11 +437,7 @@ impl Ops {
         let vs = v.shape();
         let (batch, seq_len, n_k_heads, d_k) = (qs[0], qs[1], qs[2], qs[3]);
         let (n_v_heads, d_v) = (vs[2], vs[3]);
-        let out_o = self.alloc_tensor(
-            "dn-o",
-            vec![batch, seq_len, n_v_heads, d_v],
-            DType::F32,
-        );
+        let out_o = self.alloc_tensor("dn-o", vec![batch, seq_len, n_v_heads, d_v], DType::F32);
 
         let Some((gate, norm_w, norm_eps)) = query_read_params else {
             let entries = [
@@ -457,44 +468,47 @@ impl Ops {
                 _pad1: 0,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("deltanet-rule"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: q.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: k.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: v.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: beta.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: decay.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: cache.state.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: out_o.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("deltanet-rule"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: q.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: k.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: v.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: beta.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: decay.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: cache.state.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: out_o.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let mut pass = self.begin_pass(encoder, "deltanet-rule");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
@@ -539,28 +553,31 @@ impl Ops {
                 _pad1: 0,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("deltanet-gate-weight"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: gate.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: norm_w.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: gate_w.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("deltanet-gate-weight"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: gate.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: norm_w.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: gate_w.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let (wx, wy) = dispatch_2d(batch * seq_len * n_v_heads * d_v, 256);
             let mut pass = self.begin_pass(encoder, "deltanet-gate-weight");
             pass.set_pipeline(&cached.pipeline);
@@ -607,48 +624,51 @@ impl Ops {
                 _pad2: 0,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("deltanet-rule-with-read"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: q.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: k.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: v.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: bd.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: gate_w.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: cache.state.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: out_o.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: read_sq.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("deltanet-rule-with-read"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: q.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: k.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: v.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: bd.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: gate_w.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: cache.state.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: out_o.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: read_sq.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let mut pass = self.begin_pass(encoder, "deltanet-rule-with-read");
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &bg, &[uo]);
@@ -681,28 +701,31 @@ impl Ops {
                 d_k: d_k as u32,
             };
             let (uc, uo) = uniforms.push(&u);
-            let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("deltanet-query-read-reduce"),
-                layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: read_sq.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: q.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: query_read.buffer().as_entire_binding(),
-                    },
-                ],
-            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("deltanet-query-read-reduce"),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: read_sq.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: q.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: query_read.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
             let (wx, wy) = dispatch_2d(batch * seq_len * n_k_heads * d_k, 256);
             let mut pass = self.begin_pass(encoder, "deltanet-query-read-reduce");
             pass.set_pipeline(&cached.pipeline);

@@ -5,7 +5,7 @@ use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders::RMS_NORM_WGSL;
 use crate::ops::shaders_b::{L2_NORM_WGSL, LAYER_NORM_WGSL, RMS_NORM_GATED_WGSL};
-use crate::ops::{dispatch_rows, Ops};
+use crate::ops::{Ops, dispatch_rows};
 use crate::tensor::{DType, Tensor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,9 @@ impl Ops {
     ) -> Result<Tensor> {
         let shape = x.shape();
         if shape.is_empty() {
-            return Err(MelatoninError::ShapeMismatch("rms_norm input has rank 0".into()));
+            return Err(MelatoninError::ShapeMismatch(
+                "rms_norm input has rank 0".into(),
+            ));
         }
         let dim = *shape.last().unwrap();
         let num_rows: usize = shape[..shape.len() - 1].iter().product();
@@ -66,9 +68,9 @@ impl Ops {
             bgl_storage(2, true),
             bgl_storage(3, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("rms-norm", RMS_NORM_WGSL, "main", &entries);
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("rms-norm", RMS_NORM_WGSL, "main", &entries);
 
         let u = RmsNormUniforms {
             num_rows: num_rows as u32,
@@ -81,30 +83,35 @@ impl Ops {
             _pad2: 0,
         };
         let (u_chunk, u_off) = uniforms.push(&u);
-        let w_buf = weight.map(|w| w.buffer()).unwrap_or(&self.ctx.dummy_storage);
+        let w_buf = weight
+            .map(|w| w.buffer())
+            .unwrap_or(&self.ctx.dummy_storage);
 
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rms-norm"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(u_chunk),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: w_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rms-norm"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: w_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
 
         let mut pass = self.begin_pass(encoder, "rms-norm");
         pass.set_pipeline(&cached.pipeline);
@@ -127,7 +134,9 @@ impl Ops {
     ) -> Result<Tensor> {
         let shape = x.shape();
         if shape.is_empty() {
-            return Err(MelatoninError::ShapeMismatch("layer_norm input has rank 0".into()));
+            return Err(MelatoninError::ShapeMismatch(
+                "layer_norm input has rank 0".into(),
+            ));
         }
         let dim = *shape.last().unwrap();
         let num_rows: usize = shape[..shape.len() - 1].iter().product();
@@ -157,9 +166,12 @@ impl Ops {
             bgl_storage(3, true),
             bgl_storage(4, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("layer-norm", LAYER_NORM_WGSL, "main", &entries);
+        let cached = self.kernels.get_or_compile_with_layout(
+            "layer-norm",
+            LAYER_NORM_WGSL,
+            "main",
+            &entries,
+        );
         let u = LayerNormUniforms {
             num_rows: num_rows as u32,
             dim: dim as u32,
@@ -172,32 +184,35 @@ impl Ops {
         };
         let (uc, uo) = uniforms.push(&u);
         let b_buf = bias.map(|b| b.buffer()).unwrap_or(&self.ctx.dummy_storage);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("layer-norm"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: weight.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: b_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("layer-norm"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: weight.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: b_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "layer-norm");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -261,32 +276,35 @@ impl Ops {
             grid_x,
         };
         let (uc, uo) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rms-norm-gated"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: gate.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: weight.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rms-norm-gated"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: gate.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: weight.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "rms-norm-gated");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);
@@ -305,7 +323,9 @@ impl Ops {
     ) -> Result<Tensor> {
         let shape = x.shape();
         if shape.is_empty() {
-            return Err(MelatoninError::ShapeMismatch("l2_norm input has rank 0".into()));
+            return Err(MelatoninError::ShapeMismatch(
+                "l2_norm input has rank 0".into(),
+            ));
         }
         let dim = *shape.last().unwrap();
         let num_rows: usize = shape[..shape.len() - 1].iter().product();
@@ -333,9 +353,9 @@ impl Ops {
             bgl_storage(1, true),
             bgl_storage(2, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("l2-norm", L2_NORM_WGSL, "main", &entries);
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("l2-norm", L2_NORM_WGSL, "main", &entries);
         let u = L2NormUniforms {
             num_rows: num_rows as u32,
             dim: dim as u32,
@@ -347,24 +367,27 @@ impl Ops {
             _pad2: 0,
         };
         let (uc, uo) = uniforms.push(&u);
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("l2-norm"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(uc),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("l2-norm"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
         let mut pass = self.begin_pass(encoder, "l2-norm");
         pass.set_pipeline(&cached.pipeline);
         pass.set_bind_group(0, &bg, &[uo]);

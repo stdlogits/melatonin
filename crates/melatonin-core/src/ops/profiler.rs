@@ -6,8 +6,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::device::GpuContext;
 use crate::error::{MelatoninError, Result};
@@ -104,7 +104,10 @@ impl PassProfiler {
 
     /// Allocate a pair of timestamp query indices for one compute pass, returning
     /// `Some(ComputePassTimestampWrites)` if profiling is active and slots remain.
-    pub fn pass_timestamp_writes(&self, label: &str) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+    pub fn pass_timestamp_writes(
+        &self,
+        label: &str,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }

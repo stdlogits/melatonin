@@ -5,7 +5,7 @@ use crate::device::UniformArena;
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders::{ATTN_SCORES_SOFTMAX_WGSL, ATTN_WEIGHTED_V_WGSL, KV_UPDATE_WGSL};
-use crate::ops::{dispatch_2d, dispatch_rows, Ops};
+use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Tensor};
 
 #[repr(C)]
@@ -90,9 +90,9 @@ impl Ops {
             bgl_storage(3, false),
             bgl_storage(4, false),
         ];
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout("kv-update", KV_UPDATE_WGSL, "main", &entries);
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout("kv-update", KV_UPDATE_WGSL, "main", &entries);
 
         let u = KvUpdateUniforms {
             batch: batch as u32,
@@ -106,32 +106,35 @@ impl Ops {
         };
         let (u_chunk, u_off) = uniforms.push(&u);
 
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kv-update"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(u_chunk),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: k_in.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: v_in.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: kv_cache.k.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: kv_cache.v.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kv-update"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: k_in.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: v_in.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: kv_cache.k.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: kv_cache.v.buffer().as_entire_binding(),
+                    },
+                ],
+            });
 
         let mut pass = self.begin_pass(encoder, "kv-update");
         pass.set_pipeline(&cached.pipeline);
@@ -201,28 +204,31 @@ impl Ops {
         };
         let (u_chunk, u_off) = uniforms.push(&u);
 
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("attn-scores-softmax"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(u_chunk),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: q.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: kv_cache.k.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: pattern.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("attn-scores-softmax"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: q.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: kv_cache.k.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: pattern.buffer().as_entire_binding(),
+                    },
+                ],
+            });
 
         let mut pass = self.begin_pass(encoder, "attn-scores-softmax");
         pass.set_pipeline(&cached.pipeline);
@@ -249,11 +255,7 @@ impl Ops {
         let (batch, n_heads, seq_q, total_kv) = (s[0], s[1], s[2], s[3]);
         let head_dim = kv_cache.head_dim;
 
-        let z = self.alloc_tensor(
-            "attn-z",
-            vec![batch, seq_q, n_heads, head_dim],
-            DType::F32,
-        );
+        let z = self.alloc_tensor("attn-z", vec![batch, seq_q, n_heads, head_dim], DType::F32);
         let total = batch * seq_q * n_heads * head_dim;
         let (wg_x, wg_y) = dispatch_2d(total, 64);
         if wg_x == 0 {
@@ -285,28 +287,31 @@ impl Ops {
         };
         let (u_chunk, u_off) = uniforms.push(&u);
 
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("attn-weighted-v"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(u_chunk),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: pattern.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: kv_cache.v.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: z.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("attn-weighted-v"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: pattern.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: kv_cache.v.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: z.buffer().as_entire_binding(),
+                    },
+                ],
+            });
 
         let mut pass = self.begin_pass(encoder, "attn-weighted-v");
         pass.set_pipeline(&cached.pipeline);

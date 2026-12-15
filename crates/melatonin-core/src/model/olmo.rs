@@ -4,15 +4,15 @@ use serde::Deserialize;
 
 use crate::device::GpuContext;
 use crate::error::Result;
-use crate::model::decoder::{
-    build_decoder_sites, detect_prefix, load_concat_conv1d_weights, load_conv1d_weight,
-    load_matrix, load_opt_vec, load_vec, DecoderBlock, DecoderModel, DeltaNetQkv, DeltaNetWeights,
-    GatedAct, MixerLayer, MlpLayer, NormLayer, QkvProjection, RopeConfig, SoftmaxAttnWeights,
-};
 use crate::model::ModelInfo;
+use crate::model::decoder::{
+    DecoderBlock, DecoderModel, DeltaNetQkv, DeltaNetWeights, GatedAct, MixerLayer, MlpLayer,
+    NormLayer, QkvProjection, RopeConfig, SoftmaxAttnWeights, build_decoder_sites, detect_prefix,
+    load_concat_conv1d_weights, load_conv1d_weight, load_matrix, load_opt_vec, load_vec,
+};
+use crate::ops::Ops;
 use crate::ops::norm::RmsNormMode;
 use crate::ops::rope::{build_default_inv_freq, build_yarn_inv_freq};
-use crate::ops::Ops;
 use crate::weights::WeightSource;
 
 fn default_rms_eps() -> f32 {
@@ -96,7 +96,11 @@ pub fn load_olmo_hybrid_or_olmicro(
 
     let embed_norm = if is_olmicro && source.contains(&format!("{prefix}embed_norm.weight")) {
         Some(NormLayer::Rms {
-            weight: Some(load_vec(&ctx, source, &format!("{prefix}embed_norm.weight"))?),
+            weight: Some(load_vec(
+                &ctx,
+                source,
+                &format!("{prefix}embed_norm.weight"),
+            )?),
             eps: cfg.embedding_norm_eps.unwrap_or(cfg.rms_norm_eps),
             mode: RmsNormMode::Standard,
         })
@@ -119,7 +123,11 @@ pub fn load_olmo_hybrid_or_olmicro(
     };
 
     let scale = (head_dim as f32).powf(-0.5);
-    let beta_scale = if cfg.linear_allow_neg_eigval { 2.0 } else { 1.0 };
+    let beta_scale = if cfg.linear_allow_neg_eigval {
+        2.0
+    } else {
+        1.0
+    };
 
     let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
     for l in 0..cfg.num_hidden_layers {
@@ -160,7 +168,11 @@ pub fn load_olmo_hybrid_or_olmicro(
                     mode: RmsNormMode::Standard,
                 }),
                 Some(NormLayer::Rms {
-                    weight: Some(load_vec(&ctx, source, &format!("{lp}.ffn_layernorm.weight"))?),
+                    weight: Some(load_vec(
+                        &ctx,
+                        source,
+                        &format!("{lp}.ffn_layernorm.weight"),
+                    )?),
                     eps: cfg.rms_norm_eps,
                     mode: RmsNormMode::Standard,
                 }),
@@ -260,12 +272,18 @@ pub fn load_olmo_hybrid_or_olmicro(
         } else {
             let mp = format!("{lp}.self_attn");
             let full_width_qk = !(is_olmicro && cfg.use_head_qk_norm);
-            let attn_gate =
-                if is_olmicro && cfg.use_attention_gate && source.contains(&format!("{mp}.attn_gate.weight")) {
-                    Some(load_matrix(&ctx, source, &format!("{mp}.attn_gate.weight"))?)
-                } else {
-                    None
-                };
+            let attn_gate = if is_olmicro
+                && cfg.use_attention_gate
+                && source.contains(&format!("{mp}.attn_gate.weight"))
+            {
+                Some(load_matrix(
+                    &ctx,
+                    source,
+                    &format!("{mp}.attn_gate.weight"),
+                )?)
+            } else {
+                None
+            };
             MixerLayer::SoftmaxAttn(Box::new(SoftmaxAttnWeights {
                 n_heads: cfg.num_attention_heads,
                 n_kv_heads: cfg.num_key_value_heads,
@@ -452,7 +470,14 @@ fn build_olmo3_rope(
         let attn_factor = p.get("attention_factor").and_then(|v| v.as_f64());
         let truncate = p.get("truncate").and_then(|v| v.as_bool()).unwrap_or(true);
         let (inv_freq, attn_scaling) = build_yarn_inv_freq(
-            ctx, head_dim, base_theta, factor, orig_max, beta_fast, beta_slow, attn_factor,
+            ctx,
+            head_dim,
+            base_theta,
+            factor,
+            orig_max,
+            beta_fast,
+            beta_slow,
+            attn_factor,
             truncate,
         )?;
         Ok(RopeConfig {
@@ -508,7 +533,11 @@ pub fn load_olmo3(
             .map(String::as_str)
             .unwrap_or("full_attention");
         let is_sliding = layer_type == "sliding_attention";
-        let rc = if is_sliding { &rope_sliding } else { &rope_full };
+        let rc = if is_sliding {
+            &rope_sliding
+        } else {
+            &rope_full
+        };
 
         let mixer = MixerLayer::SoftmaxAttn(Box::new(SoftmaxAttnWeights {
             n_heads: cfg.num_attention_heads,

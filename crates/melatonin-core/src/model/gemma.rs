@@ -4,15 +4,15 @@ use serde::Deserialize;
 
 use crate::device::GpuContext;
 use crate::error::Result;
-use crate::model::decoder::{
-    build_decoder_sites, detect_prefix, load_matrix, load_opt_vec, load_scalar_f32, load_vec,
-    DecoderBlock, DecoderModel, GatedAct, LayerPleWeights, MixerLayer, MlpLayer, NormLayer,
-    PleModelWeights, QkvProjection, RopeConfig, SoftmaxAttnWeights,
-};
 use crate::model::ModelInfo;
+use crate::model::decoder::{
+    DecoderBlock, DecoderModel, GatedAct, LayerPleWeights, MixerLayer, MlpLayer, NormLayer,
+    PleModelWeights, QkvProjection, RopeConfig, SoftmaxAttnWeights, build_decoder_sites,
+    detect_prefix, load_matrix, load_opt_vec, load_scalar_f32, load_vec,
+};
+use crate::ops::Ops;
 use crate::ops::norm::RmsNormMode;
 use crate::ops::rope::{build_default_inv_freq, build_proportional_inv_freq};
-use crate::ops::Ops;
 use crate::weights::WeightSource;
 
 fn default_rms_eps() -> f32 {
@@ -201,7 +201,11 @@ pub fn load_gemma3(
 
         blocks.push(DecoderBlock {
             n1: Some(NormLayer::Rms {
-                weight: Some(load_vec(&ctx, source, &format!("{lp}.input_layernorm.weight"))?),
+                weight: Some(load_vec(
+                    &ctx,
+                    source,
+                    &format!("{lp}.input_layernorm.weight"),
+                )?),
                 eps: cfg.rms_norm_eps,
                 mode: RmsNormMode::ZeroCentered,
             }),
@@ -321,10 +325,7 @@ fn build_gemma4_rope(
     layer_type: &str,
     head_dim: usize,
 ) -> Result<RopeConfig> {
-    let rp = cfg
-        .rope_parameters
-        .as_ref()
-        .and_then(|v| v.get(layer_type));
+    let rp = cfg.rope_parameters.as_ref().and_then(|v| v.get(layer_type));
     let rope_type = rp
         .and_then(|p| p.get("rope_type").and_then(|v| v.as_str()))
         .unwrap_or("default");
@@ -429,7 +430,9 @@ pub fn load_gemma4(
         None
     };
 
-    let first_shared = cfg.num_hidden_layers.saturating_sub(cfg.num_kv_shared_layers);
+    let first_shared = cfg
+        .num_hidden_layers
+        .saturating_sub(cfg.num_kv_shared_layers);
     let mut last_non_shared_by_type = std::collections::HashMap::<String, usize>::new();
     let mut rope_cache = std::collections::HashMap::<(String, usize), RopeConfig>::new();
 
@@ -589,7 +592,11 @@ pub fn load_gemma4(
 
         blocks.push(DecoderBlock {
             n1: Some(NormLayer::Rms {
-                weight: Some(load_vec(&ctx, source, &format!("{lp}.input_layernorm.weight"))?),
+                weight: Some(load_vec(
+                    &ctx,
+                    source,
+                    &format!("{lp}.input_layernorm.weight"),
+                )?),
                 eps: cfg.rms_norm_eps,
                 mode: RmsNormMode::Standard,
             }),

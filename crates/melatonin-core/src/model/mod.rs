@@ -14,15 +14,15 @@ use crate::cache::Session;
 use crate::device::GpuContext;
 use crate::error::{MelatoninError, Result};
 use crate::hooks::{ForwardOutput, HookProgram, PreparedHookProgram};
+use crate::ops::Ops;
 use crate::ops::interp::{
     FootprintReadResult, LensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
     TopUnitsResult,
 };
-use crate::ops::Ops;
 use crate::site::SiteDescriptor;
-use crate::tensor::{Matrix, Tensor};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tensor::WeightDtype;
+use crate::tensor::{Matrix, Tensor};
 use crate::weights::WeightSource;
 
 /// Static read/write vectors for a set of MLP neurons at one layer (exact dequantized f32).
@@ -120,11 +120,9 @@ impl LoadedModel {
             "gemma3" | "gemma3_text" => Ok(LoadedModel::Decoder(Box::new(gemma::load_gemma3(
                 ctx, source, &val,
             )?))),
-            "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => {
-                Ok(LoadedModel::Decoder(Box::new(gemma::load_gemma4(
-                    ctx, source, &val,
-                )?)))
-            }
+            "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => Ok(
+                LoadedModel::Decoder(Box::new(gemma::load_gemma4(ctx, source, &val)?)),
+            ),
             "gpt_neox" => Ok(LoadedModel::Decoder(Box::new(gpt::load_gpt_neox(
                 ctx, source, &val,
             )?))),
@@ -424,7 +422,13 @@ impl LoadedModel {
         top_k: usize,
         probe_token_ids: &[u32],
     ) -> Result<LensReadResult> {
-        pollster::block_on(self.lens_read_async(vectors, n_rows, lens_matrix, top_k, probe_token_ids))
+        pollster::block_on(self.lens_read_async(
+            vectors,
+            n_rows,
+            lens_matrix,
+            top_k,
+            probe_token_ids,
+        ))
     }
 
     /// S-lens footprint read (`z_L(v) = (s_E*(u·E[v]) - u·mean_E) / sqrt(max(var_u, 1e-30))`).
@@ -674,7 +678,12 @@ impl LoadedModel {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn sae_encode_blocking(&self, sae: &SaeWeights, x: &[f32], n_rows: usize) -> Result<Vec<f32>> {
+    pub fn sae_encode_blocking(
+        &self,
+        sae: &SaeWeights,
+        x: &[f32],
+        n_rows: usize,
+    ) -> Result<Vec<f32>> {
         pollster::block_on(self.sae_encode_async(sae, x, n_rows))
     }
 
@@ -809,9 +818,9 @@ impl LoadedModel {
         heads: &[u32],
         positions: &[u32],
     ) -> Result<(Vec<usize>, Vec<f32>)> {
-        pollster::block_on(self.read_attn_rows_async(
-            input_ids, batch_size, session, layer, heads, positions,
-        ))
+        pollster::block_on(
+            self.read_attn_rows_async(input_ids, batch_size, session, layer, heads, positions),
+        )
     }
 
     /// Read rows of `embed_tokens` directly from GPU storage (dequantizing f16 if needed).
@@ -908,9 +917,13 @@ impl LoadedModel {
                             } else if idx < total_routed + sh_dim {
                                 let sh = moe.shared_expert.as_ref().unwrap();
                                 let local = (idx - total_routed) as u32;
-                                let g = ops.gather_matrix_rows_async(&sh.gate_proj, &[local]).await?;
+                                let g = ops
+                                    .gather_matrix_rows_async(&sh.gate_proj, &[local])
+                                    .await?;
                                 let u = ops.gather_matrix_rows_async(&sh.up_proj, &[local]).await?;
-                                let dn = ops.gather_matrix_cols_async(&sh.down_proj, &[local]).await?;
+                                let dn = ops
+                                    .gather_matrix_cols_async(&sh.down_proj, &[local])
+                                    .await?;
                                 gate_out.extend_from_slice(&g);
                                 up_out.extend_from_slice(&u);
                                 down_out.extend_from_slice(&dn);
@@ -934,11 +947,7 @@ impl LoadedModel {
     }
 
     /// Read static Q/K/V/O weight slices for selected softmax attention heads at `layer`.
-    pub async fn head_weights_async(
-        &self,
-        layer: usize,
-        head_ids: &[u32],
-    ) -> Result<HeadWeights> {
+    pub async fn head_weights_async(&self, layer: usize, head_ids: &[u32]) -> Result<HeadWeights> {
         let d_model = self.info().hidden_size;
         let ops = self.ops();
         match self {
@@ -1129,7 +1138,11 @@ impl LoadedModel {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn neuron_weights_blocking(&self, layer: usize, neuron_ids: &[u32]) -> Result<NeuronWeights> {
+    pub fn neuron_weights_blocking(
+        &self,
+        layer: usize,
+        neuron_ids: &[u32],
+    ) -> Result<NeuronWeights> {
         pollster::block_on(self.neuron_weights_async(layer, neuron_ids))
     }
 

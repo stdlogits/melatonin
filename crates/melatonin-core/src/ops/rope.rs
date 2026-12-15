@@ -4,7 +4,7 @@ use crate::device::UniformArena;
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders::ROPE_WGSL;
-use crate::ops::{dispatch_2d, Ops};
+use crate::ops::{Ops, dispatch_2d};
 use crate::tensor::{DType, Tensor};
 
 #[repr(C)]
@@ -68,14 +68,13 @@ pub fn build_yarn_inv_freq(
     attention_factor: Option<f64>,
     truncate: bool,
 ) -> Result<(Tensor, f32)> {
-    let attn_scale = attention_factor
-        .unwrap_or_else(|| {
-            if factor <= 1.0 {
-                1.0
-            } else {
-                0.1 * factor.ln() + 1.0
-            }
-        }) as f32;
+    let attn_scale = attention_factor.unwrap_or_else(|| {
+        if factor <= 1.0 {
+            1.0
+        } else {
+            0.1 * factor.ln() + 1.0
+        }
+    }) as f32;
 
     let find_correction_dim = |num_rotations: f64| -> f64 {
         (rotary_dim as f64
@@ -174,28 +173,31 @@ impl Ops {
         };
         let (u_chunk, u_off) = uniforms.push(&u);
 
-        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rope"),
-            layout: &cached.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.binding(u_chunk),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: x.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: inv_freq.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.buffer().as_entire_binding(),
-                },
-            ],
-        });
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rope"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(u_chunk),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: x.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: inv_freq.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
 
         let mut pass = self.begin_pass(encoder, "rope");
         pass.set_pipeline(&cached.pipeline);

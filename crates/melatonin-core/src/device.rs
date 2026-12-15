@@ -54,10 +54,7 @@ impl GpuContext {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let required_features = if adapter
-            .features()
-            .contains(wgpu::Features::TIMESTAMP_QUERY)
-        {
+        let required_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             wgpu::Features::TIMESTAMP_QUERY
         } else {
             wgpu::Features::empty()

@@ -4,16 +4,16 @@ use serde::Deserialize;
 
 use crate::device::GpuContext;
 use crate::error::Result;
-use crate::model::decoder::{
-    build_decoder_sites, detect_prefix, load_conv1d_weight, load_matrix, load_moe_expert_tensors,
-    load_opt_vec, load_vec, DecoderBlock, DecoderModel, DeltaNetQkv, DeltaNetWeights, GatedAct,
-    MixerLayer, MlpLayer, NormLayer, QkvProjection, RopeConfig, SharedExpertWeights,
-    SoftmaxAttnWeights, SparseMoeWeights,
-};
 use crate::model::ModelInfo;
+use crate::model::decoder::{
+    DecoderBlock, DecoderModel, DeltaNetQkv, DeltaNetWeights, GatedAct, MixerLayer, MlpLayer,
+    NormLayer, QkvProjection, RopeConfig, SharedExpertWeights, SoftmaxAttnWeights,
+    SparseMoeWeights, build_decoder_sites, detect_prefix, load_conv1d_weight, load_matrix,
+    load_moe_expert_tensors, load_opt_vec, load_vec,
+};
+use crate::ops::Ops;
 use crate::ops::norm::RmsNormMode;
 use crate::ops::rope::build_default_inv_freq;
-use crate::ops::Ops;
 use crate::weights::WeightSource;
 
 fn default_rms_eps() -> f32 {
@@ -135,7 +135,11 @@ pub fn load_qwen3_5(
             .unwrap_or("full_attention");
 
         let n1 = Some(NormLayer::Rms {
-            weight: Some(load_vec(&ctx, source, &format!("{lp}.input_layernorm.weight"))?),
+            weight: Some(load_vec(
+                &ctx,
+                source,
+                &format!("{lp}.input_layernorm.weight"),
+            )?),
             eps: cfg.rms_norm_eps,
             mode: RmsNormMode::ZeroCentered,
         });
