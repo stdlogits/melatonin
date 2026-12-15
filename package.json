@@ -1,6 +1,6 @@
 {
   "name": "@stdlogits/melatonin",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "WebGPU interpretability engine for open-weight language models",
   "license": "MIT",
   "private": true,
@@ -21,6 +21,7 @@
     "build": "./scripts/build_wasm.sh",
     "check:dist": "./scripts/check_wasm_dist.sh",
     "test:browser": "node tests/browser_smoke.mjs",
+    "test:tokenizer": "HF_HUB_OFFLINE=1 node tests/test_tokenizer_parity.mjs",
     "test:real": "HF_HUB_OFFLINE=1 node tests/browser_real_models.mjs",
     "bench": "HF_HUB_OFFLINE=1 node scripts/bench_real_models.mjs"
   },
