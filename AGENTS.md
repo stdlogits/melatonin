@@ -78,7 +78,7 @@ Checkpoints from Qwen3 0.6B up, Qwen3.5 0.8B up and Olmicro 275M up are in `~/.c
 ## Units
 
 Sites must expose every unit neuron-lens catalogs. Its `docs/design.md`, "The units", is the definition, and
-`neuron_lens/attn_neurons.py`, `query_neurons.py` and `experts.py` are the reference code (`~/Work/neuron-lens`).
+`neuron_lens/ov_neurons.py`, `qk_neurons.py` and `experts.py` are the reference code (`~/Work/neuron-lens`).
 
 - **Neuron** `n` of block `L`: coordinate `n` of `down_proj`'s input. In an MoE layer, `e·I + i` is neuron `i` of
   expert `e`, its activation includes the routing weight, and the shared expert comes last.

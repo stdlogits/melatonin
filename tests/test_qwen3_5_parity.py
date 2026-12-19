@@ -197,7 +197,7 @@ def test_qwen3_5_tiny_sites_decode_units_and_hooks() -> None:
     ).eval()
     lp_model = melatonin.Model.load(str(tiny))
 
-    # 1. All-site parity (includes neuron-lens query_neurons.sides when importable)
+    # 1. All-site parity (includes neuron-lens qk_neurons.sides when importable)
     hf_sites = capture_hf_qwen3_5_sites(hf_model, torch.tensor([tokens], dtype=torch.long))
     _, lp_sites = run_melatonin_all_sites(lp_model, tokens)
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=1e-4, min_cos_tol=0.99999, label="qwen3_5_tiny")
@@ -345,7 +345,7 @@ def test_qwen3_5_08b_real_parity_and_greedy() -> None:
     # Recurrent + KV decode parity on real 24-layer Qwen3.5-0.8B
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label="Qwen3.5-0.8B", max_abs_tol=2e-3)
 
-    # Direct neuron-lens unit parity on real Qwen3.5-0.8B (query_neurons + attn_neurons)
+    # Direct neuron-lens unit parity on real Qwen3.5-0.8B (qk_neurons + ov_neurons)
     nl = try_import_neuron_lens()
     if nl is not None:
         from types import SimpleNamespace
@@ -357,7 +357,7 @@ def test_qwen3_5_08b_real_parity_and_greedy() -> None:
         x3 = torch.from_numpy(hf_sites["blocks.3.ln1.out"])
         with torch.no_grad():
             s0 = qn.sides(stack.layers[0].linear_attn, x0)
-            # Attention-neuron gate pre-activation via neuron_lens.attn_neurons.gate_module / gate_of
+            # Attention-neuron gate pre-activation via neuron_lens.ov_neurons.gate_module / gate_of
             lay0 = SimpleNamespace(deltanet=True, gate_own=False, q_heads=cfg.linear_num_value_heads, head_dim=cfg.linear_value_head_dim)
             lay3 = SimpleNamespace(deltanet=False, gate_own=False, q_heads=cfg.num_attention_heads, head_dim=cfg.head_dim)
             g0 = an.gate_of(an.gate_module(stack.layers[0], lay0)(x0), lay0).numpy()

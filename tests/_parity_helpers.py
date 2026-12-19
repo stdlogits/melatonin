@@ -53,9 +53,9 @@ def try_import_neuron_lens():
         sys.path.insert(0, str(nl_root))
     try:
         import neuron_lens  # noqa: F401
-        from neuron_lens import attn_neurons, experts, query_neurons
+        from neuron_lens import experts, ov_neurons, qk_neurons
 
-        return attn_neurons, query_neurons, experts
+        return ov_neurons, qk_neurons, experts
     except Exception:
         return None
 

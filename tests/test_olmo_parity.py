@@ -285,7 +285,7 @@ def test_olmicro_tiny_and_real_275m_parity() -> None:
     compare_site_dicts(hf_rs, lp_rs, max_abs_tol=3e-3, min_cos_tol=0.9999, label="Olmicro-275M-base")
     check_kv_or_recurrent_decode_parity(lp_real, real_tokens, label="Olmicro-275M-base", max_abs_tol=2e-3)
 
-    # Direct neuron_lens.query_neurons.sides + attn_neurons.gate_of parity on real Olmicro-275M-base
+    # Direct neuron_lens.qk_neurons.sides + ov_neurons.gate_of parity on real Olmicro-275M-base
     # (note: HF/melatonin use rsqrt(sum_sq + 1e-6) while neuron_lens uses F.normalize(eps=1e-6),
     # which differs slightly at pos 0 where 1-tap conv1d yields tiny ||k_raw||; pos >= 1 matches < 2e-4)
     from types import SimpleNamespace
