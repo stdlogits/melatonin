@@ -27,7 +27,7 @@ crates/
   melatonin-py/       # PyO3 native extension for Python parity tests and research
   melatonin-wasm/     # wasm-bindgen + TS bindings for browser WebGPU
 js/src/               # TypeScript wrapper & zero-dep HF BPE Tokenizer (@stdlogits/melatonin)
-dist/                 # Committed JS + .d.ts + wasm build artifacts (Ledger pattern)
+dist/                 # Committed JS + .d.ts + wasm build artifacts (Logprob pattern)
 python/
   melatonin/          # Thin ergonomic Python wrapper over melatonin_native
 scripts/
@@ -465,7 +465,7 @@ Used by: `qwen3_moe`, `qwen3_5_moe`, `gemma4` (when `enable_moe_block = true`).
    - **Packed f16 weight storage (`WeightDtype::F16`):** 2D matrices pack two IEEE f16 values per `u32` and dequantize on the fly using core WGSL 1.0 `unpack2x16float` (no `shader-f16` extension required), halving GPU VRAM (0.8B model ~1.6 GB) while keeping all activations and accumulation `f32`.
    - **Pluggable `WeightSource` & streaming upload:** JS consumers implement `WeightSource` (`readText`, `readRange`, `size`) — e.g., `drowse.ai`'s OPFS cache — or use the built-in `HttpRangeWeightSource` (HTTP 206 Range requests, CORS-compatible with HF resolve URLs) or `InMemoryWeightSource`. `WasmWeightBuilder` + `PreloadedWeightSource` stream tensors one by one straight to WebGPU buffers so wasm32 linear memory never holds a full shard.
    - **Tokenizer choice:** Kept out of `.wasm` to avoid pulling regex/Unicode tables (~1.5–2.5 MB) into the wasm binary (`melatonin_wasm_bg.wasm` stays ~1.5 MB uncompressed). Shipped a lightweight zero-dependency TypeScript `Tokenizer` (`dist/tokenizer.js`) parsing HF `tokenizer.json` (ByteLevel and Metaspace BPE, added/special tokens, `encode`, `decode`, `resolveSingleToken`), verified exact against HF `AutoTokenizer` on `Qwen/Qwen3-0.6B`.
-   - **Packaging & smoke test:** Committed `dist/` follows the Ledger pattern (`npm i github:stdlogits/melatonin#vX.Y.Z`) with `./scripts/check_wasm_dist.sh` verifying freshness, plus `tests/browser_smoke.mjs` verifying headless Chromium WebGPU against native `melatonin` on `qwen3_tiny` (f32 + packed f16), `qwen3_5_tiny`, C2 ops, and `Tokenizer`.
+   - **Packaging & smoke test:** Committed `dist/` follows the Logprob pattern (`npm i github:stdlogits/melatonin#vX.Y.Z`) with `./scripts/check_wasm_dist.sh` verifying freshness, plus `tests/browser_smoke.mjs` verifying headless Chromium WebGPU against native `melatonin` on `qwen3_tiny` (f32 + packed f16), `qwen3_5_tiny`, C2 ops, and `Tokenizer`.
 3. **C2 generic interpretability ops (`ops/shaders_c.rs`, `ops/interp.rs`, `PreparedHookProgram`):**
    - **Lens reads (`lens_read`, `s_lens_footprint`):** Sharded GPU vocab projection (`h @ J^T -> norm_final -> lm_head -> optional softcap`), two-stage blockwise `(max, sum_exp, sum_x_exp)` + exact top-k (`k <= 256`) + probe token gathers on GPU without pulling `[N, V]` to host; plus S-lens footprint projection over scaled `embed_tokens` with centering, covariance normalization, and token masking (one bit per vocabulary id, so a mask of any size costs each score one bit test).
    - **SAE encode & decode (`SaeWeights`):** GPU ReLU and JumpReLU SAEs with optional `b_dec` centering and `max_act` normalization, supporting dense encode, GPU top-k encode, and decode.
