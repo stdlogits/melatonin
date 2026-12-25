@@ -412,6 +412,8 @@ pub struct HookRunner<'a> {
     pub gpu_cache: HashMap<String, Tensor>,
     /// Number of host-to-GPU payload uploads performed during this pass (`0` for prepared decode steps).
     pub payload_uploads: usize,
+    /// Unpooled transient buffers kept alive through `queue.submit()` and destroyed after readback.
+    pub(crate) deferred_destroy: Vec<Tensor>,
 }
 
 impl<'a> HookRunner<'a> {
@@ -442,6 +444,7 @@ impl<'a> HookRunner<'a> {
             pending_reads: Vec::new(),
             gpu_cache: HashMap::new(),
             payload_uploads: 0,
+            deferred_destroy: Vec::new(),
         }
     }
 
@@ -472,6 +475,7 @@ impl<'a> HookRunner<'a> {
             pending_reads: Vec::new(),
             gpu_cache: HashMap::new(),
             payload_uploads: 0,
+            deferred_destroy: Vec::new(),
         }
     }
 
@@ -917,6 +921,83 @@ impl<'a> HookRunner<'a> {
                         shape: tensor.shape().to_vec(),
                         slice,
                         numel: tensor.numel(),
+                        dtype: tensor.dtype(),
+                    });
+                    return Ok(());
+                }
+
+                let s = tensor.shape();
+                // 4-D attention pattern site `[B, H, T_q, T_k]`: slice query axis 2 directly
+                // per `(batch, head)` so reading one query position copies O(H * T_k) bytes
+                // instead of quadratic O(H * T_q * T_k).
+                if s.len() == 4
+                    && s[0] == self.run_ctx.batch
+                    && s[2] == self.run_ctx.seq_len
+                    && site.ends_with(".attn.pattern")
+                {
+                    let (batch, n_heads, t_q, t_k) = (s[0], s[1], s[2], s[3]);
+                    let pos = positions.resolve(t_q, self.run_ctx.pos_offset);
+                    let out_shape = vec![batch, n_heads, pos.len(), t_k];
+                    let numel: usize = out_shape.iter().product();
+                    if pos.is_empty() {
+                        self.pending_reads.push(PendingRead {
+                            tag: tag.to_owned(),
+                            shape: out_shape,
+                            slice: StagingSlice::default(),
+                            numel: 0,
+                            dtype: tensor.dtype(),
+                        });
+                        return Ok(());
+                    }
+                    let elem_bytes = tensor.dtype().byte_size() as u64;
+                    let row_bytes = (t_k as u64) * elem_bytes;
+                    let head_stride = (t_q as u64) * row_bytes;
+                    let batch_stride = (n_heads as u64) * head_stride;
+                    let total_bytes = (numel as u64) * elem_bytes;
+                    let pooled_out = self.ops.alloc_tensor(
+                        "hook-attn-pattern-slice",
+                        out_shape.clone(),
+                        tensor.dtype(),
+                    );
+                    let mut dst_off = 0u64;
+                    let contiguous = pos.windows(2).all(|w| w[1] == w[0] + 1);
+                    for b in 0..batch {
+                        for h in 0..n_heads {
+                            let base = (b as u64) * batch_stride + (h as u64) * head_stride;
+                            if contiguous {
+                                let copy_bytes = (pos.len() as u64) * row_bytes;
+                                let src_off = base + (pos[0] as u64) * row_bytes;
+                                encoder.copy_buffer_to_buffer(
+                                    tensor.buffer(),
+                                    src_off,
+                                    pooled_out.buffer(),
+                                    dst_off,
+                                    copy_bytes,
+                                );
+                                dst_off += copy_bytes;
+                            } else {
+                                for &q in &pos {
+                                    let src_off = base + (q as u64) * row_bytes;
+                                    encoder.copy_buffer_to_buffer(
+                                        tensor.buffer(),
+                                        src_off,
+                                        pooled_out.buffer(),
+                                        dst_off,
+                                        row_bytes,
+                                    );
+                                    dst_off += row_bytes;
+                                }
+                            }
+                        }
+                    }
+                    let slice =
+                        self.staging
+                            .stage_copy(encoder, pooled_out.buffer(), 0, total_bytes);
+                    self.pending_reads.push(PendingRead {
+                        tag: tag.to_owned(),
+                        shape: out_shape,
+                        slice,
+                        numel,
                         dtype: tensor.dtype(),
                     });
                     return Ok(());
@@ -2160,6 +2241,8 @@ impl<'a> HookRunner<'a> {
     )> {
         let pending = self.pending_reads;
         let gpu_cache = self.gpu_cache;
+        let deferred_destroy = self.deferred_destroy;
+        let ops = self.ops;
         let (logits_vec, reads) = self
             .staging
             .map_and_read_async(|chunks| {
@@ -2195,6 +2278,10 @@ impl<'a> HookRunner<'a> {
                 (logits_vec, reads)
             })
             .await?;
+        for t in deferred_destroy {
+            t.destroy_transient();
+        }
+        ops.pool.flush_evicted();
         Ok((logits_vec, reads, gpu_cache))
     }
 }

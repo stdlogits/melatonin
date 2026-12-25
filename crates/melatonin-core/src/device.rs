@@ -495,6 +495,12 @@ struct UniformChunk {
     cursor: usize,
 }
 
+impl Drop for UniformChunk {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+    }
+}
+
 /// Chunked uniform arena for encoding an entire forward pass into one `CommandEncoder`.
 ///
 /// Each dispatch pushes a `Pod` uniform struct at aligned offset and binds `(chunk_idx, offset)`

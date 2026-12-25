@@ -271,6 +271,16 @@ export interface HeadWeights {
   o: Float32Array;
 }
 
+export interface OvWeights {
+  headDim: number;
+  dModel: number;
+  nHeads: number;
+  nKvHeads: number;
+  value: Float32Array;
+  gate: Float32Array;
+  o: Float32Array;
+}
+
 export type NormKind = "rms_norm" | "layer_norm";
 
 export interface NormWeights {
@@ -1725,13 +1735,27 @@ export class MelatoninModel {
         : Uint32Array.from(opts.probeTokenIds)
       : new Uint32Array(0);
     const topK = opts.topK ?? 10;
-    if (opts.kMatrix instanceof MelatoninLensMatrix) {
-      return (await this.inner.s_lens_footprint_with_matrix(
+    return wrapGpuCall(this.ctx, async () => {
+      if (opts.kMatrix instanceof MelatoninLensMatrix) {
+        return (await this.inner.s_lens_footprint_with_matrix(
+          vecArr,
+          nRows,
+          toF32(meanE),
+          opts.kMatrix._inner,
+          opts.kLayer ?? 0,
+          opts.neutralMean ? toF32(opts.neutralMean) : undefined,
+          opts.covE ? toF32(opts.covE) : undefined,
+          opts.varU ? toF32(opts.varU) : undefined,
+          masks,
+          topK,
+          probes,
+        )) as FootprintReadResult;
+      }
+      return (await this.inner.s_lens_footprint(
         vecArr,
         nRows,
         toF32(meanE),
-        opts.kMatrix._inner,
-        opts.kLayer ?? 0,
+        opts.kMatrix ? toF32(opts.kMatrix) : undefined,
         opts.neutralMean ? toF32(opts.neutralMean) : undefined,
         opts.covE ? toF32(opts.covE) : undefined,
         opts.varU ? toF32(opts.varU) : undefined,
@@ -1739,19 +1763,7 @@ export class MelatoninModel {
         topK,
         probes,
       )) as FootprintReadResult;
-    }
-    return (await this.inner.s_lens_footprint(
-      vecArr,
-      nRows,
-      toF32(meanE),
-      opts.kMatrix ? toF32(opts.kMatrix) : undefined,
-      opts.neutralMean ? toF32(opts.neutralMean) : undefined,
-      opts.covE ? toF32(opts.covE) : undefined,
-      opts.varU ? toF32(opts.varU) : undefined,
-      masks,
-      topK,
-      probes,
-    )) as FootprintReadResult;
+    });
   }
 
   /**
@@ -1811,13 +1823,17 @@ export class MelatoninModel {
     const actsArr = toF32(acts);
     const spArr = toF32(scalePos);
     const nRows = opts.nRows ?? Math.floor(actsArr.length / spArr.length);
-    return (await this.inner.top_units(
-      actsArr,
-      nRows,
-      spArr,
-      opts.scaleNeg ? toF32(opts.scaleNeg) : undefined,
-      opts.topK ?? 16,
-    )) as TopUnitsResult;
+    return wrapGpuCall(
+      this.ctx,
+      () =>
+        this.inner.top_units(
+          actsArr,
+          nRows,
+          spArr,
+          opts.scaleNeg ? toF32(opts.scaleNeg) : undefined,
+          opts.topK ?? 16,
+        ) as Promise<TopUnitsResult>,
+    );
   }
 
   async attnRows(
@@ -1828,28 +1844,32 @@ export class MelatoninModel {
     const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
     const heads = Uint32Array.from(opts.heads ?? []);
     const positions = Uint32Array.from(opts.positions ?? []);
-    return (await this.inner.read_attn_rows(
-      tokArr,
-      opts.batchSize ?? 1,
-      layer,
-      heads,
-      positions,
-    )) as TensorRead;
+    return wrapGpuCall(
+      this.ctx,
+      () =>
+        this.inner.read_attn_rows(
+          tokArr,
+          opts.batchSize ?? 1,
+          layer,
+          heads,
+          positions,
+        ) as Promise<TensorRead>,
+    );
   }
 
   async embedRows(tokenIds: number[] | Uint32Array): Promise<Float32Array> {
     const ids = tokenIds instanceof Uint32Array ? tokenIds : Uint32Array.from(tokenIds);
-    return this.inner.embed_rows(ids);
+    return wrapGpuCall(this.ctx, () => this.inner.embed_rows(ids));
   }
 
   async unembedRows(tokenIds: number[] | Uint32Array): Promise<Float32Array> {
     const ids = tokenIds instanceof Uint32Array ? tokenIds : Uint32Array.from(tokenIds);
-    return this.inner.unembed_rows(ids);
+    return wrapGpuCall(this.ctx, () => this.inner.unembed_rows(ids));
   }
 
   async neuronWeights(layer: number, neuronIds: number[] | Uint32Array): Promise<NeuronWeights> {
     const ids = neuronIds instanceof Uint32Array ? neuronIds : Uint32Array.from(neuronIds);
-    return (await this.inner.neuron_weights(layer, ids)) as NeuronWeights;
+    return wrapGpuCall(this.ctx, () => this.inner.neuron_weights(layer, ids) as Promise<NeuronWeights>);
   }
 
   /**
@@ -1870,7 +1890,7 @@ export class MelatoninModel {
 
   async headWeights(layer: number, headIds: number[] | Uint32Array): Promise<HeadWeights> {
     const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
-    return (await this.inner.head_weights(layer, ids)) as HeadWeights;
+    return wrapGpuCall(this.ctx, () => this.inner.head_weights(layer, ids) as Promise<HeadWeights>);
   }
 
   /**
@@ -1888,6 +1908,21 @@ export class MelatoninModel {
     const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
     const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
     return wrapGpuCall(this.ctx, () => this.inner.head_write_dots(layer, v, ids));
+  }
+
+  async ovWeights(layer: number, unitIds: number[] | Uint32Array): Promise<OvWeights> {
+    const ids = unitIds instanceof Uint32Array ? unitIds : Uint32Array.from(unitIds);
+    return wrapGpuCall(this.ctx, () => this.inner.ov_weights(layer, ids) as Promise<OvWeights>);
+  }
+
+  async ovWriteDots(
+    layer: number,
+    vectors: Float32Array | number[],
+    unitIds: number[] | Uint32Array,
+  ): Promise<Float32Array> {
+    const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
+    const ids = unitIds instanceof Uint32Array ? unitIds : Uint32Array.from(unitIds);
+    return wrapGpuCall(this.ctx, () => this.inner.ov_write_dots(layer, v, ids));
   }
 
   /**

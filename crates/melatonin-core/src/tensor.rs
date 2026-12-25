@@ -46,6 +46,9 @@ pub enum WeightDtype {
 pub struct BufferPool {
     ctx: Arc<GpuContext>,
     free: Mutex<HashMap<u64, Vec<wgpu::Buffer>>>,
+    /// Evicted buffers held until after the enclosing `queue.submit()` so we never destroy a
+    /// buffer referenced by an unsubmitted command encoder.
+    evicted: Mutex<Vec<wgpu::Buffer>>,
     allocated_bytes: AtomicU64,
     in_use_bytes: AtomicU64,
     peak_allocated_bytes: AtomicU64,
@@ -59,6 +62,7 @@ impl BufferPool {
         Arc::new(Self {
             ctx,
             free: Mutex::new(HashMap::new()),
+            evicted: Mutex::new(Vec::new()),
             allocated_bytes: AtomicU64::new(0),
             in_use_bytes: AtomicU64::new(0),
             peak_allocated_bytes: AtomicU64::new(0),
@@ -98,6 +102,17 @@ impl BufferPool {
             bucket.push(buf);
         } else {
             self.allocated_bytes.fetch_sub(size, Ordering::Relaxed);
+            drop(map);
+            self.evicted.lock().unwrap().push(buf);
+        }
+    }
+
+    /// Destroy any buffers evicted from buckets during recent encodes. Call only after the
+    /// command buffer that referenced them has been submitted to the queue.
+    pub fn flush_evicted(&self) {
+        let mut evicted = self.evicted.lock().unwrap();
+        for buf in evicted.drain(..) {
+            buf.destroy();
         }
     }
 
@@ -124,6 +139,19 @@ impl BufferPool {
         );
         self.peak_in_use_bytes
             .store(self.in_use_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+impl Drop for BufferPool {
+    fn drop(&mut self) {
+        self.flush_evicted();
+        if let Ok(mut map) = self.free.lock() {
+            for (_, bucket) in map.drain() {
+                for buf in bucket {
+                    buf.destroy();
+                }
+            }
+        }
     }
 }
 

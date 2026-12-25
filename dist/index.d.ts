@@ -222,6 +222,15 @@ export interface HeadWeights {
     v: Float32Array;
     o: Float32Array;
 }
+export interface OvWeights {
+    headDim: number;
+    dModel: number;
+    nHeads: number;
+    nKvHeads: number;
+    value: Float32Array;
+    gate: Float32Array;
+    o: Float32Array;
+}
 export type NormKind = "rms_norm" | "layer_norm";
 export interface NormWeights {
     kind: NormKind;
@@ -639,6 +648,8 @@ export declare class MelatoninModel {
      * `headWeights(layer, headIds).o` to f32 rounding.
      */
     headWriteDots(layer: number, vectors: Float32Array | number[], headIds: number[] | Uint32Array): Promise<Float32Array>;
+    ovWeights(layer: number, unitIds: number[] | Uint32Array): Promise<OvWeights>;
+    ovWriteDots(layer: number, vectors: Float32Array | number[], unitIds: number[] | Uint32Array): Promise<Float32Array>;
     /**
      * Rows through resident lens matrices in one GPU submission and one readback: `vectors` is
      * `[c, m, hidden_size]` with one entry of `lensMatrices` per block of `m` rows, and block `b`'s

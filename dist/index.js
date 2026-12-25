@@ -1034,10 +1034,12 @@ export class MelatoninModel {
                 : Uint32Array.from(opts.probeTokenIds)
             : new Uint32Array(0);
         const topK = opts.topK ?? 10;
-        if (opts.kMatrix instanceof MelatoninLensMatrix) {
-            return (await this.inner.s_lens_footprint_with_matrix(vecArr, nRows, toF32(meanE), opts.kMatrix._inner, opts.kLayer ?? 0, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes));
-        }
-        return (await this.inner.s_lens_footprint(vecArr, nRows, toF32(meanE), opts.kMatrix ? toF32(opts.kMatrix) : undefined, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes));
+        return wrapGpuCall(this.ctx, async () => {
+            if (opts.kMatrix instanceof MelatoninLensMatrix) {
+                return (await this.inner.s_lens_footprint_with_matrix(vecArr, nRows, toF32(meanE), opts.kMatrix._inner, opts.kLayer ?? 0, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes));
+            }
+            return (await this.inner.s_lens_footprint(vecArr, nRows, toF32(meanE), opts.kMatrix ? toF32(opts.kMatrix) : undefined, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes));
+        });
     }
     /**
      * Upload a GPU-resident Sparse Autoencoder (ReLU when `threshold` is omitted, JumpReLU when provided).
@@ -1057,25 +1059,25 @@ export class MelatoninModel {
         const actsArr = toF32(acts);
         const spArr = toF32(scalePos);
         const nRows = opts.nRows ?? Math.floor(actsArr.length / spArr.length);
-        return (await this.inner.top_units(actsArr, nRows, spArr, opts.scaleNeg ? toF32(opts.scaleNeg) : undefined, opts.topK ?? 16));
+        return wrapGpuCall(this.ctx, () => this.inner.top_units(actsArr, nRows, spArr, opts.scaleNeg ? toF32(opts.scaleNeg) : undefined, opts.topK ?? 16));
     }
     async attnRows(tokens, layer, opts = {}) {
         const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
         const heads = Uint32Array.from(opts.heads ?? []);
         const positions = Uint32Array.from(opts.positions ?? []);
-        return (await this.inner.read_attn_rows(tokArr, opts.batchSize ?? 1, layer, heads, positions));
+        return wrapGpuCall(this.ctx, () => this.inner.read_attn_rows(tokArr, opts.batchSize ?? 1, layer, heads, positions));
     }
     async embedRows(tokenIds) {
         const ids = tokenIds instanceof Uint32Array ? tokenIds : Uint32Array.from(tokenIds);
-        return this.inner.embed_rows(ids);
+        return wrapGpuCall(this.ctx, () => this.inner.embed_rows(ids));
     }
     async unembedRows(tokenIds) {
         const ids = tokenIds instanceof Uint32Array ? tokenIds : Uint32Array.from(tokenIds);
-        return this.inner.unembed_rows(ids);
+        return wrapGpuCall(this.ctx, () => this.inner.unembed_rows(ids));
     }
     async neuronWeights(layer, neuronIds) {
         const ids = neuronIds instanceof Uint32Array ? neuronIds : Uint32Array.from(neuronIds);
-        return (await this.inner.neuron_weights(layer, ids));
+        return wrapGpuCall(this.ctx, () => this.inner.neuron_weights(layer, ids));
     }
     /**
      * Dots of `vectors` (`[m, hidden_size]`, row-major) with the write vectors of `neuronIds` at
@@ -1090,7 +1092,7 @@ export class MelatoninModel {
     }
     async headWeights(layer, headIds) {
         const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
-        return (await this.inner.head_weights(layer, ids));
+        return wrapGpuCall(this.ctx, () => this.inner.head_weights(layer, ids));
     }
     /**
      * Dots of `vectors` (`[m, hidden_size]`, row-major) with the write vectors of `headIds` at
@@ -1103,6 +1105,15 @@ export class MelatoninModel {
         const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
         const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
         return wrapGpuCall(this.ctx, () => this.inner.head_write_dots(layer, v, ids));
+    }
+    async ovWeights(layer, unitIds) {
+        const ids = unitIds instanceof Uint32Array ? unitIds : Uint32Array.from(unitIds);
+        return wrapGpuCall(this.ctx, () => this.inner.ov_weights(layer, ids));
+    }
+    async ovWriteDots(layer, vectors, unitIds) {
+        const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
+        const ids = unitIds instanceof Uint32Array ? unitIds : Uint32Array.from(unitIds);
+        return wrapGpuCall(this.ctx, () => this.inner.ov_write_dots(layer, v, ids));
     }
     /**
      * Rows through resident lens matrices in one GPU submission and one readback: `vectors` is

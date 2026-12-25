@@ -902,6 +902,10 @@ impl Qwen3Model {
         runner.pending_reads = pending_reads;
         runner.gpu_cache = gpu_cache;
         runner.payload_uploads = payload_uploads;
+        runner.deferred_destroy.push(token_tensor);
+        if let Some(ephem) = ephemeral_session {
+            runner.deferred_destroy.extend(ephem.into_tensors());
+        }
         Ok((logits, runner, seq_len))
     }
 

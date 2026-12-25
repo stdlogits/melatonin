@@ -133,6 +133,21 @@ pub struct HeadWeights {
     pub o: Vec<f32>,
 }
 
+/// Static read/write vectors for a set of OV attention neurons at one gated layer (exact dequantized f32).
+#[derive(Debug, Clone)]
+pub struct OvWeights {
+    pub head_dim: usize,
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    /// `[n_ids, d_model]` value projection rows (folded with summed conv1d taps on DeltaNet).
+    pub value: Vec<f32>,
+    /// `[n_ids, d_model]` gate projection rows (`in_proj_z`, `attn_gate`, or `q_proj` gate half).
+    pub gate: Vec<f32>,
+    /// `[n_ids, d_model]` output write columns of `o_proj` / `out_proj`.
+    pub o: Vec<f32>,
+}
+
 /// Normalization op family applied at a norm site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1575,10 +1590,8 @@ impl LoadedModel {
                 })?;
                 match &blk.mixer {
                     decoder::MixerLayer::SoftmaxAttn(a) => (&a.o_proj, a.n_heads, a.head_dim),
-                    decoder::MixerLayer::GatedDeltaNet(_) => {
-                        return Err(MelatoninError::Unsupported(format!(
-                            "layer {layer} is Gated DeltaNet, not softmax attention"
-                        )));
+                    decoder::MixerLayer::GatedDeltaNet(dn) => {
+                        (&dn.out_proj, dn.n_v_heads, dn.d_v)
                     }
                 }
             }
@@ -1594,6 +1607,46 @@ impl LoadedModel {
         }
         self.ops()
             .matrix_col_dots_async(o_proj, vectors, &cols)
+            .await
+    }
+
+    /// Dots of `vectors [m, d_model]` with the write vectors of selected OV attention channels at
+    /// `layer` (individual columns of `o_proj` / `out_proj`), computed on the GPU: `[m, unit_ids.len()]`.
+    pub async fn ov_write_dots_async(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        unit_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        let (o_proj, width) = match self {
+            LoadedModel::Qwen3(m) => (
+                m.layer_attn_matrices(layer)?.3,
+                self.info().num_attention_heads * self.info().head_dim,
+            ),
+            LoadedModel::Decoder(m) => {
+                let blk = m.blocks.get(layer).ok_or_else(|| {
+                    MelatoninError::ShapeMismatch(format!(
+                        "layer {layer} out of range (num_layers={})",
+                        m.blocks.len()
+                    ))
+                })?;
+                match &blk.mixer {
+                    decoder::MixerLayer::SoftmaxAttn(a) => (&a.o_proj, a.n_heads * a.head_dim),
+                    decoder::MixerLayer::GatedDeltaNet(dn) => {
+                        (&dn.out_proj, dn.n_v_heads * dn.d_v)
+                    }
+                }
+            }
+        };
+        for &u in unit_ids {
+            if (u as usize) >= width {
+                return Err(MelatoninError::ShapeMismatch(format!(
+                    "ov unit {u} out of range (width={width})"
+                )));
+            }
+        }
+        self.ops()
+            .matrix_col_dots_async(o_proj, vectors, unit_ids)
             .await
     }
 
@@ -1663,10 +1716,106 @@ impl LoadedModel {
                 })?;
                 let a = match &blk.mixer {
                     decoder::MixerLayer::SoftmaxAttn(a) => a,
-                    decoder::MixerLayer::GatedDeltaNet(_) => {
-                        return Err(MelatoninError::Unsupported(format!(
-                            "layer {layer} is Gated DeltaNet, not softmax attention"
-                        )));
+                    decoder::MixerLayer::GatedDeltaNet(dn) => {
+                        let n_v = dn.n_v_heads;
+                        let n_k = dn.n_k_heads;
+                        let d_v = dn.d_v;
+                        let d_k = dn.d_k;
+                        let key_width = n_k * d_k;
+                        let groups = (n_v / n_k.max(1)).max(1);
+                        for &h in head_ids {
+                            if (h as usize) >= n_v {
+                                return Err(MelatoninError::ShapeMismatch(format!(
+                                    "head {h} out of range (n_v_heads={n_v})"
+                                )));
+                            }
+                        }
+                        let mut o_cols = Vec::with_capacity(head_ids.len() * d_v);
+                        let mut q_rows = Vec::with_capacity(head_ids.len() * d_k);
+                        let mut k_rows = Vec::with_capacity(head_ids.len() * d_k);
+                        let mut v_rows = Vec::with_capacity(head_ids.len() * d_v);
+                        let mut q_tap_idx = Vec::with_capacity(head_ids.len() * d_k);
+                        let mut k_tap_idx = Vec::with_capacity(head_ids.len() * d_k);
+                        let mut v_tap_idx = Vec::with_capacity(head_ids.len() * d_v);
+                        let fused = matches!(&dn.qkv, decoder::DeltaNetQkv::Fused(_));
+                        for &h in head_ids {
+                            let hu = h as usize;
+                            let kh = (hu / groups).min(n_k.saturating_sub(1));
+                            for c in 0..d_v {
+                                let vc = hu * d_v + c;
+                                o_cols.push(vc as u32);
+                                v_rows.push(if fused { (2 * key_width + vc) as u32 } else { vc as u32 });
+                                v_tap_idx.push(2 * key_width + vc);
+                            }
+                            for c in 0..d_k {
+                                let kc = kh * d_k + c;
+                                q_rows.push(kc as u32);
+                                k_rows.push(if fused { (key_width + kc) as u32 } else { kc as u32 });
+                                q_tap_idx.push(kc);
+                                k_tap_idx.push(key_width + kc);
+                            }
+                        }
+                        let o = ops.gather_matrix_cols_async(&dn.out_proj, &o_cols).await?;
+                        let (mut q, mut k, mut v) = match &dn.qkv {
+                            decoder::DeltaNetQkv::Fused(m) => {
+                                let q = ops.gather_matrix_rows_async(m, &q_rows).await?;
+                                let k = ops.gather_matrix_rows_async(m, &k_rows).await?;
+                                let v = ops.gather_matrix_rows_async(m, &v_rows).await?;
+                                (q, k, v)
+                            }
+                            decoder::DeltaNetQkv::Separate {
+                                q_proj,
+                                k_proj,
+                                v_proj,
+                            } => {
+                                let q = ops.gather_matrix_rows_async(q_proj, &q_rows).await?;
+                                let k = ops.gather_matrix_rows_async(k_proj, &k_rows).await?;
+                                let v = ops.gather_matrix_rows_async(v_proj, &v_rows).await?;
+                                (q, k, v)
+                            }
+                        };
+                        let conv_raw = dn.conv_weight.to_vec_f32_async(&ops.ctx).await?;
+                        let ks = dn.conv_kernel_size;
+                        let n_ch = conv_raw.len() / ks.max(1);
+                        let mut taps = vec![1.0f32; n_ch];
+                        for c in 0..n_ch {
+                            let mut s = 0.0f32;
+                            for j in 0..ks {
+                                s += conv_raw[c * ks + j];
+                            }
+                            taps[c] = s;
+                        }
+                        for (row_i, &ch) in q_tap_idx.iter().enumerate() {
+                            let t = taps.get(ch).copied().unwrap_or(1.0);
+                            let base = row_i * d_model;
+                            for x in &mut q[base..base + d_model] {
+                                *x *= t;
+                            }
+                        }
+                        for (row_i, &ch) in k_tap_idx.iter().enumerate() {
+                            let t = taps.get(ch).copied().unwrap_or(1.0);
+                            let base = row_i * d_model;
+                            for x in &mut k[base..base + d_model] {
+                                *x *= t;
+                            }
+                        }
+                        for (row_i, &ch) in v_tap_idx.iter().enumerate() {
+                            let t = taps.get(ch).copied().unwrap_or(1.0);
+                            let base = row_i * d_model;
+                            for x in &mut v[base..base + d_model] {
+                                *x *= t;
+                            }
+                        }
+                        return Ok(HeadWeights {
+                            head_dim: d_v,
+                            d_model,
+                            n_heads: n_v,
+                            n_kv_heads: n_k,
+                            q,
+                            k,
+                            v,
+                            o,
+                        });
                     }
                 };
                 let n_heads = a.n_heads;
@@ -1787,6 +1936,148 @@ impl LoadedModel {
                     q,
                     k,
                     v,
+                    o,
+                })
+            }
+        }
+    }
+
+    /// Read static value/gate/output weight vectors for selected OV attention neurons at a gated `layer`.
+    pub async fn ov_weights_async(&self, layer: usize, unit_ids: &[u32]) -> Result<OvWeights> {
+        let d_model = self.info().hidden_size;
+        let ops = self.ops();
+        let LoadedModel::Decoder(m) = self else {
+            return Err(MelatoninError::Unsupported(format!(
+                "layer {layer} is not gated: it has no OV neurons"
+            )));
+        };
+        let blk = m.blocks.get(layer).ok_or_else(|| {
+            MelatoninError::ShapeMismatch(format!(
+                "layer {layer} out of range (num_layers={})",
+                m.blocks.len()
+            ))
+        })?;
+        match &blk.mixer {
+            decoder::MixerLayer::GatedDeltaNet(dn) => {
+                let width = dn.n_v_heads * dn.d_v;
+                let key_width = dn.n_k_heads * dn.d_k;
+                for &u in unit_ids {
+                    if (u as usize) >= width {
+                        return Err(MelatoninError::ShapeMismatch(format!(
+                            "ov unit {u} out of range (width={width})"
+                        )));
+                    }
+                }
+                let o = ops.gather_matrix_cols_async(&dn.out_proj, unit_ids).await?;
+                let gate = ops.gather_matrix_rows_async(&dn.in_proj_z, unit_ids).await?;
+                let mut value = match &dn.qkv {
+                    decoder::DeltaNetQkv::Fused(mat) => {
+                        let v_rows: Vec<u32> =
+                            unit_ids.iter().map(|&u| (2 * key_width) as u32 + u).collect();
+                        ops.gather_matrix_rows_async(mat, &v_rows).await?
+                    }
+                    decoder::DeltaNetQkv::Separate { v_proj, .. } => {
+                        ops.gather_matrix_rows_async(v_proj, unit_ids).await?
+                    }
+                };
+                let conv_raw = dn.conv_weight.to_vec_f32_async(&ops.ctx).await?;
+                let ks = dn.conv_kernel_size;
+                let n_ch = conv_raw.len() / ks.max(1);
+                let mut taps = vec![1.0f32; n_ch];
+                for c in 0..n_ch {
+                    let mut s = 0.0f32;
+                    for j in 0..ks {
+                        s += conv_raw[c * ks + j];
+                    }
+                    taps[c] = s;
+                }
+                for (row_i, &u) in unit_ids.iter().enumerate() {
+                    let ch = 2 * key_width + u as usize;
+                    let t = taps.get(ch).copied().unwrap_or(1.0);
+                    let base = row_i * d_model;
+                    for x in &mut value[base..base + d_model] {
+                        *x *= t;
+                    }
+                }
+                Ok(OvWeights {
+                    head_dim: dn.d_v,
+                    d_model,
+                    n_heads: dn.n_v_heads,
+                    n_kv_heads: dn.n_k_heads,
+                    value,
+                    gate,
+                    o,
+                })
+            }
+            decoder::MixerLayer::SoftmaxAttn(a) => {
+                let hd = a.head_dim;
+                let n_heads = a.n_heads;
+                let n_kv = a.n_kv_heads;
+                let width = n_heads * hd;
+                let groups = (n_heads / n_kv.max(1)).max(1);
+                for &u in unit_ids {
+                    if (u as usize) >= width {
+                        return Err(MelatoninError::ShapeMismatch(format!(
+                            "ov unit {u} out of range (width={width})"
+                        )));
+                    }
+                }
+                let (q_proj_opt, q_has_gate, v_mat) = match &a.qkv {
+                    decoder::QkvProjection::Separate {
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        q_has_gate,
+                        k_eq_v,
+                        ..
+                    } => {
+                        let v_ref = if *k_eq_v {
+                            k_proj.as_ref()
+                        } else {
+                            v_proj.as_ref().or(k_proj.as_ref())
+                        };
+                        let v_mat = v_ref.ok_or_else(|| {
+                            MelatoninError::Unsupported(format!(
+                                "layer {layer} has no v_proj for OV weights"
+                            ))
+                        })?;
+                        (Some(q_proj), *q_has_gate, v_mat)
+                    }
+                    decoder::QkvProjection::Fused { .. } => {
+                        return Err(MelatoninError::Unsupported(format!(
+                            "layer {layer} is not gated: it has no OV neurons"
+                        )));
+                    }
+                };
+                if !q_has_gate && a.attn_gate.is_none() {
+                    return Err(MelatoninError::Unsupported(format!(
+                        "layer {layer} is not gated: it has no OV neurons"
+                    )));
+                }
+                let o = ops.gather_matrix_cols_async(&a.o_proj, unit_ids).await?;
+                let mut v_rows = Vec::with_capacity(unit_ids.len());
+                let mut g_rows = Vec::with_capacity(unit_ids.len());
+                for &u in unit_ids {
+                    let h = (u as usize) / hd;
+                    let c = (u as usize) % hd;
+                    let kv_h = h / groups;
+                    v_rows.push((kv_h * hd + c) as u32);
+                    g_rows.push((h * 2 * hd + hd + c) as u32);
+                }
+                let value = ops.gather_matrix_rows_async(v_mat, &v_rows).await?;
+                let gate = if let Some(ag) = &a.attn_gate {
+                    ops.gather_matrix_rows_async(ag, unit_ids).await?
+                } else {
+                    ops.gather_matrix_rows_async(q_proj_opt.unwrap(), &g_rows)
+                        .await?
+                };
+                Ok(OvWeights {
+                    head_dim: hd,
+                    d_model,
+                    n_heads,
+                    n_kv_heads: n_kv,
+                    value,
+                    gate,
                     o,
                 })
             }

@@ -632,6 +632,15 @@ pub struct WasmSession {
     gpu_cache: HashMap<String, Tensor>,
 }
 
+impl Drop for WasmSession {
+    fn drop(&mut self) {
+        self.inner.destroy_buffers();
+        for (_, t) in self.gpu_cache.drain() {
+            t.destroy_transient();
+        }
+    }
+}
+
 #[wasm_bindgen]
 impl WasmSession {
     pub fn pos(&self) -> usize {
@@ -730,6 +739,12 @@ fn decode_hook_program(
 #[wasm_bindgen]
 pub struct WasmPreparedHookProgram {
     inner: PreparedHookProgram,
+}
+
+impl Drop for WasmPreparedHookProgram {
+    fn drop(&mut self) {
+        self.inner.destroy_buffers();
+    }
 }
 
 #[wasm_bindgen]
@@ -1558,7 +1573,7 @@ impl WasmModel {
             .model
             .read_attn_rows_async(tokens, batch_size, None, layer, heads, positions)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         let obj = Object::new();
         let sh = Array::new();
         for d in shape {
@@ -1578,7 +1593,7 @@ impl WasmModel {
             .model
             .embed_rows_async(token_ids)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         Ok(Float32Array::from(data.as_slice()))
     }
 
@@ -1587,7 +1602,7 @@ impl WasmModel {
             .model
             .unembed_rows_async(token_ids)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         Ok(Float32Array::from(data.as_slice()))
     }
 
@@ -1623,6 +1638,20 @@ impl WasmModel {
         Ok(Float32Array::from(data.as_slice()))
     }
 
+    pub async fn ov_write_dots(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        unit_ids: &[u32],
+    ) -> Result<Float32Array, JsValue> {
+        let data = self
+            .model
+            .ov_write_dots_async(layer, vectors, unit_ids)
+            .await
+            .map_err(core_err)?;
+        Ok(Float32Array::from(data.as_slice()))
+    }
+
     /// Rows through resident lens matrices, one entry of `lens_matrices` per block of rows
     /// (`vectors [c, m, hidden_size]`; an identity entry passes its rows through): `x @ M`, or
     /// with `transpose` `x @ Mᵀ`, in one GPU submission → `[c, m, hidden_size]`.
@@ -1651,7 +1680,7 @@ impl WasmModel {
             .model
             .neuron_weights_async(layer, neuron_ids)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         let obj = Object::new();
         Reflect::set(
             &obj,
@@ -1684,7 +1713,7 @@ impl WasmModel {
             .model
             .head_weights_async(layer, head_ids)
             .await
-            .map_err(js_err)?;
+            .map_err(core_err)?;
         let obj = Object::new();
         Reflect::set(
             &obj,
@@ -1710,6 +1739,51 @@ impl WasmModel {
             &obj,
             &JsValue::from_str("v"),
             &Float32Array::from(w.v.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("o"),
+            &Float32Array::from(w.o.as_slice()),
+        )?;
+        Ok(obj.into())
+    }
+
+    pub async fn ov_weights(&self, layer: usize, unit_ids: &[u32]) -> Result<JsValue, JsValue> {
+        let w = self
+            .model
+            .ov_weights_async(layer, unit_ids)
+            .await
+            .map_err(core_err)?;
+        let obj = Object::new();
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("headDim"),
+            &JsValue::from_f64(w.head_dim as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("dModel"),
+            &JsValue::from_f64(w.d_model as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("nHeads"),
+            &JsValue::from_f64(w.n_heads as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("nKvHeads"),
+            &JsValue::from_f64(w.n_kv_heads as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("value"),
+            &Float32Array::from(w.value.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("gate"),
+            &Float32Array::from(w.gate.as_slice()),
         )?;
         Reflect::set(
             &obj,

@@ -467,4 +467,49 @@ impl Session {
         }
         total
     }
+
+    /// Extract every owned GPU tensor in this session so a caller can keep them alive through
+    /// `queue.submit()` and destroy them afterwards.
+    pub fn into_tensors(self) -> Vec<Tensor> {
+        let mut out = Vec::new();
+        for layer in self.layers {
+            match layer {
+                LayerCache::Kv(kv) => {
+                    out.push(kv.k);
+                    out.push(kv.v);
+                }
+                LayerCache::Recurrent(rc) => {
+                    out.push(rc.state);
+                    out.push(rc.conv_tail);
+                }
+                LayerCache::SharedKv { .. } | LayerCache::Empty => {}
+            }
+        }
+        for (_, t) in self.state_bank.slots {
+            out.push(t);
+        }
+        out
+    }
+
+    /// Explicitly destroy all GPU buffers owned by this session. Call only between forwards
+    /// (never while an unsubmitted command encoder references the session).
+    pub fn destroy_buffers(&mut self) {
+        for layer in self.layers.drain(..) {
+            match layer {
+                LayerCache::Kv(kv) => {
+                    kv.k.destroy_transient();
+                    kv.v.destroy_transient();
+                }
+                LayerCache::Recurrent(rc) => {
+                    rc.state.destroy_transient();
+                    rc.conv_tail.destroy_transient();
+                }
+                LayerCache::SharedKv { .. } | LayerCache::Empty => {}
+            }
+        }
+        for (_, t) in self.state_bank.slots.drain() {
+            t.destroy_transient();
+        }
+        self.state_bank.persistent.clear();
+    }
 }

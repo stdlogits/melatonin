@@ -25,7 +25,7 @@ pub use mlc::{
 };
 pub use model::{
     HeadWeights, LensMatrix, LoadedModel, MemoryStats, ModelInfo, NeuronWeights, NormKind,
-    NormWeights,
+    NormWeights, OvWeights,
 };
 pub use ops::Ops;
 pub use ops::hook_ops::{CustomWgslCall, CustomWgslOutput};

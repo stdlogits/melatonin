@@ -3898,3 +3898,62 @@ fn test_v053_lens_transport_both_orientations_blocks_and_passes() {
             .is_empty()
     );
 }
+
+#[test]
+fn test_v055_attn_pattern_query_position_slice() {
+    use melatonin_core::{HookProgram, LoadedModel, PhaseFilter, PositionSpec};
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let model = LoadedModel::load(ctx, &build_tiny_qwen3_source(64, 32, 64, 2)).unwrap();
+    let tokens = [3u32, 11, 27, 45, 9, 52];
+
+    // Full [1, H, T, T] read
+    let mut hp_all = HookProgram::new();
+    hp_all.read_full("blocks.0.attn.pattern");
+    hp_all.read_full("blocks.1.attn.pattern");
+    let out_all = model.forward_blocking(&tokens, 1, None, &hp_all).unwrap();
+    let full0 = &out_all.reads["blocks.0.attn.pattern"];
+    assert_eq!(full0.shape, vec![1, 2, 6, 6]);
+
+    // Single query position [1, H, 1, T] slice via Absolute([4]) and Last
+    let mut hp_slice = HookProgram::new();
+    hp_slice.read_full_tagged(
+        "blocks.0.attn.pattern",
+        "p4",
+        PositionSpec::Absolute(vec![4]),
+        PhaseFilter::Any,
+    );
+    hp_slice.read_full_tagged(
+        "blocks.1.attn.pattern",
+        "last",
+        PositionSpec::Last,
+        PhaseFilter::Any,
+    );
+    let out_slice = model.forward_blocking(&tokens, 1, None, &hp_slice).unwrap();
+    let p4 = &out_slice.reads["p4"];
+    assert_eq!(p4.shape, vec![1, 2, 1, 6]);
+    for h in 0..2 {
+        for k in 0..6 {
+            let want = full0.data[h * 36 + 4 * 6 + k];
+            let got = p4.data[h * 6 + k];
+            assert!((got - want).abs() < 1e-6, "h={h} k={k} got={got} want={want}");
+        }
+    }
+    let full1 = &out_all.reads["blocks.1.attn.pattern"];
+    let last = &out_slice.reads["last"];
+    assert_eq!(last.shape, vec![1, 2, 1, 6]);
+    for h in 0..2 {
+        for k in 0..6 {
+            let want = full1.data[h * 36 + 5 * 6 + k];
+            let got = last.data[h * 6 + k];
+            assert!((got - want).abs() < 1e-6, "l1 h={h} k={k} got={got} want={want}");
+        }
+    }
+
+    // OV write dots on softmax model match head_write_dots column-for-column
+    let vecs: Vec<f32> = (0..2 * 32).map(|i| (i as f32 * 0.07).sin()).collect();
+    let head_dots = model.head_write_dots_blocking(0, &vecs, &[0, 1]).unwrap();
+    let unit_ids: Vec<u32> = (0..32).collect();
+    let ov_dots = pollster::block_on(model.ov_write_dots_async(0, &vecs, &unit_ids)).unwrap();
+    assert_dots_close("ov_write_dots vs head_write_dots", &ov_dots, &head_dots.iter().map(|&x| x as f64).collect::<Vec<_>>(), 1e-6);
+}
