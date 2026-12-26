@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +49,8 @@ pub struct BufferPool {
     /// Evicted buffers held until after the enclosing `queue.submit()` so we never destroy a
     /// buffer referenced by an unsubmitted command encoder.
     evicted: Mutex<Vec<wgpu::Buffer>>,
+    /// The attention-pattern sizes still pooled, oldest first.
+    pattern_sizes: Mutex<VecDeque<u64>>,
     allocated_bytes: AtomicU64,
     in_use_bytes: AtomicU64,
     peak_allocated_bytes: AtomicU64,
@@ -57,12 +59,18 @@ pub struct BufferPool {
 
 const MAX_POOLED_PER_SIZE: usize = 32;
 
+pub(crate) const PATTERN_LABEL: &str = "attn-pattern";
+/// An attention pattern's size grows with the sequence, so decoding asks for a new one at every
+/// token. Only this many of the latest sizes stay pooled.
+const MAX_PATTERN_SIZES: usize = 8;
+
 impl BufferPool {
     pub fn new(ctx: Arc<GpuContext>) -> Arc<Self> {
         Arc::new(Self {
             ctx,
             free: Mutex::new(HashMap::new()),
             evicted: Mutex::new(Vec::new()),
+            pattern_sizes: Mutex::new(VecDeque::new()),
             allocated_bytes: AtomicU64::new(0),
             in_use_bytes: AtomicU64::new(0),
             peak_allocated_bytes: AtomicU64::new(0),
@@ -72,6 +80,9 @@ impl BufferPool {
 
     pub fn acquire(self: &Arc<Self>, label: &str, size_bytes: u64) -> Arc<PooledBuffer> {
         let size = size_bytes.max(4);
+        if label == PATTERN_LABEL {
+            self.note_pattern_size(size);
+        }
         let reused = {
             let mut map = self.free.lock().unwrap();
             map.get_mut(&size).and_then(|v| v.pop())
@@ -92,6 +103,22 @@ impl BufferPool {
             size,
             pool: Some(Arc::clone(self)),
         })
+    }
+
+    fn note_pattern_size(&self, size: u64) {
+        let mut sizes = self.pattern_sizes.lock().unwrap();
+        if sizes.contains(&size) {
+            return;
+        }
+        sizes.push_back(size);
+        if sizes.len() <= MAX_PATTERN_SIZES {
+            return;
+        }
+        let Some(old) = sizes.pop_front() else { return };
+        let bucket = self.free.lock().unwrap().remove(&old).unwrap_or_default();
+        self.allocated_bytes
+            .fetch_sub(old * bucket.len() as u64, Ordering::Relaxed);
+        self.evicted.lock().unwrap().extend(bucket);
     }
 
     fn release(&self, size: u64, buf: wgpu::Buffer) {

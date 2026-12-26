@@ -4048,3 +4048,15 @@ fn flushing_evicted_buffers_keeps_an_unsubmitted_encoder_valid() {
     let got = ctx.read_staging_f32_blocking(&staging, 4).unwrap();
     assert_eq!(got, data);
 }
+
+#[test]
+fn pool_keeps_a_bounded_number_of_attention_pattern_sizes() {
+    let ctx = GpuContext::new_blocking().expect("gpu init");
+    let ops = Ops::new(ctx);
+    for len in 1..=100usize {
+        ops.alloc_tensor("attn-pattern", vec![len * 1024], DType::F32);
+    }
+    let latest: u64 = (93..=100u64).map(|len| len * 4096).sum();
+    assert_eq!(ops.pool.allocated_bytes(), latest);
+    ops.pool.flush_evicted();
+}

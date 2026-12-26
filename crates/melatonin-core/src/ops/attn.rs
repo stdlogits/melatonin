@@ -6,7 +6,7 @@ use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders::{ATTN_SCORES_SOFTMAX_WGSL, ATTN_WEIGHTED_V_WGSL, KV_UPDATE_WGSL};
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
-use crate::tensor::{DType, Tensor};
+use crate::tensor::{DType, PATTERN_LABEL, Tensor};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -165,7 +165,7 @@ impl Ops {
         }
         let (batch, seq_q, n_heads, head_dim) = (s[0], s[1], s[2], s[3]);
         let pattern = self.alloc_tensor(
-            "attn-pattern",
+            PATTERN_LABEL,
             vec![batch, n_heads, seq_q, total_kv],
             DType::F32,
         );
