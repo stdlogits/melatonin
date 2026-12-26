@@ -139,6 +139,7 @@ Moreover, when a sparse MoE `blocks.{L}.mlp.act` site has **only** active read/c
 #### Reads
 
 - **`ReadFull`**: copies the full site (or selected positions) into a host-mappable staging buffer (`COPY_DST | MAP_READ`).
+- **Positioned pattern reads:** a `ReadFull` of `attn.pattern` at chosen positions copies only those query rows, `[B, H, n_pos, T_total]`.
 - **`ReadUnits { indices: Vec<u32>, unit_width: u32 }`**: runs a GPU gather kernel extracting only the requested units (with `unit_width = 1` for neurons/attention-neurons/query-neurons, or `unit_width = head_dim` for heads) at the selected positions into a compact staging buffer before readback.
 - **`CacheToGpu { slot: String }`**: copies the site (or selected positions) into a GPU-resident `ActivationCache` buffer for later `Patch` interventions without a host round trip.
 
@@ -380,6 +381,8 @@ Using the same `blocks.{L}.attn.*` prefix means `attn.z` is always the input to 
 | `blocks.{L}.attn.proj` | `[B, T, d_model]` | Output of `o_proj` before `post_attention_layernorm` (Olmicro). |
 | `blocks.{L}.attn.out` | `[B, T, d_model]` | Mixer contribution added to the residual stream. |
 
+In the static weight reads of a DeltaNet layer (`head_weights`, `ov_weights`), a `v` / `value` row is the projection row scaled by the sum of its conv taps: a read direction before the SiLU, so its dot with the mixer input is not `attn.v`.
+
 **Query-neuron ablation semantics (Gated DeltaNet):**
 A query neuron `n = h * d_k + c` owns row `c` of the recurrent state matrix `S_t` across key head `h`'s value heads. Its two sides correspond to two distinct causal interventions:
 - **Key-side ablation (`blocks.{L}.attn.k` or `blocks.{L}.attn.query_key`):** Zeroing (or editing) channel `n` on `attn.k` directly edits `k̂_{t,c}`; writing to `attn.query_key` propagates back to `k̂_{t,c} = query_key'_{t,c} / max(β̄_t, 1e-30)` before the delta-rule update. Zeroing prevents slot `c` from writing `k̂_{t,c} u_t` into `S_t` and removes it from the prediction `k̂_t^T S_{t-1}` (while preserving existing decayed state from earlier tokens).
@@ -473,6 +476,8 @@ Used by: `qwen3_moe`, `qwen3_5_moe`, `gemma4` (when `enable_moe_block = true`).
    - **Attention rows (`attn_rows`) & static weight reads (`embed_rows`, `unembed_rows`, `neuron_weights`, `head_weights`):** Gather directly from resident GPU weight matrices (F32 & packed F16, including GQA, Qwen3.5 gated `q_proj`, fused GPT-2/Pythia QKV, Gemma 4 KV sharing, and MoE routed + shared experts) so static reads match forward arithmetic bit-for-bit.
    - **Neuron write dots (`neuron_write_dots`):** `vectors [m, d] · down_proj[:, ids]` on the GPU for selected neurons (dense, ungated, and MoE routed + shared), without reading the weight back: one dispatch per weight shard reads each column segment through the same dequantization as the gathers (f32, packed f16, `q4f32_1`), with 8 row slices per column summed in workgroup memory. A full layer's contributions cost one `[m, n]` readback instead of a `[n, d]` gather.
    - **Head write dots (`head_write_dots`):** the same column dots over each selected head's `head_dim` columns of `o_proj` (`vectors [m, d] · o_proj[:, h·hd..(h+1)·hd]`), so a head's contribution `(g ⊙ γ)ᵀ W_O z_h` needs no `q`/`k`/`v`/`o` readback.
+   - **Head write Grams (`head_write_grams`):** `[n_heads, head_dim, head_dim]`, each head's `o_proj` / `out_proj` write columns dotted with each other on the GPU, optionally mean-centred and scaled by `gamma [d]` first, so no weight is read back.
+   - **OV reads (`ov_weights` / `ovWeights`):** the value row, gate row and write column of chosen OV attention neurons at a gated layer; a layer without a gate is refused. On a DeltaNet layer the value row is folded with the summed conv taps.
    - **Lens transport (`lens_transport`):** rows `[c, m, d]` through `c` resident lens matrices in one submission and one readback (a pass per storage binding's worth of rows): `x @ Mᵀ` through the linear kernels (GEMV for up to 4 rows, tiled GEMM above), `x @ M` through the column-dot kernel reading `M` by columns, so neither orientation copies or transposes a matrix. A `LensMatrix`'s last holder destroys its planes on drop, so a freed lens leaves the GPU at once in the browser too.
    - **GPU sampling (`sample_next`):** Temperature (`<= 0` greedy argmax), top-k, top-p nucleus filtering, deterministic murmur3-seeded draw, exact full-vocab `entropy` and `logprob`, plus top-k alternatives and simultaneous hook reads.
    - **Prepared hook programs (`PreparedHookProgram`):** Pre-uploads all static hook payloads and pre-compiles custom WGSL shaders once; decode steps execute with zero payload allocations/uploads.

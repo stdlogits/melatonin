@@ -614,10 +614,6 @@ impl PreparedHookProgram {
         for (_, t) in self.buffers.drain() {
             t.destroy_transient();
         }
-        let dummy = self.pos_zero.clone();
-        drop(dummy);
-        // `pos_zero` will be destroyed only if no other clone holds it when `self` drops via
-        // explicit call; clone-guarded destroy on `self.pos_zero` is safe when strong_count == 1.
     }
 
     pub fn get_buf(&self, site: &str, action_idx: usize, sub_id: u8) -> Option<&Tensor> {
