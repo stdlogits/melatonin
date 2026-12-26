@@ -1831,8 +1831,8 @@ impl PyModel {
             .head_weights_blocking(layer, &head_ids)
             .map_err(to_py_err)?;
         let dict = PyDict::new(py);
-        dict.set_item("q", vec_to_numpy(py, &[n, w.head_dim, w.d_model], w.q)?)?;
-        dict.set_item("k", vec_to_numpy(py, &[n, w.head_dim, w.d_model], w.k)?)?;
+        dict.set_item("q", vec_to_numpy(py, &[n, w.key_dim, w.d_model], w.q)?)?;
+        dict.set_item("k", vec_to_numpy(py, &[n, w.key_dim, w.d_model], w.k)?)?;
         dict.set_item("v", vec_to_numpy(py, &[n, w.head_dim, w.d_model], w.v)?)?;
         dict.set_item("o", vec_to_numpy(py, &[n, w.head_dim, w.d_model], w.o)?)?;
         Ok(dict)
