@@ -216,6 +216,7 @@ export interface NeuronWeights {
 }
 export interface HeadWeights {
     headDim: number;
+    keyDim?: number;
     dModel: number;
     q: Float32Array;
     k: Float32Array;
@@ -650,6 +651,14 @@ export declare class MelatoninModel {
     headWriteDots(layer: number, vectors: Float32Array | number[], headIds: number[] | Uint32Array): Promise<Float32Array>;
     ovWeights(layer: number, unitIds: number[] | Uint32Array): Promise<OvWeights>;
     ovWriteDots(layer: number, vectors: Float32Array | number[], unitIds: number[] | Uint32Array): Promise<Float32Array>;
+    /**
+     * Compute every head's write Gram matrix `[n_heads, head_dim, head_dim]` at `layer` directly on
+     * GPU from `o_proj` / `out_proj` without reading any weights back to CPU.
+     */
+    headWriteGrams(layer: number, opts?: {
+        gamma?: Float32Array | number[] | null;
+        centred?: boolean;
+    }): Promise<Float32Array>;
     /**
      * Rows through resident lens matrices in one GPU submission and one readback: `vectors` is
      * `[c, m, hidden_size]` with one entry of `lensMatrices` per block of `m` rows, and block `b`'s

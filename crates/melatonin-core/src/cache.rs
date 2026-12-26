@@ -207,7 +207,17 @@ impl StateBank {
     /// Drop ad-hoc (non-declared) slots and zero all declared (persistent) slots in place
     /// without reallocating their GPU buffers.
     pub fn reset_declared(&mut self, ctx: &GpuContext) {
-        self.slots.retain(|k, _| self.persistent.contains(k));
+        let dropped: Vec<String> = self
+            .slots
+            .keys()
+            .filter(|k| !self.persistent.contains(*k))
+            .cloned()
+            .collect();
+        for key in dropped {
+            if let Some(t) = self.slots.remove(&key) {
+                t.destroy_transient();
+            }
+        }
         for tensor in self.slots.values() {
             let byte_len = tensor.byte_size() as usize;
             if byte_len > 0 {
@@ -294,9 +304,11 @@ impl StateBank {
         self.slots.is_empty()
     }
 
-    /// Drop every state slot (both ad-hoc and declared/persistent).
+    /// Drop every state slot (both ad-hoc and declared/persistent), destroying transient GPU buffers.
     pub fn clear(&mut self) {
-        self.slots.clear();
+        for (_, t) in self.slots.drain() {
+            t.destroy_transient();
+        }
         self.persistent.clear();
     }
 }

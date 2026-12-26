@@ -3155,14 +3155,14 @@ fn test_v05_multi_layer_lens_read_and_fused_aggregate() {
     }
     let chunk0_rows = 3072usize;
     let chunk1_rows = v - chunk0_rows;
-    let buf0 = std::sync::Arc::new(ctx.create_storage_buffer_init(
+    let buf0 = std::sync::Arc::new(melatonin_core::device::OwnedBuffer::new(ctx.create_storage_buffer_init(
         "lm-chunk0",
         bytemuck::cast_slice(&w_data[..chunk0_rows * d]),
-    ));
-    let buf1 = std::sync::Arc::new(ctx.create_storage_buffer_init(
+    )));
+    let buf1 = std::sync::Arc::new(melatonin_core::device::OwnedBuffer::new(ctx.create_storage_buffer_init(
         "lm-chunk1",
         bytemuck::cast_slice(&w_data[chunk0_rows * d..]),
-    ));
+    )));
     let lm_head = Matrix {
         rows: v,
         cols: d,
@@ -3950,10 +3950,59 @@ fn test_v055_attn_pattern_query_position_slice() {
         }
     }
 
-    // OV write dots on softmax model match head_write_dots column-for-column
+    // Ungated Qwen3 properly rejects ov_write_dots_async (channels within a head are rotationally invariant)
     let vecs: Vec<f32> = (0..2 * 32).map(|i| (i as f32 * 0.07).sin()).collect();
-    let head_dots = model.head_write_dots_blocking(0, &vecs, &[0, 1]).unwrap();
     let unit_ids: Vec<u32> = (0..32).collect();
-    let ov_dots = pollster::block_on(model.ov_write_dots_async(0, &vecs, &unit_ids)).unwrap();
-    assert_dots_close("ov_write_dots vs head_write_dots", &ov_dots, &head_dots.iter().map(|&x| x as f64).collect::<Vec<_>>(), 1e-6);
+    let ov_err = pollster::block_on(model.ov_write_dots_async(0, &vecs, &unit_ids));
+    assert!(
+        matches!(ov_err, Err(melatonin_core::MelatoninError::Unsupported(_))),
+        "expected Unsupported for ov_write_dots on ungated Qwen3, got {ov_err:?}"
+    );
+
+    // GPU head_write_grams_async matches exact CPU O_h @ O_h^T (plain, centred, and with gamma)
+    let hw = pollster::block_on(model.head_weights_async(0, &[0, 1])).unwrap();
+    assert_eq!(hw.key_dim, hw.head_dim);
+    let hd = hw.head_dim;
+    let d = hw.d_model;
+    let gamma: Vec<f32> = (0..d).map(|k| 0.5 + (k as f32 * 0.13).cos() * 0.3).collect();
+    for (use_gamma, centred) in [(false, false), (false, true), (true, false), (true, true)] {
+        let g_slice = if use_gamma { Some(gamma.as_slice()) } else { None };
+        let gpu_grams = pollster::block_on(model.head_write_grams_async(0, g_slice, centred)).unwrap();
+        assert_eq!(gpu_grams.len(), 2 * hd * hd);
+        let mut cpu_grams = vec![0.0f64; 2 * hd * hd];
+        for h in 0..2 {
+            let mut rows = vec![0.0f64; hd * d];
+            for i in 0..hd {
+                let mut mean = 0.0f64;
+                if centred {
+                    for k in 0..d {
+                        mean += hw.o[(h * hd + i) * d + k] as f64;
+                    }
+                    mean /= d as f64;
+                }
+                for k in 0..d {
+                    let mut v = hw.o[(h * hd + i) * d + k] as f64 - mean;
+                    if use_gamma {
+                        v *= gamma[k] as f64;
+                    }
+                    rows[i * d + k] = v;
+                }
+            }
+            for i in 0..hd {
+                for j in 0..hd {
+                    let mut dot = 0.0f64;
+                    for k in 0..d {
+                        dot += rows[i * d + k] * rows[j * d + k];
+                    }
+                    cpu_grams[(h * hd + i) * hd + j] = dot;
+                }
+            }
+        }
+        assert_dots_close(
+            &format!("head_write_grams gamma={use_gamma} centred={centred}"),
+            &gpu_grams,
+            &cpu_grams,
+            1e-5,
+        );
+    }
 }

@@ -653,14 +653,18 @@ impl WasmSession {
 
     pub fn reset(&mut self) {
         self.inner.reset(&self.ctx);
-        self.gpu_cache.clear();
+        for (_, t) in self.gpu_cache.drain() {
+            t.destroy_transient();
+        }
     }
 
     pub fn truncate(&mut self, new_len: usize) -> Result<(), JsValue> {
         let old_pos = self.inner.pos;
         self.inner.truncate(&self.ctx, new_len).map_err(js_err)?;
         if new_len < old_pos {
-            self.gpu_cache.clear();
+            for (_, t) in self.gpu_cache.drain() {
+                t.destroy_transient();
+            }
         }
         Ok(())
     }
@@ -1652,6 +1656,20 @@ impl WasmModel {
         Ok(Float32Array::from(data.as_slice()))
     }
 
+    pub async fn head_write_grams(
+        &self,
+        layer: usize,
+        gamma: Option<Vec<f32>>,
+        centred: bool,
+    ) -> Result<Float32Array, JsValue> {
+        let data = self
+            .model
+            .head_write_grams_async(layer, gamma.as_deref(), centred)
+            .await
+            .map_err(core_err)?;
+        Ok(Float32Array::from(data.as_slice()))
+    }
+
     /// Rows through resident lens matrices, one entry of `lens_matrices` per block of rows
     /// (`vectors [c, m, hidden_size]`; an identity entry passes its rows through): `x @ M`, or
     /// with `transpose` `x @ Mᵀ`, in one GPU submission → `[c, m, hidden_size]`.
@@ -1719,6 +1737,11 @@ impl WasmModel {
             &obj,
             &JsValue::from_str("headDim"),
             &JsValue::from_f64(w.head_dim as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("keyDim"),
+            &JsValue::from_f64(w.key_dim as f64),
         )?;
         Reflect::set(
             &obj,

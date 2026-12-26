@@ -504,7 +504,9 @@ impl<'a> HookRunner<'a> {
             return Ok(prep.pos_zero.clone());
         }
         self.payload_uploads += 1;
-        Tensor::from_u32_slice(&self.ops.ctx, "hook-pos", vec![pos.len()], pos)
+        let t = Tensor::from_u32_slice(&self.ops.ctx, "hook-pos", vec![pos.len()], pos)?;
+        self.deferred_destroy.push(t.clone());
+        Ok(t)
     }
 
     fn get_or_upload_f32(
@@ -523,7 +525,9 @@ impl<'a> HookRunner<'a> {
             return Ok(t.clone());
         }
         self.payload_uploads += 1;
-        Tensor::from_f32_slice(&self.ops.ctx, label, shape, data)
+        let t = Tensor::from_f32_slice(&self.ops.ctx, label, shape, data)?;
+        self.deferred_destroy.push(t.clone());
+        Ok(t)
     }
 
     fn get_or_upload_u32(
@@ -542,7 +546,26 @@ impl<'a> HookRunner<'a> {
             return Ok(t.clone());
         }
         self.payload_uploads += 1;
-        Tensor::from_u32_slice(&self.ops.ctx, label, shape, data)
+        let t = Tensor::from_u32_slice(&self.ops.ctx, label, shape, data)?;
+        self.deferred_destroy.push(t.clone());
+        Ok(t)
+    }
+
+    /// Fast-path layer hook visit: avoids allocating `format!("blocks.{layer}.{suffix}")` when no hooks exist.
+    #[inline]
+    pub fn visit_layer(
+        &mut self,
+        layer: usize,
+        suffix: &str,
+        tensor: &Tensor,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+    ) -> Result<()> {
+        if self.program.is_empty() {
+            return Ok(());
+        }
+        let site = format!("blocks.{layer}.{suffix}");
+        self.visit(&site, tensor, encoder, uniforms)
     }
 
     fn action_is_enabled(&self, sa: &SiteAction) -> bool {
@@ -2488,6 +2511,9 @@ impl Ops {
         runner.visit("standalone", &tensor, &mut encoder, &mut uniforms)?;
         uniforms.upload();
         self.ctx.queue.submit([encoder.finish()]);
+        for t in runner.deferred_destroy.drain(..) {
+            t.destroy_transient();
+        }
 
         let data = tensor.to_vec_f32_async(&self.ctx).await?;
         tensor.destroy_transient();
@@ -2497,6 +2523,7 @@ impl Ops {
         } else {
             None
         };
+        state_bank.clear();
         Ok(CustomWgslOutput {
             data,
             shape: out_shape,

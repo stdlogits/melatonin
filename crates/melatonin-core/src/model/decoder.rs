@@ -568,11 +568,11 @@ impl DecoderModel {
             local_runner.visit("embed", &x, encoder, uniforms)?;
 
             for (l, blk) in self.blocks.iter().enumerate() {
-                local_runner.visit(&format!("blocks.{l}.resid_pre"), &x, encoder, uniforms)?;
+                local_runner.visit_layer(l, "resid_pre", &x, encoder, uniforms)?;
 
                 let mixer_in = if let Some(n1) = &blk.n1 {
                     let h = n1.apply(&self.ops, encoder, uniforms, &x)?;
-                    local_runner.visit(&format!("blocks.{l}.ln1.out"), &h, encoder, uniforms)?;
+                    local_runner.visit_layer(l, "ln1.out", &h, encoder, uniforms)?;
                     h
                 } else {
                     x.clone()
@@ -607,16 +607,14 @@ impl DecoderModel {
                 drop(mixer_in);
 
                 if let Some(post1) = &blk.post1 {
-                    local_runner.visit(
-                        &format!("blocks.{l}.attn.proj"),
+                    local_runner.visit_layer(l, "attn.proj",
                         &attn_out,
                         encoder,
                         uniforms,
                     )?;
                     attn_out = post1.apply(&self.ops, encoder, uniforms, &attn_out)?;
                 }
-                local_runner.visit(
-                    &format!("blocks.{l}.attn.out"),
+                local_runner.visit_layer(l, "attn.out",
                     &attn_out,
                     encoder,
                     uniforms,
@@ -626,8 +624,7 @@ impl DecoderModel {
                     // GPT-NeoX parallel residual: MLP reads `resid_pre` (`x`) via `n2`
                     let h = if let Some(n2) = &blk.n2 {
                         let ln2 = n2.apply(&self.ops, encoder, uniforms, &x)?;
-                        local_runner.visit(
-                            &format!("blocks.{l}.ln2.out"),
+                        local_runner.visit_layer(l, "ln2.out",
                             &ln2,
                             encoder,
                             uniforms,
@@ -640,16 +637,14 @@ impl DecoderModel {
                     (sum_attn, h)
                 } else {
                     let resid_mid = self.ops.add(encoder, uniforms, &x, &attn_out)?;
-                    local_runner.visit(
-                        &format!("blocks.{l}.resid_mid"),
+                    local_runner.visit_layer(l, "resid_mid",
                         &resid_mid,
                         encoder,
                         uniforms,
                     )?;
                     let h = if let Some(n2) = &blk.n2 {
                         let ln2 = n2.apply(&self.ops, encoder, uniforms, &resid_mid)?;
-                        local_runner.visit(
-                            &format!("blocks.{l}.ln2.out"),
+                        local_runner.visit_layer(l, "ln2.out",
                             &ln2,
                             encoder,
                             uniforms,
@@ -676,15 +671,14 @@ impl DecoderModel {
                 drop(mlp_in);
 
                 if let Some(post2) = &blk.post2 {
-                    local_runner.visit(
-                        &format!("blocks.{l}.mlp.proj"),
+                    local_runner.visit_layer(l, "mlp.proj",
                         &mlp_out,
                         encoder,
                         uniforms,
                     )?;
                     mlp_out = post2.apply(&self.ops, encoder, uniforms, &mlp_out)?;
                 }
-                local_runner.visit(&format!("blocks.{l}.mlp.out"), &mlp_out, encoder, uniforms)?;
+                local_runner.visit_layer(l, "mlp.out", &mlp_out, encoder, uniforms)?;
 
                 x = self.ops.add(encoder, uniforms, &mlp_base_resid, &mlp_out)?;
                 drop(mlp_base_resid);
@@ -710,8 +704,7 @@ impl DecoderModel {
                     let p_out = l_ple
                         .post_norm
                         .apply(&self.ops, encoder, uniforms, &p_proj)?;
-                    local_runner.visit(
-                        &format!("blocks.{l}.ple.out"),
+                    local_runner.visit_layer(l, "ple.out",
                         &p_out,
                         encoder,
                         uniforms,
@@ -723,7 +716,7 @@ impl DecoderModel {
                     x = self.ops.scale(encoder, uniforms, &x, ls)?;
                 }
 
-                local_runner.visit(&format!("blocks.{l}.resid_post"), &x, encoder, uniforms)?;
+                local_runner.visit_layer(l, "resid_post", &x, encoder, uniforms)?;
             }
 
             let logits_hooked = local_runner.has_site("logits");
@@ -1002,7 +995,7 @@ impl DecoderModel {
         } else {
             q_raw
         };
-        runner.visit(&format!("blocks.{l}.attn.q"), &q, encoder, uniforms)?;
+        runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
 
         let k_opt = if let Some(kr) = k_raw_opt {
             let k = if let Some((kn, full_width)) = &a.k_norm {
@@ -1016,7 +1009,7 @@ impl DecoderModel {
             } else {
                 kr
             };
-            runner.visit(&format!("blocks.{l}.attn.k"), &k, encoder, uniforms)?;
+            runner.visit_layer(l, "attn.k", &k, encoder, uniforms)?;
             Some(k)
         } else {
             None
@@ -1028,7 +1021,7 @@ impl DecoderModel {
             } else {
                 vr
             };
-            runner.visit(&format!("blocks.{l}.attn.v"), &v, encoder, uniforms)?;
+            runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
             Some(v)
         } else {
             None
@@ -1044,7 +1037,7 @@ impl DecoderModel {
                 pos_offset,
                 rc.attn_scaling,
             )?;
-            runner.visit(&format!("blocks.{l}.attn.q_rot"), &q_rot, encoder, uniforms)?;
+            runner.visit_layer(l, "attn.q_rot", &q_rot, encoder, uniforms)?;
             let k_rot_opt = if let Some(k) = &k_opt {
                 let kr = self.ops.rope(
                     encoder,
@@ -1055,7 +1048,7 @@ impl DecoderModel {
                     pos_offset,
                     rc.attn_scaling,
                 )?;
-                runner.visit(&format!("blocks.{l}.attn.k_rot"), &kr, encoder, uniforms)?;
+                runner.visit_layer(l, "attn.k_rot", &kr, encoder, uniforms)?;
                 Some(kr)
             } else {
                 None
@@ -1078,8 +1071,7 @@ impl DecoderModel {
         let pattern = self.ops.attn_scores_softmax(
             encoder, uniforms, &q_attn, kv, total_kv, pos_offset, a.scale, a.softcap,
         )?;
-        runner.visit(
-            &format!("blocks.{l}.attn.pattern"),
+        runner.visit_layer(l, "attn.pattern",
             &pattern,
             encoder,
             uniforms,
@@ -1091,9 +1083,8 @@ impl DecoderModel {
             .reshape(vec![batch, seq_len, a.n_heads * a.head_dim])?;
 
         if let Some(gate) = gate_opt {
-            runner.visit(&format!("blocks.{l}.attn.gate"), &gate, encoder, uniforms)?;
-            runner.visit(
-                &format!("blocks.{l}.attn.z_pre_gate"),
+            runner.visit_layer(l, "attn.gate", &gate, encoder, uniforms)?;
+            runner.visit_layer(l, "attn.z_pre_gate",
                 &z,
                 encoder,
                 uniforms,
@@ -1101,7 +1092,7 @@ impl DecoderModel {
             z = self.ops.sigmoid_mul(encoder, uniforms, &z, &gate)?;
         }
 
-        runner.visit(&format!("blocks.{l}.attn.z"), &z, encoder, uniforms)?;
+        runner.visit_layer(l, "attn.z", &z, encoder, uniforms)?;
         self.ops
             .linear(encoder, uniforms, &z, &a.o_proj, a.o_bias.as_ref())
     }
@@ -1143,8 +1134,7 @@ impl DecoderModel {
         let conv_out =
             self.ops
                 .causal_conv1d(encoder, uniforms, &mixed_qkv, &dn.conv_weight, rc)?;
-        runner.visit(
-            &format!("blocks.{l}.attn.conv_out"),
+        runner.visit_layer(l, "attn.conv_out",
             &conv_out,
             encoder,
             uniforms,
@@ -1162,9 +1152,9 @@ impl DecoderModel {
             .ops
             .l2_norm(encoder, uniforms, &q_4d, 1e-6, (dn.d_k as f32).powf(-0.5))?;
         let k = self.ops.l2_norm(encoder, uniforms, &k_4d, 1e-6, 1.0)?;
-        runner.visit(&format!("blocks.{l}.attn.q"), &q, encoder, uniforms)?;
-        runner.visit(&format!("blocks.{l}.attn.k"), &k, encoder, uniforms)?;
-        runner.visit(&format!("blocks.{l}.attn.v"), &v, encoder, uniforms)?;
+        runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
+        runner.visit_layer(l, "attn.k", &k, encoder, uniforms)?;
+        runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
 
         let a_raw = self.ops.linear(encoder, uniforms, x, &dn.in_proj_a, None)?;
         let b_raw = self.ops.linear(encoder, uniforms, x, &dn.in_proj_b, None)?;
@@ -1177,11 +1167,11 @@ impl DecoderModel {
             &dn.dt_bias,
             dn.beta_scale,
         )?;
-        runner.visit(&format!("blocks.{l}.attn.beta"), &beta, encoder, uniforms)?;
-        runner.visit(&format!("blocks.{l}.attn.decay"), &decay, encoder, uniforms)?;
+        runner.visit_layer(l, "attn.beta", &beta, encoder, uniforms)?;
+        runner.visit_layer(l, "attn.decay", &decay, encoder, uniforms)?;
 
         let gate = self.ops.linear(encoder, uniforms, x, &dn.in_proj_z, None)?;
-        runner.visit(&format!("blocks.{l}.attn.gate"), &gate, encoder, uniforms)?;
+        runner.visit_layer(l, "attn.gate", &gate, encoder, uniforms)?;
 
         // Query neuron key side: beta_bar * k_hat (only compute when hooked; writeback if written)
         let qk_site = format!("blocks.{l}.attn.query_key");
@@ -1208,7 +1198,7 @@ impl DecoderModel {
         let (o, query_read_opt) = self
             .ops
             .deltanet_rule(encoder, uniforms, &q, &k, &v, &beta, &decay, rc, qr_params)?;
-        runner.visit(&format!("blocks.{l}.attn.o"), &o, encoder, uniforms)?;
+        runner.visit_layer(l, "attn.o", &o, encoder, uniforms)?;
         if let Some(qr) = query_read_opt {
             runner.visit(&qr_site, &qr, encoder, uniforms)?;
         }
@@ -1225,7 +1215,7 @@ impl DecoderModel {
                 dn.o_norm_eps,
             )?
             .reshape(vec![batch, seq_len, val_dim])?;
-        runner.visit(&format!("blocks.{l}.attn.z"), &z, encoder, uniforms)?;
+        runner.visit_layer(l, "attn.z", &z, encoder, uniforms)?;
 
         self.ops.linear(encoder, uniforms, &z, &dn.out_proj, None)
     }
@@ -1251,14 +1241,14 @@ impl DecoderModel {
                 ..
             } => {
                 let gate = self.ops.linear(encoder, uniforms, x, gate_proj, None)?;
-                runner.visit(&format!("blocks.{l}.mlp.gate"), &gate, encoder, uniforms)?;
+                runner.visit_layer(l, "mlp.gate", &gate, encoder, uniforms)?;
                 let up = self.ops.linear(encoder, uniforms, x, up_proj, None)?;
-                runner.visit(&format!("blocks.{l}.mlp.up"), &up, encoder, uniforms)?;
+                runner.visit_layer(l, "mlp.up", &up, encoder, uniforms)?;
                 let h = match act {
                     GatedAct::Silu => self.ops.silu_mul(encoder, uniforms, &gate, &up)?,
                     GatedAct::GeluTanh => self.ops.gelu_mul(encoder, uniforms, &gate, &up, 1)?,
                 };
-                runner.visit(&format!("blocks.{l}.mlp.act"), &h, encoder, uniforms)?;
+                runner.visit_layer(l, "mlp.act", &h, encoder, uniforms)?;
                 self.ops.linear(encoder, uniforms, &h, down_proj, None)
             }
             MlpLayer::DenseUngated {
@@ -1272,13 +1262,13 @@ impl DecoderModel {
                 let pre = self
                     .ops
                     .linear(encoder, uniforms, x, fc_proj, fc_bias.as_ref())?;
-                runner.visit(&format!("blocks.{l}.mlp.pre"), &pre, encoder, uniforms)?;
+                runner.visit_layer(l, "mlp.pre", &pre, encoder, uniforms)?;
                 let mode = match act {
                     UngatedAct::GeluErf => 1,
                     UngatedAct::GeluTanh => 2,
                 };
                 let h = self.ops.unary_act(encoder, uniforms, &pre, mode)?;
-                runner.visit(&format!("blocks.{l}.mlp.act"), &h, encoder, uniforms)?;
+                runner.visit_layer(l, "mlp.act", &h, encoder, uniforms)?;
                 self.ops
                     .linear(encoder, uniforms, &h, out_proj, out_bias.as_ref())
             }
@@ -1286,8 +1276,7 @@ impl DecoderModel {
                 let router_logits =
                     self.ops
                         .linear(encoder, uniforms, x, &moe.router_weight, None)?;
-                runner.visit(
-                    &format!("blocks.{l}.mlp.router_logits"),
+                runner.visit_layer(l, "mlp.router_logits",
                     &router_logits,
                     encoder,
                     uniforms,
@@ -1300,14 +1289,12 @@ impl DecoderModel {
                     moe.norm_topk,
                     None,
                 )?;
-                runner.visit(
-                    &format!("blocks.{l}.mlp.router_weights"),
+                runner.visit_layer(l, "mlp.router_weights",
                     &router_weights,
                     encoder,
                     uniforms,
                 )?;
-                runner.visit(
-                    &format!("blocks.{l}.mlp.router_indices"),
+                runner.visit_layer(l, "mlp.router_indices",
                     &router_indices,
                     encoder,
                     uniforms,
@@ -1332,8 +1319,7 @@ impl DecoderModel {
                         let gl = self.ops.linear(encoder, uniforms, x, sh_gate, None)?;
                         sa = self.ops.sigmoid_mul(encoder, uniforms, &sa, &gl)?;
                     }
-                    runner.visit(
-                        &format!("blocks.{l}.mlp.shared.act"),
+                    runner.visit_layer(l, "mlp.shared.act",
                         &sa,
                         encoder,
                         uniforms,
@@ -1408,8 +1394,7 @@ impl DecoderModel {
                     &router_indices,
                     self.info.hidden_size,
                 )?;
-                runner.visit(
-                    &format!("blocks.{l}.mlp.expert_out"),
+                runner.visit_layer(l, "mlp.expert_out",
                     &expert_out,
                     encoder,
                     uniforms,

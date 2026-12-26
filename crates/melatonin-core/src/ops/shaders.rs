@@ -243,6 +243,7 @@ fn main(
 
 /// Coalesced GEMV for packed-f16 weights (`w` holds `[n_chunk, ceil(k / 2)]` `u32` words).
 /// Unpacks via core WGSL `unpack2x16float` (no `shader-f16` required); activations & accumulation are f32.
+/// Vectorized warp-per-row GEMV (`32 x 4`, 8 f16 weights per iteration on 8-aligned `k`).
 pub const MATMUL_GEMV_F16_WGSL: &str = r#"
 struct Uniforms {
     m: u32,
@@ -261,9 +262,9 @@ struct Uniforms {
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;
 
-var<workgroup> partials: array<array<f32, 64>, 4>;
+var<workgroup> partials: array<array<f32, 32>, 4>;
 
-@compute @workgroup_size(64, 4, 1)
+@compute @workgroup_size(32, 4, 1)
 fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -279,7 +280,22 @@ fn main(
         let k_packed = (u.k + 1u) / 2u;
         let x_base = m_idx * u.k;
         let w_base = row * k_packed;
-        var p = tid;
+        let fast_quads = u.k >> 3u;
+        var q = tid;
+        while (q < fast_quads) {
+            let p0 = w_base + q * 4u;
+            let k0 = x_base + q * 8u;
+            let a = unpack2x16float(w[p0]);
+            let b = unpack2x16float(w[p0 + 1u]);
+            let c = unpack2x16float(w[p0 + 2u]);
+            let d = unpack2x16float(w[p0 + 3u]);
+            let x0 = vec4<f32>(x[k0], x[k0 + 1u], x[k0 + 2u], x[k0 + 3u]);
+            let x1 = vec4<f32>(x[k0 + 4u], x[k0 + 5u], x[k0 + 6u], x[k0 + 7u]);
+            acc += dot(x0, vec4<f32>(a.x, a.y, b.x, b.y)) + dot(x1, vec4<f32>(c.x, c.y, d.x, d.y));
+            q += 32u;
+        }
+        let tail_start = fast_quads * 4u;
+        var p = tail_start + tid;
         while (p < k_packed) {
             let pair = unpack2x16float(w[w_base + p]);
             let k0 = p * 2u;
@@ -287,14 +303,12 @@ fn main(
             if (k0 + 1u < u.k) {
                 acc += x[x_base + k0 + 1u] * pair.y;
             }
-            p += 64u;
+            p += 32u;
         }
     }
     partials[lid.y][tid] = acc;
     workgroupBarrier();
 
-    if (tid < 32u) { partials[lid.y][tid] += partials[lid.y][tid + 32u]; }
-    workgroupBarrier();
     if (tid < 16u) { partials[lid.y][tid] += partials[lid.y][tid + 16u]; }
     workgroupBarrier();
     if (tid < 8u) { partials[lid.y][tid] += partials[lid.y][tid + 8u]; }
@@ -314,7 +328,8 @@ fn main(
 }
 "#;
 
-/// 16x16 shared-memory tiled GEMM for packed-f16 weights with f32 activations and accumulation.
+/// 16x16 bank-conflict-free shared-memory tiled GEMM for packed-f16 weights with f32 activations.
+/// Each packed u32 weight word is read and unpacked once per pair (halving global weight reads).
 pub const MATMUL_TILED_F16_WGSL: &str = r#"
 struct Uniforms {
     m: u32,
@@ -333,8 +348,8 @@ struct Uniforms {
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;
 
-var<workgroup> tile_x: array<array<f32, 16>, 16>;
-var<workgroup> tile_w: array<array<f32, 16>, 16>;
+var<workgroup> tile_x: array<array<f32, 17>, 16>;
+var<workgroup> tile_w: array<array<f32, 17>, 16>;
 
 @compute @workgroup_size(16, 16, 1)
 fn main(
@@ -362,12 +377,15 @@ fn main(
         } else {
             tile_x[ly][lx] = 0.0;
         }
-        if (w_load_row < u.n_chunk && k_col < u.k) {
-            let word = w[w_load_row * k_packed + (k_col >> 1u)];
-            let pair = unpack2x16float(word);
-            tile_w[ly][lx] = select(pair.x, pair.y, (k_col & 1u) != 0u);
-        } else {
-            tile_w[ly][lx] = 0.0;
+        if ((lx & 1u) == 0u) {
+            if (w_load_row < u.n_chunk && k_col < u.k) {
+                let pair = unpack2x16float(w[w_load_row * k_packed + (k_col >> 1u)]);
+                tile_w[ly][lx] = pair.x;
+                tile_w[ly][lx + 1u] = select(0.0, pair.y, k_col + 1u < u.k);
+            } else {
+                tile_w[ly][lx] = 0.0;
+                tile_w[ly][lx + 1u] = 0.0;
+            }
         }
         workgroupBarrier();
 

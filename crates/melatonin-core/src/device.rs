@@ -473,6 +473,12 @@ impl GpuContext {
 /// it goes out of scope.
 pub struct OwnedBuffer(wgpu::Buffer);
 
+impl OwnedBuffer {
+    pub fn new(buffer: wgpu::Buffer) -> Self {
+        Self(buffer)
+    }
+}
+
 impl std::ops::Deref for OwnedBuffer {
     type Target = wgpu::Buffer;
 
@@ -593,5 +599,69 @@ impl UniformArena {
             chunk.cursor = 0;
         }
         self.active_chunk = 0;
+    }
+}
+
+/// Reusable pool of `UniformArena`s so per-token forwards never allocate/destroy 256 KB
+/// GPU uniform buffers and host vectors on every step.
+pub struct UniformPool {
+    ctx: Arc<GpuContext>,
+    free: std::sync::Mutex<Vec<UniformArena>>,
+}
+
+impl UniformPool {
+    pub fn new(ctx: Arc<GpuContext>) -> Arc<Self> {
+        Arc::new(Self {
+            ctx,
+            free: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn acquire(self: &Arc<Self>) -> PooledUniformArena {
+        let arena = self
+            .free
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| UniformArena::new(Arc::clone(&self.ctx)));
+        PooledUniformArena {
+            arena: Some(arena),
+            pool: Arc::clone(self),
+        }
+    }
+}
+
+/// Borrowed `UniformArena` that resets and returns to `UniformPool` on drop.
+pub struct PooledUniformArena {
+    arena: Option<UniformArena>,
+    pool: Arc<UniformPool>,
+}
+
+impl std::ops::Deref for PooledUniformArena {
+    type Target = UniformArena;
+    fn deref(&self) -> &Self::Target {
+        self.arena.as_ref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for PooledUniformArena {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.arena.as_mut().unwrap()
+    }
+}
+
+impl Drop for PooledUniformArena {
+    fn drop(&mut self) {
+        if let Some(mut arena) = self.arena.take() {
+            arena.reset();
+            let mut free = self.pool.free.lock().unwrap();
+            // Keep at most 4 arenas (<= 1 MB total); trim extra chunks on oversized arenas.
+            if free.len() < 4 {
+                if arena.chunks.len() > 2 {
+                    arena.chunks.truncate(2);
+                }
+                free.push(arena);
+            }
+        }
     }
 }

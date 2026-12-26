@@ -264,6 +264,7 @@ export interface NeuronWeights {
 
 export interface HeadWeights {
   headDim: number;
+  keyDim?: number;
   dModel: number;
   q: Float32Array;
   k: Float32Array;
@@ -1923,6 +1924,21 @@ export class MelatoninModel {
     const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
     const ids = unitIds instanceof Uint32Array ? unitIds : Uint32Array.from(unitIds);
     return wrapGpuCall(this.ctx, () => this.inner.ov_write_dots(layer, v, ids));
+  }
+
+  /**
+   * Compute every head's write Gram matrix `[n_heads, head_dim, head_dim]` at `layer` directly on
+   * GPU from `o_proj` / `out_proj` without reading any weights back to CPU.
+   */
+  async headWriteGrams(
+    layer: number,
+    opts?: { gamma?: Float32Array | number[] | null; centred?: boolean },
+  ): Promise<Float32Array> {
+    const g = opts?.gamma == null
+      ? undefined
+      : opts.gamma instanceof Float32Array ? opts.gamma : Float32Array.from(opts.gamma);
+    const centred = opts?.centred ?? false;
+    return wrapGpuCall(this.ctx, () => this.inner.head_write_grams(layer, g, centred));
   }
 
   /**

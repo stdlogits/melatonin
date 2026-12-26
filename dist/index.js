@@ -1116,6 +1116,17 @@ export class MelatoninModel {
         return wrapGpuCall(this.ctx, () => this.inner.ov_write_dots(layer, v, ids));
     }
     /**
+     * Compute every head's write Gram matrix `[n_heads, head_dim, head_dim]` at `layer` directly on
+     * GPU from `o_proj` / `out_proj` without reading any weights back to CPU.
+     */
+    async headWriteGrams(layer, opts) {
+        const g = opts?.gamma == null
+            ? undefined
+            : opts.gamma instanceof Float32Array ? opts.gamma : Float32Array.from(opts.gamma);
+        const centred = opts?.centred ?? false;
+        return wrapGpuCall(this.ctx, () => this.inner.head_write_grams(layer, g, centred));
+    }
+    /**
      * Rows through resident lens matrices in one GPU submission and one readback: `vectors` is
      * `[c, m, hidden_size]` with one entry of `lensMatrices` per block of `m` rows, and block `b`'s
      * rows come back times `M_b` (`x @ M_b`) or, with `transpose`, times `M_bᵀ` (`x @ M_bᵀ`, the

@@ -631,6 +631,142 @@ fn main(
 }
 "#;
 
+/// In-place row preparation on gathered `o_proj` columns `[n_rows, d]`:
+/// optionally subtracts each row's mean (`centred != 0`) and multiplies by `gamma[k]` (`has_gamma != 0`).
+pub const PREPARE_HEAD_WRITES_WGSL: &str = r#"
+struct Uniforms {
+    n_rows: u32,
+    d: u32,
+    centred: u32,
+    has_gamma: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read_write> w: array<f32>;
+@group(0) @binding(2) var<storage, read> gamma: array<f32>;
+
+var<workgroup> partials: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.y * u.grid_x + wg.x;
+    if (row >= u.n_rows) { return; }
+    let tid = lid.x;
+    let base = row * u.d;
+    var mean = 0.0;
+    if (u.centred != 0u) {
+        var acc = 0.0;
+        var k = tid;
+        while (k < u.d) {
+            acc += w[base + k];
+            k += 256u;
+        }
+        partials[tid] = acc;
+        workgroupBarrier();
+        if (tid < 128u) { partials[tid] += partials[tid + 128u]; }
+        workgroupBarrier();
+        if (tid < 64u) { partials[tid] += partials[tid + 64u]; }
+        workgroupBarrier();
+        if (tid < 32u) { partials[tid] += partials[tid + 32u]; }
+        workgroupBarrier();
+        if (tid < 16u) { partials[tid] += partials[tid + 16u]; }
+        workgroupBarrier();
+        if (tid < 8u) { partials[tid] += partials[tid + 8u]; }
+        workgroupBarrier();
+        if (tid < 4u) { partials[tid] += partials[tid + 4u]; }
+        workgroupBarrier();
+        if (tid < 2u) { partials[tid] += partials[tid + 2u]; }
+        workgroupBarrier();
+        mean = (partials[0] + partials[1]) / f32(u.d);
+        workgroupBarrier();
+    }
+    var k = tid;
+    while (k < u.d) {
+        var val = w[base + k] - mean;
+        if (u.has_gamma != 0u) {
+            val *= gamma[k];
+        }
+        w[base + k] = val;
+        k += 256u;
+    }
+}
+"#;
+
+/// Batched 16x16 bank-conflict-free Gram matrix kernel on GPU:
+/// Given `w [n_heads * hd, d]`, computes `out[h, i, j] = sum_{k=0..d} w[h*hd + i, k] * w[h*hd + j, k]`.
+pub const HEAD_WRITE_GRAMS_WGSL: &str = r#"
+struct Uniforms {
+    n_heads: u32,
+    hd: u32,
+    d: u32,
+    tiles_per_dim: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+
+var<workgroup> tile_a: array<array<f32, 17>, 16>;
+var<workgroup> tile_b: array<array<f32, 17>, 16>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let lx = lid.x;
+    let ly = lid.y;
+    let tpd = u.tiles_per_dim;
+    let tiles_per_head = tpd * tpd;
+    let job = wg.y * u.grid_x + wg.x;
+    let h = job / tiles_per_head;
+    if (h >= u.n_heads) { return; }
+    let rem = job - h * tiles_per_head;
+    let ti = rem / tpd;
+    let tj = rem - ti * tpd;
+
+    let row_i = ti * 16u + ly;
+    let col_j = tj * 16u + lx;
+    let b_row = tj * 16u + ly;
+    let head_base = h * u.hd;
+
+    var acc = 0.0;
+    let k_tiles = (u.d + 15u) / 16u;
+    for (var kt = 0u; kt < k_tiles; kt++) {
+        let k = kt * 16u + lx;
+        if (row_i < u.hd && k < u.d) {
+            tile_a[ly][lx] = w[(head_base + row_i) * u.d + k];
+        } else {
+            tile_a[ly][lx] = 0.0;
+        }
+        if (b_row < u.hd && k < u.d) {
+            tile_b[ly][lx] = w[(head_base + b_row) * u.d + k];
+        } else {
+            tile_b[ly][lx] = 0.0;
+        }
+        workgroupBarrier();
+        for (var t = 0u; t < 16u; t++) {
+            acc += tile_a[ly][t] * tile_b[lx][t];
+        }
+        workgroupBarrier();
+    }
+    if (row_i < u.hd && col_j < u.hd) {
+        out[(h * u.hd + row_i) * u.hd + col_j] = acc;
+    }
+}
+"#;
+
 /// Sparse in-place logit adjustment for exact device-side top-K sampling:
 /// - `mode == 0`: presence/frequency penalties (`logits[id] -= frequency * f32(count) + presence`
 ///   for entries with `count > 0`, where `aux[i]` holds the `u32` count).

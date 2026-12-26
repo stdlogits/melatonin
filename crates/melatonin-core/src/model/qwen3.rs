@@ -513,7 +513,7 @@ impl Qwen3Model {
             let scale = (head_dim as f32).powf(-0.5);
 
             for (l, layer) in self.layers.iter().enumerate() {
-                local_runner.visit(&format!("blocks.{l}.resid_pre"), &x, encoder, uniforms)?;
+                local_runner.visit_layer(l, "resid_pre", &x, encoder, uniforms)?;
 
                 let ln1 = self.ops.rms_norm(
                     encoder,
@@ -523,7 +523,7 @@ impl Qwen3Model {
                     eps,
                     RmsNormMode::Standard,
                 )?;
-                local_runner.visit(&format!("blocks.{l}.ln1.out"), &ln1, encoder, uniforms)?;
+                local_runner.visit_layer(l, "ln1.out", &ln1, encoder, uniforms)?;
 
                 let q_proj = self
                     .ops
@@ -544,7 +544,7 @@ impl Qwen3Model {
                     RmsNormMode::Standard,
                 )?;
                 drop(q_proj);
-                local_runner.visit(&format!("blocks.{l}.attn.q"), &q, encoder, uniforms)?;
+                local_runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
 
                 let k_proj = self
                     .ops
@@ -565,7 +565,7 @@ impl Qwen3Model {
                     RmsNormMode::Standard,
                 )?;
                 drop(k_proj);
-                local_runner.visit(&format!("blocks.{l}.attn.k"), &k, encoder, uniforms)?;
+                local_runner.visit_layer(l, "attn.k", &k, encoder, uniforms)?;
 
                 let v = self
                     .ops
@@ -578,7 +578,7 @@ impl Qwen3Model {
                     )?
                     .reshape(vec![batch_size, seq_len, n_kv_heads, head_dim])?;
                 drop(ln1);
-                local_runner.visit(&format!("blocks.{l}.attn.v"), &v, encoder, uniforms)?;
+                local_runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
 
                 let q_rot = self.ops.rope(
                     encoder,
@@ -590,7 +590,7 @@ impl Qwen3Model {
                     1.0,
                 )?;
                 drop(q);
-                local_runner.visit(&format!("blocks.{l}.attn.q_rot"), &q_rot, encoder, uniforms)?;
+                local_runner.visit_layer(l, "attn.q_rot", &q_rot, encoder, uniforms)?;
 
                 let k_rot = self.ops.rope(
                     encoder,
@@ -602,7 +602,7 @@ impl Qwen3Model {
                     1.0,
                 )?;
                 drop(k);
-                local_runner.visit(&format!("blocks.{l}.attn.k_rot"), &k_rot, encoder, uniforms)?;
+                local_runner.visit_layer(l, "attn.k_rot", &k_rot, encoder, uniforms)?;
 
                 let kv = active_session.kv_layer(l).ok_or_else(|| {
                     MelatoninError::Config(format!("missing KV cache for layer {l}"))
@@ -616,8 +616,7 @@ impl Qwen3Model {
                     encoder, uniforms, &q_rot, kv, total_kv, pos_offset, scale, None,
                 )?;
                 drop(q_rot);
-                local_runner.visit(
-                    &format!("blocks.{l}.attn.pattern"),
+                local_runner.visit_layer(l, "attn.pattern",
                     &pattern,
                     encoder,
                     uniforms,
@@ -628,14 +627,13 @@ impl Qwen3Model {
                     .attn_weighted_v(encoder, uniforms, &pattern, kv)?
                     .reshape(vec![batch_size, seq_len, n_heads * head_dim])?;
                 drop(pattern);
-                local_runner.visit(&format!("blocks.{l}.attn.z"), &z, encoder, uniforms)?;
+                local_runner.visit_layer(l, "attn.z", &z, encoder, uniforms)?;
 
                 let attn_out =
                     self.ops
                         .linear(encoder, uniforms, &z, &layer.o_proj, layer.o_bias.as_ref())?;
                 drop(z);
-                local_runner.visit(
-                    &format!("blocks.{l}.attn.out"),
+                local_runner.visit_layer(l, "attn.out",
                     &attn_out,
                     encoder,
                     uniforms,
@@ -644,8 +642,7 @@ impl Qwen3Model {
                 let resid_mid = self.ops.add(encoder, uniforms, &x, &attn_out)?;
                 drop(x);
                 drop(attn_out);
-                local_runner.visit(
-                    &format!("blocks.{l}.resid_mid"),
+                local_runner.visit_layer(l, "resid_mid",
                     &resid_mid,
                     encoder,
                     uniforms,
@@ -659,34 +656,34 @@ impl Qwen3Model {
                     eps,
                     RmsNormMode::Standard,
                 )?;
-                local_runner.visit(&format!("blocks.{l}.ln2.out"), &ln2, encoder, uniforms)?;
+                local_runner.visit_layer(l, "ln2.out", &ln2, encoder, uniforms)?;
 
                 let gate = self
                     .ops
                     .linear(encoder, uniforms, &ln2, &layer.gate_proj, None)?;
-                local_runner.visit(&format!("blocks.{l}.mlp.gate"), &gate, encoder, uniforms)?;
+                local_runner.visit_layer(l, "mlp.gate", &gate, encoder, uniforms)?;
 
                 let up = self
                     .ops
                     .linear(encoder, uniforms, &ln2, &layer.up_proj, None)?;
                 drop(ln2);
-                local_runner.visit(&format!("blocks.{l}.mlp.up"), &up, encoder, uniforms)?;
+                local_runner.visit_layer(l, "mlp.up", &up, encoder, uniforms)?;
 
                 let act = self.ops.silu_mul(encoder, uniforms, &gate, &up)?;
                 drop(gate);
                 drop(up);
-                local_runner.visit(&format!("blocks.{l}.mlp.act"), &act, encoder, uniforms)?;
+                local_runner.visit_layer(l, "mlp.act", &act, encoder, uniforms)?;
 
                 let mlp_out = self
                     .ops
                     .linear(encoder, uniforms, &act, &layer.down_proj, None)?;
                 drop(act);
-                local_runner.visit(&format!("blocks.{l}.mlp.out"), &mlp_out, encoder, uniforms)?;
+                local_runner.visit_layer(l, "mlp.out", &mlp_out, encoder, uniforms)?;
 
                 x = self.ops.add(encoder, uniforms, &resid_mid, &mlp_out)?;
                 drop(resid_mid);
                 drop(mlp_out);
-                local_runner.visit(&format!("blocks.{l}.resid_post"), &x, encoder, uniforms)?;
+                local_runner.visit_layer(l, "resid_post", &x, encoder, uniforms)?;
             }
 
             let logits_hooked = local_runner.has_site("logits");

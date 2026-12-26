@@ -14,7 +14,7 @@ pub mod shaders_c;
 
 use std::sync::Arc;
 
-use crate::device::{GpuContext, UniformArena};
+use crate::device::{GpuContext, PooledUniformArena, UniformPool};
 use crate::kernel::KernelCache;
 use crate::ops::profiler::PassProfiler;
 use crate::tensor::{BufferPool, DType, StagingArena, StagingPool, Tensor};
@@ -25,6 +25,7 @@ pub struct Ops {
     pub kernels: Arc<KernelCache>,
     pub pool: Arc<BufferPool>,
     pub staging_pool: Arc<StagingPool>,
+    pub uniform_pool: Arc<UniformPool>,
     pub profiler: PassProfiler,
 }
 
@@ -33,12 +34,14 @@ impl Ops {
         let kernels = KernelCache::new(Arc::clone(&ctx));
         let pool = BufferPool::new(Arc::clone(&ctx));
         let staging_pool = StagingPool::new(Arc::clone(&ctx));
+        let uniform_pool = UniformPool::new(Arc::clone(&ctx));
         let profiler = PassProfiler::new(&ctx);
         Arc::new(Self {
             ctx,
             kernels,
             pool,
             staging_pool,
+            uniform_pool,
             profiler,
         })
     }
@@ -72,8 +75,8 @@ impl Ops {
         Tensor::from_pooled(buf, shape, dtype)
     }
 
-    pub fn new_uniform_arena(&self) -> UniformArena {
-        UniformArena::new(Arc::clone(&self.ctx))
+    pub fn new_uniform_arena(&self) -> PooledUniformArena {
+        self.uniform_pool.acquire()
     }
 }
 

@@ -120,12 +120,14 @@ pub struct NeuronWeights {
 #[derive(Debug, Clone)]
 pub struct HeadWeights {
     pub head_dim: usize,
+    /// Key/query head dimension (`d_k` on DeltaNet, equals `head_dim` on softmax attention).
+    pub key_dim: usize,
     pub d_model: usize,
     pub n_heads: usize,
     pub n_kv_heads: usize,
-    /// `[n_ids, head_dim, d_model]` query projection rows for each head.
+    /// `[n_ids, key_dim, d_model]` query projection rows for each head.
     pub q: Vec<f32>,
-    /// `[n_ids, head_dim, d_model]` key projection rows for each head's KV group.
+    /// `[n_ids, key_dim, d_model]` key projection rows for each head's KV group.
     pub k: Vec<f32>,
     /// `[n_ids, head_dim, d_model]` value projection rows for each head's KV group.
     pub v: Vec<f32>,
@@ -973,7 +975,9 @@ impl LoadedModel {
             let u_t = ops.linear(&mut enc, &mut uniforms, &h_t, k_m, None)?;
             uniforms.upload();
             ops.ctx.queue.submit([enc.finish()]);
-            u_t.to_vec_f32_async(self.ctx()).await?
+            let out = u_t.to_vec_f32_async(self.ctx()).await?;
+            h_t.destroy_transient();
+            out
         } else {
             h_c
         };
@@ -1611,32 +1615,38 @@ impl LoadedModel {
     }
 
     /// Dots of `vectors [m, d_model]` with the write vectors of selected OV attention channels at
-    /// `layer` (individual columns of `o_proj` / `out_proj`), computed on the GPU: `[m, unit_ids.len()]`.
+    /// a gated `layer` (individual columns of `o_proj` / `out_proj`), computed on the GPU: `[m, unit_ids.len()]`.
     pub async fn ov_write_dots_async(
         &self,
         layer: usize,
         vectors: &[f32],
         unit_ids: &[u32],
     ) -> Result<Vec<f32>> {
-        let (o_proj, width) = match self {
-            LoadedModel::Qwen3(m) => (
-                m.layer_attn_matrices(layer)?.3,
-                self.info().num_attention_heads * self.info().head_dim,
-            ),
-            LoadedModel::Decoder(m) => {
-                let blk = m.blocks.get(layer).ok_or_else(|| {
-                    MelatoninError::ShapeMismatch(format!(
-                        "layer {layer} out of range (num_layers={})",
-                        m.blocks.len()
-                    ))
-                })?;
-                match &blk.mixer {
-                    decoder::MixerLayer::SoftmaxAttn(a) => (&a.o_proj, a.n_heads * a.head_dim),
-                    decoder::MixerLayer::GatedDeltaNet(dn) => {
-                        (&dn.out_proj, dn.n_v_heads * dn.d_v)
-                    }
+        let LoadedModel::Decoder(m) = self else {
+            return Err(MelatoninError::Unsupported(format!(
+                "layer {layer} is not gated: it has no OV neurons"
+            )));
+        };
+        let blk = m.blocks.get(layer).ok_or_else(|| {
+            MelatoninError::ShapeMismatch(format!(
+                "layer {layer} out of range (num_layers={})",
+                m.blocks.len()
+            ))
+        })?;
+        let (o_proj, width) = match &blk.mixer {
+            decoder::MixerLayer::SoftmaxAttn(a) => {
+                let q_has_gate = matches!(
+                    &a.qkv,
+                    decoder::QkvProjection::Separate { q_has_gate: true, .. }
+                );
+                if !q_has_gate && a.attn_gate.is_none() {
+                    return Err(MelatoninError::Unsupported(format!(
+                        "layer {layer} is not gated: it has no OV neurons"
+                    )));
                 }
+                (&a.o_proj, a.n_heads * a.head_dim)
             }
+            decoder::MixerLayer::GatedDeltaNet(dn) => (&dn.out_proj, dn.n_v_heads * dn.d_v),
         };
         for &u in unit_ids {
             if (u as usize) >= width {
@@ -1647,6 +1657,38 @@ impl LoadedModel {
         }
         self.ops()
             .matrix_col_dots_async(o_proj, vectors, unit_ids)
+            .await
+    }
+
+    /// Compute every head's write Gram matrix `[n_heads, head_dim, head_dim]` at `layer` directly
+    /// on GPU from `o_proj` / `out_proj`, without reading any model weights back to CPU.
+    pub async fn head_write_grams_async(
+        &self,
+        layer: usize,
+        gamma: Option<&[f32]>,
+        centred: bool,
+    ) -> Result<Vec<f32>> {
+        let (o_proj, n_heads, head_dim) = match self {
+            LoadedModel::Qwen3(m) => (
+                m.layer_attn_matrices(layer)?.3,
+                self.info().num_attention_heads,
+                self.info().head_dim,
+            ),
+            LoadedModel::Decoder(m) => {
+                let blk = m.blocks.get(layer).ok_or_else(|| {
+                    MelatoninError::ShapeMismatch(format!(
+                        "layer {layer} out of range (num_layers={})",
+                        m.blocks.len()
+                    ))
+                })?;
+                match &blk.mixer {
+                    decoder::MixerLayer::SoftmaxAttn(a) => (&a.o_proj, a.n_heads, a.head_dim),
+                    decoder::MixerLayer::GatedDeltaNet(dn) => (&dn.out_proj, dn.n_v_heads, dn.d_v),
+                }
+            }
+        };
+        self.ops()
+            .head_write_grams_async(o_proj, n_heads, head_dim, gamma, centred)
             .await
     }
 
@@ -1698,6 +1740,7 @@ impl LoadedModel {
                 let o = ops.gather_matrix_cols_async(o_m, &o_cols).await?;
                 Ok(HeadWeights {
                     head_dim: hd,
+                    key_dim: hd,
                     d_model,
                     n_heads,
                     n_kv_heads: n_kv,
@@ -1808,6 +1851,7 @@ impl LoadedModel {
                         }
                         return Ok(HeadWeights {
                             head_dim: d_v,
+                            key_dim: d_k,
                             d_model,
                             n_heads: n_v,
                             n_kv_heads: n_k,
@@ -1930,6 +1974,7 @@ impl LoadedModel {
                 };
                 Ok(HeadWeights {
                     head_dim: hd,
+                    key_dim: hd,
                     d_model,
                     n_heads,
                     n_kv_heads: n_kv,

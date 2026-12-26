@@ -738,15 +738,13 @@ fn main(
             var kv_mem: f32 = 0.0;
             for (var c = 0u; c < u.d_k; c++) {
                 let s_idx = s_base + c * u.d_v + j;
-                let s_dec = state[s_idx] * dec;
-                state[s_idx] = s_dec;
-                kv_mem += smem_k[c] * s_dec;
+                kv_mem += smem_k[c] * (state[s_idx] * dec);
             }
             let delta = (v[v_base + j] - kv_mem) * bt;
             var o_val: f32 = 0.0;
             for (var c = 0u; c < u.d_k; c++) {
                 let s_idx = s_base + c * u.d_v + j;
-                let s_new = state[s_idx] + smem_k[c] * delta;
+                let s_new = state[s_idx] * dec + smem_k[c] * delta;
                 state[s_idx] = s_new;
                 o_val += smem_q[c] * s_new;
             }

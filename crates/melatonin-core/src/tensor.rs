@@ -571,11 +571,13 @@ impl Tensor {
 }
 
 /// One row-contiguous storage buffer chunk of a weight `Matrix`.
+/// Backed by `OwnedBuffer` so dropping a `Matrix` or `LoadedModel` explicitly destroys its
+/// `GPUBuffer`s on WebGPU instead of waiting for browser GC.
 #[derive(Clone)]
 pub struct MatrixChunk {
-    pub buffer: Arc<wgpu::Buffer>,
+    pub buffer: Arc<OwnedBuffer>,
     /// Optional per-group `f32` scale buffer (`[rows, cols / 32]`) for `WeightDtype::Q4F32`.
-    pub scales: Option<Arc<wgpu::Buffer>>,
+    pub scales: Option<Arc<OwnedBuffer>>,
     pub row_start: usize,
     pub rows: usize,
     pub cols: usize,
@@ -627,8 +629,9 @@ impl Matrix {
             } else {
                 format!("{label}#chunk{}", chunks.len())
             };
-            let buffer =
-                Arc::new(ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)));
+            let buffer = Arc::new(OwnedBuffer::new(
+                ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)),
+            ));
             chunks.push(MatrixChunk {
                 buffer,
                 scales: None,
@@ -685,8 +688,9 @@ impl Matrix {
             } else {
                 format!("{label}#f16chunk{}", chunks.len())
             };
-            let buffer =
-                Arc::new(ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)));
+            let buffer = Arc::new(OwnedBuffer::new(
+                ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(slice)),
+            ));
             chunks.push(MatrixChunk {
                 buffer,
                 scales: None,
@@ -763,12 +767,12 @@ impl Matrix {
                 format!("{label}#q4chunk{}", chunks.len())
             };
             let scale_label = format!("{chunk_label}.scale");
-            let buffer = Arc::new(
+            let buffer = Arc::new(OwnedBuffer::new(
                 ctx.create_storage_buffer_init(&chunk_label, bytemuck::cast_slice(w_slice)),
-            );
-            let scales = Arc::new(
+            ));
+            let scales = Arc::new(OwnedBuffer::new(
                 ctx.create_storage_buffer_init(&scale_label, bytemuck::cast_slice(s_slice)),
-            );
+            ));
             chunks.push(MatrixChunk {
                 buffer,
                 scales: Some(scales),
@@ -840,10 +844,12 @@ impl Matrix {
                 format!("{label}#q4chunk{}", chunks.len())
             };
             let scale_label = format!("{chunk_label}.scale");
-            let buffer = Arc::new(ctx.create_storage_buffer_init(&chunk_label, w_slice));
-            let scales = Arc::new(
+            let buffer = Arc::new(OwnedBuffer::new(
+                ctx.create_storage_buffer_init(&chunk_label, w_slice),
+            ));
+            let scales = Arc::new(OwnedBuffer::new(
                 ctx.create_storage_buffer_init(&scale_label, bytemuck::cast_slice(s_slice)),
-            );
+            ));
             chunks.push(MatrixChunk {
                 buffer,
                 scales: Some(scales),

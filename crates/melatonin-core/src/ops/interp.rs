@@ -12,12 +12,13 @@ use crate::device::{GpuContext, UniformArena};
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders_c::{
-    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, LENS_AGG_BLOCK_TOPK_WGSL, LENS_AGG_GATHER_PROBS_WGSL,
-    LENS_MATVEC_ROW_WGSL, LENS_MERGE_TOPK_WGSL, LENS_ROW_LSE_WGSL, LOGITS_RADIX_HIST_WGSL,
-    LOGITS_SPARSE_ADJUST_WGSL, LOGITS_THRESHOLD_GATHER_WGSL, LOGITS_TIE_BLOCK_COUNT_WGSL,
-    MATRIX_COL_DOTS_WGSL, MATRIX_GATHER_COLS_Q4F32_WGSL, MATRIX_GATHER_COLS_WGSL,
-    MATRIX_GATHER_ROWS_Q4F32_WGSL, MATRIX_GATHER_ROWS_WGSL, SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL,
-    VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
+    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, HEAD_WRITE_GRAMS_WGSL, LENS_AGG_BLOCK_TOPK_WGSL,
+    LENS_AGG_GATHER_PROBS_WGSL, LENS_MATVEC_ROW_WGSL, LENS_MERGE_TOPK_WGSL, LENS_ROW_LSE_WGSL,
+    LOGITS_RADIX_HIST_WGSL, LOGITS_SPARSE_ADJUST_WGSL, LOGITS_THRESHOLD_GATHER_WGSL,
+    LOGITS_TIE_BLOCK_COUNT_WGSL, MATRIX_COL_DOTS_WGSL, MATRIX_GATHER_COLS_Q4F32_WGSL,
+    MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_Q4F32_WGSL, MATRIX_GATHER_ROWS_WGSL,
+    PREPARE_HEAD_WRITES_WGSL, SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL,
+    VOCAB_GATHER_COLS_WGSL,
 };
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Matrix, StagingArena, Tensor, WeightDtype};
@@ -212,7 +213,7 @@ impl<'a> DotWeight<'a> {
             shards: m
                 .chunks
                 .iter()
-                .map(|c| (&*c.buffer, c.scales.as_deref(), c.row_start, c.rows))
+                .map(|c| (&**c.buffer, c.scales.as_deref().map(|b| &**b), c.row_start, c.rows))
                 .collect(),
         }
     }
@@ -1218,7 +1219,7 @@ impl Ops {
     pub async fn finish_vocab_lens_read_layers_async(
         &self,
         mut encoder: wgpu::CommandEncoder,
-        mut uniforms: UniformArena,
+        mut uniforms: crate::device::PooledUniformArena,
         normed_vectors: &Tensor,
         lm_head: &Matrix,
         final_softcap: Option<f32>,
@@ -2665,6 +2666,311 @@ impl Ops {
         let rows = self.ctx.read_staging_f32_async(&staging, out.numel()).await;
         ids_t.destroy_transient();
         rows
+    }
+
+    /// Compute every head's write Gram matrix `[n_heads, head_dim, head_dim]` directly on GPU from
+    /// `o_proj [d_model, n_heads * head_dim]` without reading any weights back to CPU.
+    ///
+    /// Optionally subtracts each write column's mean (`centred`, for LayerNorm models) and scales
+    /// by `gamma[d_model]` (for sandwich-norm models such as Gemma 3).
+    pub async fn head_write_grams_async(
+        &self,
+        o_proj: &Matrix,
+        n_heads: usize,
+        head_dim: usize,
+        gamma: Option<&[f32]>,
+        centred: bool,
+    ) -> Result<Vec<f32>> {
+        let width = n_heads * head_dim;
+        let d = o_proj.rows;
+        if width == 0 || d == 0 {
+            return Ok(Vec::new());
+        }
+        if width > o_proj.cols {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "head_write_grams width {width} exceeds o_proj cols {}",
+                o_proj.cols
+            )));
+        }
+        if let Some(g) = gamma
+            && g.len() != d
+        {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "head_write_grams gamma len {} != d_model {d}",
+                g.len()
+            )));
+        }
+        let col_ids: Vec<u32> = (0..width as u32).collect();
+        let ids_t = Tensor::from_u32_slice(&self.ctx, "hwg-ids", vec![width], &col_ids)?;
+        let gamma_t = match gamma {
+            Some(g) => Some(Tensor::from_f32_slice(&self.ctx, "hwg-gamma", vec![d], g)?),
+            None => None,
+        };
+        let o_buf = self.alloc_tensor("hwg-o", vec![width, d], DType::F32);
+        let gram_out = self.alloc_tensor("hwg-out", vec![n_heads, head_dim, head_dim], DType::F32);
+
+        let mut uniforms = self.new_uniform_arena();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("head-write-grams"),
+            });
+
+        // Pass 1: gather columns of o_proj into o_buf [width, d] on GPU.
+        let is_q4 = o_proj.dtype == WeightDtype::Q4F32;
+        let gather_cached = if is_q4 {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, true),
+                bgl_storage(4, false),
+            ];
+            self.kernels.get_or_compile_with_layout(
+                "matrix-gather-cols-q4f32",
+                MATRIX_GATHER_COLS_Q4F32_WGSL,
+                "main",
+                &entries,
+            )
+        } else {
+            let entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+            ];
+            self.kernels.get_or_compile_with_layout(
+                "matrix-gather-cols",
+                MATRIX_GATHER_COLS_WGSL,
+                "main",
+                &entries,
+            )
+        };
+        let is_f16 = u32::from(o_proj.dtype == WeightDtype::F16);
+        for chunk in &o_proj.chunks {
+            let (wx, wy) = dispatch_2d(width * chunk.rows, 256);
+            let u = MatrixGatherColsUniforms {
+                n_ids: width as u32,
+                cols: o_proj.cols as u32,
+                total_rows: d as u32,
+                row_start: chunk.row_start as u32,
+                chunk_rows: chunk.rows as u32,
+                is_f16,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let (uc, uo) = uniforms.push(&u);
+            let bg = if is_q4 {
+                let scale_buf = chunk.scales.as_ref().ok_or_else(|| {
+                    MelatoninError::WeightLoad("Q4F32 matrix chunk missing scales buffer".into())
+                })?;
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("hwg-gather-q4"),
+                        layout: &gather_cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ids_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: scale_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: o_buf.buffer().as_entire_binding(),
+                            },
+                        ],
+                    })
+            } else {
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("hwg-gather"),
+                        layout: &gather_cached.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniforms.binding(uc),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ids_t.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: chunk.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: o_buf.buffer().as_entire_binding(),
+                            },
+                        ],
+                    })
+            };
+            let mut pass = self.begin_pass(&mut enc, "hwg-gather");
+            pass.set_pipeline(&gather_cached.pipeline);
+            pass.set_bind_group(0, &bg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+
+        // Pass 2 (optional): center rows and/or multiply by post-attention norm gain gamma.
+        if centred || gamma_t.is_some() {
+            #[repr(C)]
+            #[derive(Clone, Copy, Pod, Zeroable)]
+            struct PrepUniforms {
+                n_rows: u32,
+                d: u32,
+                centred: u32,
+                has_gamma: u32,
+                grid_x: u32,
+                _pad0: u32,
+                _pad1: u32,
+                _pad2: u32,
+            }
+            let prep_entries = [
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, false),
+                bgl_storage(2, true),
+            ];
+            let prep_cached = self.kernels.get_or_compile_with_layout(
+                "prepare-head-writes",
+                PREPARE_HEAD_WRITES_WGSL,
+                "main",
+                &prep_entries,
+            );
+            let (wx, wy, gx) = dispatch_rows(width);
+            let pu = PrepUniforms {
+                n_rows: width as u32,
+                d: d as u32,
+                centred: u32::from(centred),
+                has_gamma: u32::from(gamma_t.is_some()),
+                grid_x: gx,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let (uc, uo) = uniforms.push(&pu);
+            let g_buf = gamma_t
+                .as_ref()
+                .map(|t| t.buffer())
+                .unwrap_or(&self.ctx.dummy_storage);
+            let pbg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("hwg-prep"),
+                    layout: &prep_cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: o_buf.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: g_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+            let mut pass = self.begin_pass(&mut enc, "hwg-prep");
+            pass.set_pipeline(&prep_cached.pipeline);
+            pass.set_bind_group(0, &pbg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+
+        // Pass 3: tiled batched Gram matrix [n_heads, hd, hd] = o_h @ o_h^T.
+        #[repr(C)]
+        #[derive(Clone, Copy, Pod, Zeroable)]
+        struct GramUniforms {
+            n_heads: u32,
+            hd: u32,
+            d: u32,
+            tiles_per_dim: u32,
+            grid_x: u32,
+            _pad0: u32,
+            _pad1: u32,
+            _pad2: u32,
+        }
+        let gram_entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, false),
+        ];
+        let gram_cached = self.kernels.get_or_compile_with_layout(
+            "head-write-grams",
+            HEAD_WRITE_GRAMS_WGSL,
+            "main",
+            &gram_entries,
+        );
+        let tpd = head_dim.div_ceil(16);
+        let total_wg = n_heads * tpd * tpd;
+        let (wx, wy, gx) = dispatch_rows(total_wg);
+        let gu = GramUniforms {
+            n_heads: n_heads as u32,
+            hd: head_dim as u32,
+            d: d as u32,
+            tiles_per_dim: tpd as u32,
+            grid_x: gx,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let (uc, uo) = uniforms.push(&gu);
+        let gbg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hwg-gram"),
+                layout: &gram_cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: o_buf.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: gram_out.buffer().as_entire_binding(),
+                    },
+                ],
+            });
+        {
+            let mut pass = self.begin_pass(&mut enc, "hwg-gram");
+            pass.set_pipeline(&gram_cached.pipeline);
+            pass.set_bind_group(0, &gbg, &[uo]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+
+        let staging = self
+            .ctx
+            .create_staging_read_buffer("hwg-stg", gram_out.byte_size());
+        enc.copy_buffer_to_buffer(gram_out.buffer(), 0, &staging, 0, gram_out.byte_size());
+        uniforms.upload();
+        self.ctx.queue.submit([enc.finish()]);
+        let result = self.ctx.read_staging_f32_async(&staging, gram_out.numel()).await;
+        ids_t.destroy_transient();
+        if let Some(gt) = gamma_t {
+            gt.destroy_transient();
+        }
+        result
     }
 
     /// Dots of vectors with selected columns of a resident GPU `Matrix` `[rows, cols]`, computed
