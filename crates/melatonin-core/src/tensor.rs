@@ -112,7 +112,13 @@ impl BufferPool {
     pub fn flush_evicted(&self) {
         let mut evicted = self.evicted.lock().unwrap();
         for buf in evicted.drain(..) {
+            // In the browser a dropped buffer holds its memory until garbage collection. Natively
+            // another thread may still be encoding with it, and destroying it would make that
+            // thread's submit fail, so it is only dropped.
+            #[cfg(target_arch = "wasm32")]
             buf.destroy();
+            #[cfg(not(target_arch = "wasm32"))]
+            drop(buf);
         }
     }
 

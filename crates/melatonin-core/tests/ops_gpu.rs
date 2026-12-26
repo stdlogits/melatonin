@@ -2,8 +2,8 @@ use melatonin_core::ops::hook_ops::HookRunner;
 use melatonin_core::ops::norm::RmsNormMode;
 use melatonin_core::ops::rope::build_default_inv_freq;
 use melatonin_core::{
-    CustomWorkgroups, GpuContext, HookProgram, Matrix, Ops, Phase, PhaseFilter, PositionSpec,
-    RunContext, StateBank, Tensor, WriteOp,
+    CustomWorkgroups, DType, GpuContext, HookProgram, Matrix, Ops, Phase, PhaseFilter,
+    PositionSpec, RunContext, StateBank, Tensor, WriteOp,
 };
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -4022,4 +4022,29 @@ fn test_v055_attn_pattern_query_position_slice() {
             1e-5,
         );
     }
+}
+
+#[test]
+fn flushing_evicted_buffers_keeps_an_unsubmitted_encoder_valid() {
+    let ctx = GpuContext::new_blocking().expect("gpu init");
+    let ops = Ops::new(ctx.clone());
+    // One more than the pool keeps per size, so the last one dropped is evicted.
+    let mut held: Vec<Tensor> = (0..33)
+        .map(|_| ops.alloc_tensor("evict", vec![4], DType::F32))
+        .collect();
+    let used = held.pop().unwrap();
+    let data = [1.0f32, 2.0, 3.0, 4.0];
+    ctx.queue
+        .write_buffer(used.buffer(), 0, bytemuck::cast_slice(&data));
+    let staging = ctx.create_staging_read_buffer("evict-readback", 16);
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(used.buffer(), 0, &staging, 0, 16);
+    drop(held);
+    drop(used);
+    ops.pool.flush_evicted();
+    ctx.queue.submit([enc.finish()]);
+    let got = ctx.read_staging_f32_blocking(&staging, 4).unwrap();
+    assert_eq!(got, data);
 }
