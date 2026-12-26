@@ -21,6 +21,7 @@
     "build:ts": "tsc -p tsconfig.json",
     "build": "./scripts/build_wasm.sh",
     "check:dist": "./scripts/check_wasm_dist.sh",
+    "test:oom": "node --test tests/test_oom_error.mjs",
     "test:browser": "node tests/browser_smoke.mjs",
     "test:tokenizer": "HF_HUB_OFFLINE=1 node tests/test_tokenizer_parity.mjs",
     "test:real": "HF_HUB_OFFLINE=1 node tests/browser_real_models.mjs",

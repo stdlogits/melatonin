@@ -410,6 +410,7 @@ function classifyGpuError(err: unknown, ctx?: MelatoninContext): unknown {
     return new MelatoninGpuError("DEVICE_LOST", msg, { reason, cause: err });
   }
   if (code === "OUT_OF_MEMORY") {
+    ctx?._takeOomError();
     return new MelatoninGpuError("OUT_OF_MEMORY", msg, { cause: err });
   }
   if (ctx?.isDeviceLost) {
@@ -420,7 +421,8 @@ function classifyGpuError(err: unknown, ctx?: MelatoninContext): unknown {
       { reason: info?.reason ?? reason, cause: err },
     );
   }
-  const oom = ctx?.lastOomError;
+  // Taken, not peeked: an out-of-memory error already reported must not relabel a later failure.
+  const oom = ctx?._takeOomError();
   if (oom) {
     return new MelatoninGpuError("OUT_OF_MEMORY", `GPU out of memory: ${oom}`, { cause: err });
   }
@@ -653,8 +655,14 @@ export class MelatoninContext {
     return (this._inner.device_lost_info() as DeviceLostInfo | null) ?? null;
   }
 
+  /** The out-of-memory message no failed call has reported yet. */
   get lastOomError(): string | null {
     return this._inner.last_oom_error() ?? null;
+  }
+
+  /** @internal */
+  _takeOomError(): string | null {
+    return this._inner.take_last_oom_error() ?? null;
   }
 
   /** Register a callback invoked once when the device is lost (or immediately if already lost). Returns an unsubscribe function. */

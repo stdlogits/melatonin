@@ -2,6 +2,15 @@
 
 All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin-wasm`, and `@stdlogits/melatonin`) are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Natively, flushing evicted pool buffers no longer destroys one another thread is still encoding with, which dropped that submit and left zeros.
+- `generate_greedy` destroys its session and hook buffers.
+- Python `head_weights` shapes `q` and `k` by `key_dim`, so DeltaNet layers no longer fail.
+- An out-of-memory error is reported by one failed call rather than by every later one.
+- The buffer pool keeps only the latest 8 attention-pattern sizes, so decoding no longer keeps one per sequence length.
+
 ## [0.5.4] - 2026-12-15
 
 ### Fixed

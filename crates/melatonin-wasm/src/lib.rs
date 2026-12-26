@@ -239,6 +239,11 @@ impl WasmGpuContext {
         self.inner.last_oom_error()
     }
 
+    /// The pending out-of-memory message, cleared so it is reported once.
+    pub fn take_last_oom_error(&self) -> Option<String> {
+        self.inner.take_last_oom_error()
+    }
+
     /// Resolves with `{ reason, message }` when the underlying WebGPU device is lost.
     pub async fn wait_device_lost(&self) -> Result<JsValue, JsValue> {
         let info = self.inner.wait_device_lost_async().await;

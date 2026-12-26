@@ -63,3 +63,4 @@ jobs:
           fi
       - run: npm ci
       - run: CARGO_HOME="$HOME/.cargo" ./scripts/check_wasm_dist.sh
+      - run: npm run test:oom
