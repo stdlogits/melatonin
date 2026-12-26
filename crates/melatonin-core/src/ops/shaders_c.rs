@@ -199,6 +199,103 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Each row's own tokens: `out[row, j] = scores[row, ids[row, j] - col_offset]` where this shard
+/// holds that token. NaN reads as the top-k reads it.
+pub const ROW_ID_GATHER_WGSL: &str = r#"
+struct Uniforms {
+    n_rows: u32,
+    cols: u32,
+    m: u32,
+    col_offset: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> scores: array<f32>;
+@group(0) @binding(2) var<storage, read> ids: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * 65535u * 64u;
+    if (idx >= u.n_rows * u.m) { return; }
+    let tok = ids[idx];
+    if (tok >= u.col_offset && tok < u.col_offset + u.cols) {
+        let v = scores[(idx / u.m) * u.cols + (tok - u.col_offset)];
+        out[idx] = select(v, -3.402823466e+38, v != v || v < -3.402823466e+38);
+    }
+}
+"#;
+
+/// Adds to `counts[row, j]` the shard's scores strictly greater than `targets[row, j]` (`m <= 9`),
+/// one workgroup per `(row, block of 2048 columns)`.
+pub const ROW_ID_RANK_WGSL: &str = r#"
+struct Uniforms {
+    n_rows: u32,
+    cols: u32,
+    m: u32,
+    n_blocks: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> scores: array<f32>;
+@group(0) @binding(2) var<storage, read> targets: array<f32>;
+@group(0) @binding(3) var<storage, read_write> counts: array<atomic<u32>>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let job = wg.y * u.grid_x + wg.x;
+    if (job >= u.n_rows * u.n_blocks) { return; }
+    let row = job / u.n_blocks;
+    let blk = job - row * u.n_blocks;
+    var mine: array<f32, 9>;
+    var n: array<u32, 9>;
+    for (var j = 0u; j < u.m; j++) { mine[j] = targets[row * u.m + j]; }
+    let end = min((blk + 1u) * 2048u, u.cols);
+    for (var c = blk * 2048u + lid.x; c < end; c += 256u) {
+        var v = scores[row * u.cols + c];
+        if (v != v) { v = -3.402823466e+38; }
+        for (var j = 0u; j < u.m; j++) {
+            if (v > mine[j]) { n[j] += 1u; }
+        }
+    }
+    for (var j = 0u; j < u.m; j++) {
+        if (n[j] != 0u) { atomicAdd(&counts[row * u.m + j], n[j]); }
+    }
+}
+"#;
+
+/// Sets the dropped ids of an S-lens shard to -inf, after their footprints have been read
+/// (`FOOTPRINT_AFFINE_WGSL` does both at once when no row asks for a token).
+pub const FOOTPRINT_MASK_WGSL: &str = r#"
+struct Uniforms {
+    n_rows: u32,
+    cols: u32,
+    col_offset: u32,
+    _pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read_write> scores: array<f32>;
+@group(0) @binding(2) var<storage, read> dropped: array<u32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * 65535u * 256u;
+    if (idx >= u.n_rows * u.cols) { return; }
+    let tok = u.col_offset + idx % u.cols;
+    if (((dropped[tok >> 5u] >> (tok & 31u)) & 1u) != 0u) {
+        scores[idx] = -3.402823466e+38;
+    }
+}
+"#;
+
 /// S-lens footprint affine post-processing per vocab shard:
 /// `z[row, c] = (scale_e * dot[row, c] - u_dot_mean[row]) * inv_denom[row]`, with masked IDs -> -inf.
 /// The mask is one bit per vocabulary id (`dropped[t >> 5]` bit `t & 31`).

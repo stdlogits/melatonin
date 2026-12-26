@@ -110,7 +110,7 @@ export class WasmModel {
     head_write_grams(layer: number, gamma: Float32Array | number[] | null | undefined, centred: boolean): Promise<Float32Array>;
     info(): any;
     lens_read(vectors: Float32Array | number[], n_rows: number, lens_matrix: Float32Array | null | undefined, top_k: number, probe_token_ids: Uint32Array | number[]): Promise<any>;
-    lens_read_layers(vectors: Float32Array | number[], n_layers: number, lens_matrices: WasmLensMatrixList | null | undefined, top_k: number, probe_token_ids: Uint32Array | number[], aggregate_top_w?: number | null): Promise<any>;
+    lens_read_layers(vectors: Float32Array | number[], n_layers: number, lens_matrices: WasmLensMatrixList | null | undefined, top_k: number, probe_token_ids: Uint32Array | number[], aggregate_top_w?: number | null, row_token_ids?: Uint32Array | number[] | null): Promise<any>;
     lens_read_with_matrix(vectors: Float32Array | number[], n_rows: number, lens_matrix: WasmLensMatrix, layer: number, top_k: number, probe_token_ids: Uint32Array | number[]): Promise<any>;
     /**
      * Rows through resident lens matrices, one entry of `lens_matrices` per block of rows
@@ -140,8 +140,8 @@ export class WasmModel {
     prepare_hooks(hooks_json?: string | null, hook_buffers?: Array<any> | null): WasmPreparedHookProgram;
     read_attn_rows(tokens: Uint32Array | number[], batch_size: number, layer: number, heads: Uint32Array | number[], positions: Uint32Array | number[]): Promise<any>;
     reset_pool_peak(): void;
-    s_lens_footprint(vectors: Float32Array | number[], n_rows: number, mean_e: Float32Array | number[], k_matrix: Float32Array | null | undefined, neutral_mean: Float32Array | null | undefined, cov_e: Float32Array | null | undefined, var_u: Float32Array | null | undefined, mask_ids: Uint32Array | number[], top_k: number, probe_token_ids: Uint32Array | number[]): Promise<any>;
-    s_lens_footprint_with_matrix(vectors: Float32Array | number[], n_rows: number, mean_e: Float32Array | number[], k_matrix: WasmLensMatrix, layer: number, neutral_mean: Float32Array | null | undefined, cov_e: Float32Array | null | undefined, var_u: Float32Array | null | undefined, mask_ids: Uint32Array | number[], top_k: number, probe_token_ids: Uint32Array | number[]): Promise<any>;
+    s_lens_footprint(vectors: Float32Array | number[], n_rows: number, mean_e: Float32Array | number[], k_matrix: Float32Array | null | undefined, neutral_mean: Float32Array | null | undefined, cov_e: Float32Array | null | undefined, var_u: Float32Array | null | undefined, mask_ids: Uint32Array | number[], top_k: number, probe_token_ids: Uint32Array | number[], row_token_ids?: Uint32Array | number[] | null): Promise<any>;
+    s_lens_footprint_with_matrix(vectors: Float32Array | number[], n_rows: number, mean_e: Float32Array | number[], k_matrix: WasmLensMatrix, layer: number, neutral_mean: Float32Array | null | undefined, cov_e: Float32Array | null | undefined, var_u: Float32Array | null | undefined, mask_ids: Uint32Array | number[], top_k: number, probe_token_ids: Uint32Array | number[], row_token_ids?: Uint32Array | number[] | null): Promise<any>;
     sae_decode(sae: WasmSae, acts: Float32Array | number[], n_rows: number): Promise<Float32Array>;
     sae_encode(sae: WasmSae, x: Float32Array | number[], n_rows: number): Promise<Float32Array>;
     sae_encode_topk(sae: WasmSae, x: Float32Array | number[], n_rows: number, top_k: number): Promise<any>;
@@ -299,7 +299,7 @@ export interface InitOutput {
     readonly wasmmodel_head_write_grams: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmodel_info: (a: number) => [number, number, number];
     readonly wasmmodel_lens_read: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
-    readonly wasmmodel_lens_read_layers: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
+    readonly wasmmodel_lens_read_layers: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => any;
     readonly wasmmodel_lens_read_with_matrix: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
     readonly wasmmodel_lens_transport: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmodel_memory_stats: (a: number) => [number, number, number];
@@ -314,8 +314,8 @@ export interface InitOutput {
     readonly wasmmodel_prepare_hooks: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmmodel_read_attn_rows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
     readonly wasmmodel_reset_pool_peak: (a: number) => void;
-    readonly wasmmodel_s_lens_footprint: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => any;
-    readonly wasmmodel_s_lens_footprint_with_matrix: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number) => any;
+    readonly wasmmodel_s_lens_footprint: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number) => any;
+    readonly wasmmodel_s_lens_footprint_with_matrix: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number) => any;
     readonly wasmmodel_sae_decode: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmodel_sae_encode: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmodel_sae_encode_topk: (a: number, b: number, c: number, d: number, e: number, f: number) => any;

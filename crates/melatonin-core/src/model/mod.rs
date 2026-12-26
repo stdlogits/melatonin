@@ -837,6 +837,31 @@ impl LoadedModel {
         probe_token_ids: &[u32],
         aggregate_top_w: Option<usize>,
     ) -> Result<MultiLayerLensReadResult> {
+        self.lens_read_layers_ranked_async(
+            vectors,
+            n_layers,
+            lens_matrices,
+            top_k,
+            probe_token_ids,
+            aggregate_top_w,
+            &[],
+        )
+        .await
+    }
+
+    /// `lens_read_layers_async`, and each row's own tokens (`row_token_ids [n_layers, m]`,
+    /// `m <= 9`): their probability, and their rank by the logits the top-k ranks.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lens_read_layers_ranked_async(
+        &self,
+        vectors: &[f32],
+        n_layers: usize,
+        lens_matrices: &[Option<&Matrix>],
+        top_k: usize,
+        probe_token_ids: &[u32],
+        aggregate_top_w: Option<usize>,
+        row_token_ids: &[u32],
+    ) -> Result<MultiLayerLensReadResult> {
         self.ctx().check_not_lost()?;
         let d = self.info().hidden_size;
         if n_layers == 0 {
@@ -878,6 +903,7 @@ impl LoadedModel {
             top_k,
             probe_token_ids,
             aggregate_top_w,
+            row_token_ids,
         )
         .await
     }
@@ -922,6 +948,40 @@ impl LoadedModel {
         mask_ids: &[u32],
         top_k: usize,
         probe_token_ids: &[u32],
+    ) -> Result<FootprintReadResult> {
+        self.s_lens_footprint_ranked_async(
+            vectors,
+            n_rows,
+            k_matrix,
+            neutral_mean,
+            mean_e,
+            cov_e,
+            var_u,
+            mask_ids,
+            top_k,
+            probe_token_ids,
+            &[],
+        )
+        .await
+    }
+
+    /// `s_lens_footprint_with_matrix_async`, and each row's own tokens
+    /// (`row_token_ids [n_rows, m]`, `m <= 9`): their footprint, and their rank among the
+    /// unmasked tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn s_lens_footprint_ranked_async(
+        &self,
+        vectors: &[f32],
+        n_rows: usize,
+        k_matrix: Option<&Matrix>,
+        neutral_mean: Option<&[f32]>,
+        mean_e: &[f32],
+        cov_e: Option<&[f32]>,
+        var_u: Option<&[f32]>,
+        mask_ids: &[u32],
+        top_k: usize,
+        probe_token_ids: &[u32],
+        row_token_ids: &[u32],
     ) -> Result<FootprintReadResult> {
         let d = self.info().hidden_size;
         if vectors.len() != n_rows * d {
@@ -1039,6 +1099,7 @@ impl LoadedModel {
                 mask_ids,
                 top_k,
                 probe_token_ids,
+                row_token_ids,
             )
             .await
     }
@@ -1072,6 +1133,19 @@ impl LoadedModel {
         ))
     }
 
+    /// A host `K [d_model, d_model]` as the footprint reads project through it.
+    pub fn footprint_matrix(&self, k: &[f32]) -> Result<Matrix> {
+        let d = self.info().hidden_size;
+        if k.len() != d * d {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "k_matrix len {} != d_model^2 ({})",
+                k.len(),
+                d * d
+            )));
+        }
+        Matrix::from_f32(self.ctx(), "sl-k", d, d, k)
+    }
+
     /// S-lens footprint read (`z_L(v) = (s_E*(u·E[v]) - u·mean_E) / sqrt(max(var_u, 1e-30))`).
     /// - `vectors`: `[n_rows, d_model]` site activations `h`.
     /// - `neutral_mean`: optional `[d_model]` centering vector subtracted from `h`.
@@ -1096,20 +1170,7 @@ impl LoadedModel {
         top_k: usize,
         probe_token_ids: &[u32],
     ) -> Result<FootprintReadResult> {
-        let d = self.info().hidden_size;
-        let k_mat_opt = match k_matrix {
-            Some(k_mat) => {
-                if k_mat.len() != d * d {
-                    return Err(MelatoninError::ShapeMismatch(format!(
-                        "k_matrix len {} != d_model^2 ({})",
-                        k_mat.len(),
-                        d * d
-                    )));
-                }
-                Some(Matrix::from_f32(self.ctx(), "sl-k", d, d, k_mat)?)
-            }
-            None => None,
-        };
+        let k_mat_opt = k_matrix.map(|k| self.footprint_matrix(k)).transpose()?;
         self.s_lens_footprint_with_matrix_async(
             vectors,
             n_rows,

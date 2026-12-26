@@ -1013,7 +1013,7 @@ export class MelatoninModel {
             }
         }
         return wrapGpuCall(this.ctx, async () => {
-            return (await this.inner.lens_read_layers(vecArr, nLayers, matList, topK, probes, aggW));
+            return (await this.inner.lens_read_layers(vecArr, nLayers, matList, topK, probes, aggW, opts.rowTokenIds ? Uint32Array.from(opts.rowTokenIds) : undefined));
         });
     }
     /**
@@ -1041,11 +1041,12 @@ export class MelatoninModel {
                 : Uint32Array.from(opts.probeTokenIds)
             : new Uint32Array(0);
         const topK = opts.topK ?? 10;
+        const rowIds = opts.rowTokenIds ? Uint32Array.from(opts.rowTokenIds) : undefined;
         return wrapGpuCall(this.ctx, async () => {
             if (opts.kMatrix instanceof MelatoninLensMatrix) {
-                return (await this.inner.s_lens_footprint_with_matrix(vecArr, nRows, toF32(meanE), opts.kMatrix._inner, opts.kLayer ?? 0, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes));
+                return (await this.inner.s_lens_footprint_with_matrix(vecArr, nRows, toF32(meanE), opts.kMatrix._inner, opts.kLayer ?? 0, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes, rowIds));
             }
-            return (await this.inner.s_lens_footprint(vecArr, nRows, toF32(meanE), opts.kMatrix ? toF32(opts.kMatrix) : undefined, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes));
+            return (await this.inner.s_lens_footprint(vecArr, nRows, toF32(meanE), opts.kMatrix ? toF32(opts.kMatrix) : undefined, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes, rowIds));
         });
     }
     /**

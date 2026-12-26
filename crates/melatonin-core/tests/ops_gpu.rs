@@ -2839,6 +2839,7 @@ fn test_v054_s_lens_footprint_mask_bits_across_shards() {
         &mask_ids,
         top_k,
         &probes,
+        &[],
     ))
     .unwrap();
     assert_eq!(res.top_k, top_k);
@@ -2872,6 +2873,133 @@ fn test_v054_s_lens_footprint_mask_bits_across_shards() {
             }
         }
     }
+    assert!(res.row_scores.is_empty() && res.row_ranks.is_empty());
+
+    // Each row's own tokens: its top-1, the same in the other shard's twin rows (the embedding
+    // repeats every 31 ids, so there are ties), a low one and two dropped ids.
+    let m = 6usize;
+    let row_ids: Vec<u32> = (0..n_rows)
+        .flat_map(|r| {
+            let top = res.top_ids[r * top_k];
+            [top, (top + 93) % v as u32, 2, 97, 95, 1]
+        })
+        .collect();
+    let ranked = pollster::block_on(ops.s_lens_footprint_async(
+        &u,
+        &u_dot_mean,
+        &inv_denom,
+        &embed,
+        scale_e,
+        &mask_ids,
+        top_k,
+        &[],
+        &row_ids,
+    ))
+    .unwrap();
+    assert_eq!(
+        ranked.top_ids, res.top_ids,
+        "asking for ids changes nothing"
+    );
+    assert_eq!(ranked.top_scores, res.top_scores);
+    for r in 0..n_rows {
+        let z = |t: usize| -> f64 {
+            let dot: f64 = (0..d)
+                .map(|j| (u_data[r * d + j] as f64) * (e_data[t * d + j] as f64))
+                .sum();
+            ((scale_e as f64) * dot - u_dot_mean[r] as f64) * inv_denom[r] as f64
+        };
+        for j in 0..m {
+            let id = row_ids[r * m + j] as usize;
+            let above = (0..v).filter(|&t| !dropped(t) && z(t) > z(id)).count();
+            assert!(
+                (ranked.row_scores[r * m + j] as f64 - z(id)).abs() < 1e-5,
+                "row {r} id {id}"
+            );
+            assert_eq!(
+                ranked.row_ranks[r * m + j] as usize,
+                above,
+                "row {r} id {id}"
+            );
+        }
+        assert_eq!(ranked.row_ranks[r * m], 0);
+    }
+}
+
+/// Each row's own tokens through the multi-layer lens read, against a CPU count: two lm_head
+/// shards, small integers throughout so every logit is exact and equal ones are ties.
+#[test]
+fn test_v055_lens_read_row_token_ranks() {
+    let ctx = GpuContext::new_blocking().expect("gpu context");
+    let ops = Ops::new(ctx.clone());
+
+    let (n_rows, d, v, split) = (5usize, 8usize, 4500usize, 3000usize);
+    let w: Vec<f32> = (0..v * d)
+        // Ids 1000 apart share a row, so each logit appears in both shards.
+        .map(|i| (((i / d % 1000) * 37 + (i % d) * 11) % 19) as f32 - 9.0)
+        .collect();
+    let c0 = Matrix::from_f32(&ctx, "lm0", split, d, &w[..split * d]).unwrap();
+    let c1 = Matrix::from_f32(&ctx, "lm1", v - split, d, &w[split * d..]).unwrap();
+    let chunk = |m: &Matrix, row_start: usize| melatonin_core::tensor::MatrixChunk {
+        buffer: std::sync::Arc::clone(&m.chunks[0].buffer),
+        scales: None,
+        row_start,
+        rows: m.rows,
+        cols: d,
+    };
+    let lm_head = Matrix {
+        rows: v,
+        cols: d,
+        dtype: melatonin_core::WeightDtype::F32,
+        chunks: vec![chunk(&c0, 0), chunk(&c1, split)],
+    };
+    let rows: Vec<f32> = (0..n_rows * d)
+        .map(|i| ((i * 7 + 3) % 5) as f32 - 2.0)
+        .collect();
+    let logit =
+        |r: usize, t: usize| -> f32 { (0..d).map(|j| rows[r * d + j] * w[t * d + j]).sum() };
+    let read = |row_ids: &[u32]| {
+        let vecs = Tensor::from_f32_slice(&ctx, "rank-rows", vec![n_rows, d], &rows).unwrap();
+        let uniforms = ops.new_uniform_arena();
+        let encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        pollster::block_on(ops.finish_vocab_lens_read_layers_async(
+            encoder,
+            uniforms,
+            &vecs,
+            &lm_head,
+            None,
+            4,
+            &[],
+            None,
+            row_ids,
+        ))
+    };
+    let plain = read(&[]).unwrap();
+    assert!(plain.row_probs.is_empty() && plain.row_ranks.is_empty());
+    let m = 4usize;
+    let row_ids: Vec<u32> = (0..n_rows)
+        .flat_map(|r| {
+            let top = plain.top_ids[r * 4];
+            // The top-1, a twin of it in the other rows (tied, so also rank 0), and both shards.
+            [top, (top + 1000) % v as u32, 7, (split + r) as u32]
+        })
+        .collect();
+    let res = read(&row_ids).unwrap();
+    assert_eq!(res.top_ids, plain.top_ids);
+    for r in 0..n_rows {
+        for j in 0..m {
+            let id = row_ids[r * m + j] as usize;
+            let at = logit(r, id);
+            let above = (0..v).filter(|&t| logit(r, t) > at).count();
+            assert_eq!(res.row_ranks[r * m + j] as usize, above, "row {r} id {id}");
+            let p = (at - res.logsumexp[r]).exp();
+            assert!((res.row_probs[r * m + j] - p).abs() <= 1e-6 * p.max(1.0));
+        }
+        assert_eq!(&res.row_ranks[r * m..r * m + 2], &[0, 0], "row {r}");
+    }
+    assert!(read(&vec![v as u32; n_rows]).is_err());
+    assert!(read(&[0; 7]).is_err());
 }
 
 fn host_exact_top_k(
@@ -3231,6 +3359,7 @@ fn test_v05_multi_layer_lens_read_and_fused_aggregate() {
         top_k,
         &probes,
         Some(agg_w),
+        &[],
     ))
     .unwrap();
 
@@ -3369,6 +3498,7 @@ fn test_v05_multi_layer_lens_read_and_fused_aggregate() {
         1, // per-layer top_k = 1 NEVER sees token 100!
         &[],
         Some(5),
+        &[],
     ))
     .unwrap();
     for (l, &top_id) in fl_res.top_ids.iter().enumerate().take(fl_l) {

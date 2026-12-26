@@ -1225,6 +1225,7 @@ impl WasmModel {
         top_k: usize,
         probe_token_ids: &[u32],
         aggregate_top_w: Option<usize>,
+        row_token_ids: Option<Vec<u32>>,
     ) -> Result<JsValue, JsValue> {
         let refs: Vec<Option<&melatonin_core::Matrix>> = match &lens_matrices {
             Some(list) => list.entries.iter().map(|m| m.as_ref()).collect(),
@@ -1232,13 +1233,14 @@ impl WasmModel {
         };
         let res = self
             .model
-            .lens_read_layers_async(
+            .lens_read_layers_ranked_async(
                 vectors,
                 n_layers,
                 &refs,
                 top_k,
                 probe_token_ids,
                 aggregate_top_w,
+                row_token_ids.as_deref().unwrap_or_default(),
             )
             .await
             .map_err(core_err)?;
@@ -1272,6 +1274,16 @@ impl WasmModel {
             &obj,
             &JsValue::from_str("logsumexp"),
             &Float32Array::from(res.logsumexp.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("rowProbs"),
+            &Float32Array::from(res.row_probs.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("rowRanks"),
+            &Uint32Array::from(res.row_ranks.as_slice()),
         )?;
         match res.aggregate {
             Some(agg) => {
@@ -1334,6 +1346,16 @@ impl WasmModel {
         )?;
         Reflect::set(
             &obj,
+            &JsValue::from_str("rowScores"),
+            &Float32Array::from(res.row_scores.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("rowRanks"),
+            &Uint32Array::from(res.row_ranks.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
             &JsValue::from_str("probeScores"),
             &Float32Array::from(res.probe_scores.as_slice()),
         )?;
@@ -1353,17 +1375,21 @@ impl WasmModel {
         mask_ids: &[u32],
         top_k: usize,
         probe_token_ids: &[u32],
+        row_token_ids: Option<Vec<u32>>,
     ) -> Result<JsValue, JsValue> {
-        let km = k_matrix.map(|a| a.to_vec());
+        let km = k_matrix
+            .map(|a| self.model.footprint_matrix(&a.to_vec()))
+            .transpose()
+            .map_err(js_err)?;
         let nm = neutral_mean.map(|a| a.to_vec());
         let ce = cov_e.map(|a| a.to_vec());
         let vu = var_u.map(|a| a.to_vec());
         let res = self
             .model
-            .s_lens_footprint_async(
+            .s_lens_footprint_ranked_async(
                 vectors,
                 n_rows,
-                km.as_deref(),
+                km.as_ref(),
                 nm.as_deref(),
                 mean_e,
                 ce.as_deref(),
@@ -1371,6 +1397,7 @@ impl WasmModel {
                 mask_ids,
                 top_k,
                 probe_token_ids,
+                row_token_ids.as_deref().unwrap_or_default(),
             )
             .await
             .map_err(js_err)?;
@@ -1391,6 +1418,7 @@ impl WasmModel {
         mask_ids: &[u32],
         top_k: usize,
         probe_token_ids: &[u32],
+        row_token_ids: Option<Vec<u32>>,
     ) -> Result<JsValue, JsValue> {
         let mat = k_matrix.inner.layer(layer).map_err(js_err)?;
         let nm = neutral_mean.map(|a| a.to_vec());
@@ -1398,7 +1426,7 @@ impl WasmModel {
         let vu = var_u.map(|a| a.to_vec());
         let res = self
             .model
-            .s_lens_footprint_with_matrix_async(
+            .s_lens_footprint_ranked_async(
                 vectors,
                 n_rows,
                 Some(mat),
@@ -1409,6 +1437,7 @@ impl WasmModel {
                 mask_ids,
                 top_k,
                 probe_token_ids,
+                row_token_ids.as_deref().unwrap_or_default(),
             )
             .await
             .map_err(js_err)?;

@@ -12,13 +12,13 @@ use crate::device::{GpuContext, UniformArena};
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders_c::{
-    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, HEAD_WRITE_GRAMS_WGSL, LENS_AGG_BLOCK_TOPK_WGSL,
-    LENS_AGG_GATHER_PROBS_WGSL, LENS_MATVEC_ROW_WGSL, LENS_MERGE_TOPK_WGSL, LENS_ROW_LSE_WGSL,
-    LOGITS_RADIX_HIST_WGSL, LOGITS_SPARSE_ADJUST_WGSL, LOGITS_THRESHOLD_GATHER_WGSL,
-    LOGITS_TIE_BLOCK_COUNT_WGSL, MATRIX_COL_DOTS_WGSL, MATRIX_GATHER_COLS_Q4F32_WGSL,
-    MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_Q4F32_WGSL, MATRIX_GATHER_ROWS_WGSL,
-    PREPARE_HEAD_WRITES_WGSL, SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL,
-    VOCAB_GATHER_COLS_WGSL,
+    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, FOOTPRINT_MASK_WGSL, HEAD_WRITE_GRAMS_WGSL,
+    LENS_AGG_BLOCK_TOPK_WGSL, LENS_AGG_GATHER_PROBS_WGSL, LENS_MATVEC_ROW_WGSL,
+    LENS_MERGE_TOPK_WGSL, LENS_ROW_LSE_WGSL, LOGITS_RADIX_HIST_WGSL, LOGITS_SPARSE_ADJUST_WGSL,
+    LOGITS_THRESHOLD_GATHER_WGSL, LOGITS_TIE_BLOCK_COUNT_WGSL, MATRIX_COL_DOTS_WGSL,
+    MATRIX_GATHER_COLS_Q4F32_WGSL, MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_Q4F32_WGSL,
+    MATRIX_GATHER_ROWS_WGSL, PREPARE_HEAD_WRITES_WGSL, ROW_ID_GATHER_WGSL, ROW_ID_RANK_WGSL,
+    SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
 };
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Matrix, StagingArena, Tensor, WeightDtype};
@@ -411,6 +411,10 @@ pub struct MultiLayerLensReadResult {
     pub probe_probs: Vec<f32>,
     /// Exact full-vocabulary `logsumexp` per layer (`[n_layers]`).
     pub logsumexp: Vec<f32>,
+    /// Flattened `[n_layers, m]` probabilities of each row's own tokens (empty when none asked).
+    pub row_probs: Vec<f32>,
+    /// Flattened `[n_layers, m]` ranks of those tokens: how many have a strictly greater logit.
+    pub row_ranks: Vec<u32>,
     /// Present when `aggregate_top_w` is `Some(w)` with `w > 0`.
     pub aggregate: Option<LensAggregateResult>,
 }
@@ -423,6 +427,18 @@ pub struct FootprintReadResult {
     pub top_ids: Vec<u32>,
     pub top_scores: Vec<f32>,
     pub probe_scores: Vec<f32>,
+    /// Flattened `[n_rows, m]` footprints of each row's own tokens, the mask aside.
+    pub row_scores: Vec<f32>,
+    /// Flattened `[n_rows, m]` ranks: how many unmasked tokens have a strictly greater footprint.
+    pub row_ranks: Vec<u32>,
+}
+
+struct RowIds {
+    n_rows: usize,
+    m: usize,
+    ids: Tensor,
+    targets: Tensor,
+    counts: Tensor,
 }
 
 /// GPU-resident Sparse Autoencoder weights (supports both ReLU and JumpReLU, optional `b_dec`
@@ -1101,6 +1117,157 @@ impl Ops {
         })
     }
 
+    /// The buffers a read of each row's own tokens goes through: `ids [n_rows, m]`, `m` from 0
+    /// (no buffers) to 9.
+    fn row_ids(&self, ids: &[u32], n_rows: usize, vocab: usize) -> Result<Option<RowIds>> {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let m = ids.len() / n_rows.max(1);
+        if n_rows == 0 || !ids.len().is_multiple_of(n_rows) || m > 9 {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "row token ids ({}) must be {n_rows} rows of 1 to 9",
+                ids.len()
+            )));
+        }
+        if let Some(id) = ids.iter().find(|&&id| id as usize >= vocab) {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "row token id {id} is outside the vocabulary of {vocab}"
+            )));
+        }
+        let shape = vec![n_rows, m];
+        Ok(Some(RowIds {
+            n_rows,
+            m,
+            ids: Tensor::from_u32_slice(&self.ctx, "row-ids", shape.clone(), ids)?,
+            targets: Tensor::from_f32_slice(
+                &self.ctx,
+                "row-id-scores",
+                shape.clone(),
+                &vec![f32::NEG_INFINITY; ids.len()],
+            )?,
+            counts: Tensor::from_u32_slice(&self.ctx, "row-id-ranks", shape, &vec![0; ids.len()])?,
+        }))
+    }
+
+    fn encode_kernel(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        (label, wgsl): (&'static str, &'static str),
+        (uniform, offset): (wgpu::BindingResource<'_>, u32),
+        buffers: &[(&wgpu::Buffer, bool)],
+        (wx, wy): (u32, u32),
+    ) {
+        let mut entries = vec![bgl_uniform_dynamic(0)];
+        let mut bound = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform,
+        }];
+        for (binding, (buffer, read_only)) in (1..).zip(buffers) {
+            entries.push(bgl_storage(binding, *read_only));
+            bound.push(wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            });
+        }
+        let cached = self
+            .kernels
+            .get_or_compile_with_layout(label, wgsl, "main", &entries);
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &cached.bind_group_layout,
+                entries: &bound,
+            });
+        let mut pass = self.begin_pass(encoder, label);
+        pass.set_pipeline(&cached.pipeline);
+        pass.set_bind_group(0, &bg, &[offset]);
+        pass.dispatch_workgroups(wx, wy, 1);
+    }
+
+    fn encode_row_gather(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        scores: &Tensor,
+        cols: usize,
+        col_offset: usize,
+        rows: &RowIds,
+    ) {
+        let u = [rows.n_rows, cols, rows.m, col_offset].map(|x| x as u32);
+        let (uc, uo) = uniforms.push(&u);
+        self.encode_kernel(
+            encoder,
+            ("row-id-gather", ROW_ID_GATHER_WGSL),
+            (uniforms.binding(uc), uo),
+            &[
+                (scores.buffer(), true),
+                (rows.ids.buffer(), true),
+                (rows.targets.buffer(), false),
+            ],
+            dispatch_2d(rows.n_rows * rows.m, 64),
+        );
+    }
+
+    fn encode_row_rank(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        scores: &Tensor,
+        cols: usize,
+        rows: &RowIds,
+    ) {
+        let n_blocks = cols.div_ceil(2048);
+        let (wx, wy, grid_x) = dispatch_rows(rows.n_rows * n_blocks);
+        let u = [
+            rows.n_rows,
+            cols,
+            rows.m,
+            n_blocks,
+            grid_x as usize,
+            0,
+            0,
+            0,
+        ]
+        .map(|x| x as u32);
+        let (uc, uo) = uniforms.push(&u);
+        self.encode_kernel(
+            encoder,
+            ("row-id-rank", ROW_ID_RANK_WGSL),
+            (uniforms.binding(uc), uo),
+            &[
+                (scores.buffer(), true),
+                (rows.targets.buffer(), true),
+                (rows.counts.buffer(), false),
+            ],
+            (wx, wy),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_footprint_mask(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        scores: &Tensor,
+        dropped: &Tensor,
+        n_rows: usize,
+        cols: usize,
+        col_offset: usize,
+    ) {
+        let u = [n_rows, cols, col_offset, 0].map(|x| x as u32);
+        let (uc, uo) = uniforms.push(&u);
+        self.encode_kernel(
+            encoder,
+            ("footprint-mask", FOOTPRINT_MASK_WGSL),
+            (uniforms.binding(uc), uo),
+            &[(scores.buffer(), false), (dropped.buffer(), true)],
+            dispatch_2d(n_rows * cols, 256),
+        );
+    }
+
     /// Project row `l` of `vectors [L, d]` through optional f32 `[d, d]` lens matrix `J_l`
     /// (`mapped[l] = vectors[l] @ J_l^T`, or direct copy when `J_l` is `None`), all encoded into
     /// a single `CommandEncoder`.
@@ -1233,6 +1400,7 @@ impl Ops {
         top_k: usize,
         probe_token_ids: &[u32],
         aggregate_top_w: Option<usize>,
+        row_token_ids: &[u32],
     ) -> Result<MultiLayerLensReadResult> {
         let shape = normed_vectors.shape();
         if shape.len() != 2 || shape[0] == 0 {
@@ -1347,8 +1515,10 @@ impl Ops {
             None
         };
 
+        let row_ids = self.row_ids(row_token_ids, n_layers, vocab_size)?;
+
         // Pass 1: Batched [L, d] @ lm_head_chunk^T + softcap + block stats/topk + probe gathers.
-        // Keep chunk_logits alive only when aggregate_top_w is requested.
+        // Keep chunk_logits alive only for a second pass (the aggregate, the rows' ranks).
         let mut kept_chunk_logits: Vec<(Tensor, usize, usize, usize, usize)> = Vec::new();
         for (ci, chunk) in lm_head.chunks.iter().enumerate() {
             let (blk_offset, nb) = chunk_blocks[ci];
@@ -1471,8 +1641,25 @@ impl Ops {
                 pass.dispatch_workgroups(wx, wy, 1);
             }
 
-            if agg_w.is_some() {
+            if let Some(ids) = &row_ids {
+                self.encode_row_gather(
+                    &mut encoder,
+                    &mut uniforms,
+                    &chunk_logits,
+                    chunk.rows,
+                    chunk.row_start,
+                    ids,
+                );
+            }
+
+            if agg_w.is_some() || row_ids.is_some() {
                 kept_chunk_logits.push((chunk_logits, chunk.rows, chunk.row_start, blk_offset, nb));
+            }
+        }
+
+        if let Some(ids) = &row_ids {
+            for (chunk_logits, chunk_rows, ..) in &kept_chunk_logits {
+                self.encode_row_rank(&mut encoder, &mut uniforms, chunk_logits, *chunk_rows, ids);
             }
         }
 
@@ -1792,7 +1979,10 @@ impl Ops {
         let mut hint = row_lse.byte_size()
             + final_top_ids.byte_size()
             + final_top_probs.byte_size()
-            + probe_out.as_ref().map_or(0, Tensor::byte_size);
+            + probe_out.as_ref().map_or(0, Tensor::byte_size)
+            + row_ids
+                .as_ref()
+                .map_or(0, |r| r.targets.byte_size() + r.counts.byte_size());
         if let Some((_, ref a_ids, ref a_str, ref a_lp)) = agg_tensors {
             hint += a_ids.byte_size() + a_str.byte_size() + a_lp.byte_size();
         }
@@ -1813,6 +2003,12 @@ impl Ops {
         let sl_probes = probe_out
             .as_ref()
             .map(|p| arena.stage_copy(&mut encoder, p.buffer(), 0, p.byte_size()));
+        let sl_rows = row_ids.as_ref().map(|r| {
+            (
+                arena.stage_copy(&mut encoder, r.targets.buffer(), 0, r.targets.byte_size()),
+                arena.stage_copy(&mut encoder, r.counts.buffer(), 0, r.counts.byte_size()),
+            )
+        });
         let sl_agg = agg_tensors.as_ref().map(|(w, a_ids, a_str, a_lp)| {
             (
                 *w,
@@ -1865,8 +2061,29 @@ impl Ops {
                     ))
                     .to_vec(),
                 });
+                let (row_probs, row_ranks) = match sl_rows {
+                    Some((sl_logits, sl_counts)) => {
+                        let logits: &[f32] =
+                            bytemuck::cast_slice(StagingArena::slice_bytes(chunks, sl_logits));
+                        let m = logits.len() / n_layers;
+                        (
+                            logits
+                                .iter()
+                                .enumerate()
+                                .map(|(i, v)| (v - logsumexp[i / m]).exp())
+                                .collect(),
+                            bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(
+                                chunks, sl_counts,
+                            ))
+                            .to_vec(),
+                        )
+                    }
+                    None => (Vec::new(), Vec::new()),
+                };
                 MultiLayerLensReadResult {
                     n_layers,
+                    row_probs,
+                    row_ranks,
                     top_k: k_eff,
                     top_ids,
                     top_probs,
@@ -1895,6 +2112,7 @@ impl Ops {
         mask_ids: &[u32],
         top_k: usize,
         probe_token_ids: &[u32],
+        row_token_ids: &[u32],
     ) -> Result<FootprintReadResult> {
         let shape = u_vectors.shape();
         if shape.len() != 2 {
@@ -1938,6 +2156,9 @@ impl Ops {
             None
         };
 
+        let row_ids = self.row_ids(row_token_ids, n_rows, vocab)?;
+        let mut kept_scores = Vec::new();
+
         let mut shard_outputs = Vec::with_capacity(embed_tokens.chunks.len());
         for chunk in &embed_tokens.chunks {
             let shard_mat = Matrix {
@@ -1980,7 +2201,7 @@ impl Ops {
                     n_rows: n_rows as u32,
                     cols: chunk.rows as u32,
                     col_offset: chunk.row_start as u32,
-                    has_mask: u32::from(has_mask),
+                    has_mask: u32::from(has_mask && row_ids.is_none()),
                     scale_e: embed_scale,
                     _pad0: 0,
                     _pad1: 0,
@@ -2027,6 +2248,29 @@ impl Ops {
                 pass.dispatch_workgroups(wx, wy, 1);
             }
 
+            // A row's own token is read before the mask, so a dropped one still has a footprint.
+            if let Some(ids) = &row_ids {
+                self.encode_row_gather(
+                    &mut enc,
+                    &mut uniforms,
+                    &shard_scores,
+                    chunk.rows,
+                    chunk.row_start,
+                    ids,
+                );
+                if let Some(mask) = &mask_t {
+                    self.encode_footprint_mask(
+                        &mut enc,
+                        &mut uniforms,
+                        &shard_scores,
+                        mask,
+                        n_rows,
+                        chunk.rows,
+                        chunk.row_start,
+                    );
+                }
+            }
+
             uniforms.upload();
             self.ctx.queue.submit([enc.finish()]);
 
@@ -2043,11 +2287,53 @@ impl Ops {
                 )
                 .await?;
             shard_outputs.push(reduced);
+            if row_ids.is_some() {
+                kept_scores.push((shard_scores, chunk.rows));
+            }
         }
 
         let merged =
             Self::merge_vocab_reductions(n_rows, k_req, probe_token_ids.len(), &shard_outputs);
+        let (row_scores, row_ranks) = match &row_ids {
+            Some(ids) => {
+                let mut uniforms = self.new_uniform_arena();
+                let mut enc =
+                    self.ctx
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("slens-row-ranks"),
+                        });
+                for (scores, cols) in &kept_scores {
+                    self.encode_row_rank(&mut enc, &mut uniforms, scores, *cols, ids);
+                }
+                let mut arena =
+                    self.new_staging_arena(ids.targets.byte_size() + ids.counts.byte_size());
+                let sl_scores =
+                    arena.stage_copy(&mut enc, ids.targets.buffer(), 0, ids.targets.byte_size());
+                let sl_counts =
+                    arena.stage_copy(&mut enc, ids.counts.buffer(), 0, ids.counts.byte_size());
+                uniforms.upload();
+                self.ctx.queue.submit([enc.finish()]);
+                arena
+                    .map_and_read_async(|chunks| {
+                        (
+                            bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(
+                                chunks, sl_scores,
+                            ))
+                            .to_vec(),
+                            bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(
+                                chunks, sl_counts,
+                            ))
+                            .to_vec(),
+                        )
+                    })
+                    .await?
+            }
+            None => (Vec::new(), Vec::new()),
+        };
         Ok(FootprintReadResult {
+            row_scores,
+            row_ranks,
             n_rows,
             top_k: k_req,
             top_ids: merged.top_ids,

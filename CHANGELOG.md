@@ -4,6 +4,9 @@ All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin
 
 ## [Unreleased]
 
+### Added
+- `lensReadLayers` and `sLensFootprint` take `rowTokenIds`, each row's own tokens (1 to 9), and return their probability or footprint and their rank, the number of tokens scoring strictly higher, computed on the GPU from the scores the top k ranks.
+
 ### Fixed
 - Natively, flushing evicted pool buffers no longer destroys one another thread is still encoding with, which dropped that submit and left zeros.
 - `generate_greedy` destroys its session and hook buffers.

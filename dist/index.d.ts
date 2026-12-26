@@ -156,6 +156,10 @@ export interface MultiLayerLensReadResult {
     probeProbs: Float32Array;
     /** `[nLayers]` exact full-vocabulary `logsumexp` per layer. */
     logsumexp: Float32Array;
+    /** `[nLayers, m]` probabilities of each row's `rowTokenIds` (empty without them). */
+    rowProbs: Float32Array;
+    /** `[nLayers, m]` ranks: how many tokens have a strictly greater logit (0: the likeliest). */
+    rowRanks: Uint32Array;
     /** Exact full-vocabulary fused aggregate when `aggregateTopW > 0`, else `null`. */
     aggregate: LensAggregateResult | null;
 }
@@ -184,6 +188,8 @@ export interface LensReadLayersOptions {
      * GPU submission and readback.
      */
     aggregateTopW?: number;
+    /** Each row's own tokens, `[nLayers, m]` flattened with `m` from 1 to 9. */
+    rowTokenIds?: number[] | Uint32Array;
 }
 export interface FootprintReadResult {
     nRows: number;
@@ -191,6 +197,10 @@ export interface FootprintReadResult {
     topIds: Uint32Array;
     topScores: Float32Array;
     probeScores: Float32Array;
+    /** `[nRows, m]` footprints of each row's `rowTokenIds`, the mask aside (empty without them). */
+    rowScores: Float32Array;
+    /** `[nRows, m]` ranks: how many unmasked tokens have a strictly greater footprint. */
+    rowRanks: Uint32Array;
 }
 export interface SaeTopKResult {
     nRows: number;
@@ -587,6 +597,8 @@ export declare class MelatoninModel {
         maskIds?: number[] | Uint32Array;
         topK?: number;
         probeTokenIds?: number[] | Uint32Array;
+        /** Each row's own tokens, `[nRows, m]` flattened with `m` from 1 to 9. */
+        rowTokenIds?: number[] | Uint32Array;
     }): Promise<FootprintReadResult>;
     /**
      * Upload a GPU-resident Sparse Autoencoder (ReLU when `threshold` is omitted, JumpReLU when provided).

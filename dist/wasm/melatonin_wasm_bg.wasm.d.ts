@@ -46,7 +46,7 @@ export const wasmmodel_head_write_dots: (a: number, b: number, c: number, d: num
 export const wasmmodel_head_write_grams: (a: number, b: number, c: number, d: number, e: number) => any;
 export const wasmmodel_info: (a: number) => [number, number, number];
 export const wasmmodel_lens_read: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
-export const wasmmodel_lens_read_layers: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
+export const wasmmodel_lens_read_layers: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => any;
 export const wasmmodel_lens_read_with_matrix: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
 export const wasmmodel_lens_transport: (a: number, b: number, c: number, d: number, e: number) => any;
 export const wasmmodel_memory_stats: (a: number) => [number, number, number];
@@ -61,8 +61,8 @@ export const wasmmodel_ov_write_dots: (a: number, b: number, c: number, d: numbe
 export const wasmmodel_prepare_hooks: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const wasmmodel_read_attn_rows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
 export const wasmmodel_reset_pool_peak: (a: number) => void;
-export const wasmmodel_s_lens_footprint: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => any;
-export const wasmmodel_s_lens_footprint_with_matrix: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number) => any;
+export const wasmmodel_s_lens_footprint: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number) => any;
+export const wasmmodel_s_lens_footprint_with_matrix: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number) => any;
 export const wasmmodel_sae_decode: (a: number, b: number, c: number, d: number, e: number) => any;
 export const wasmmodel_sae_encode: (a: number, b: number, c: number, d: number, e: number) => any;
 export const wasmmodel_sae_encode_topk: (a: number, b: number, c: number, d: number, e: number, f: number) => any;

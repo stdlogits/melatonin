@@ -198,6 +198,10 @@ export interface MultiLayerLensReadResult {
   probeProbs: Float32Array;
   /** `[nLayers]` exact full-vocabulary `logsumexp` per layer. */
   logsumexp: Float32Array;
+  /** `[nLayers, m]` probabilities of each row's `rowTokenIds` (empty without them). */
+  rowProbs: Float32Array;
+  /** `[nLayers, m]` ranks: how many tokens have a strictly greater logit (0: the likeliest). */
+  rowRanks: Uint32Array;
   /** Exact full-vocabulary fused aggregate when `aggregateTopW > 0`, else `null`. */
   aggregate: LensAggregateResult | null;
 }
@@ -227,6 +231,8 @@ export interface LensReadLayersOptions {
    * GPU submission and readback.
    */
   aggregateTopW?: number;
+  /** Each row's own tokens, `[nLayers, m]` flattened with `m` from 1 to 9. */
+  rowTokenIds?: number[] | Uint32Array;
 }
 
 export interface FootprintReadResult {
@@ -235,6 +241,10 @@ export interface FootprintReadResult {
   topIds: Uint32Array;
   topScores: Float32Array;
   probeScores: Float32Array;
+  /** `[nRows, m]` footprints of each row's `rowTokenIds`, the mask aside (empty without them). */
+  rowScores: Float32Array;
+  /** `[nRows, m]` ranks: how many unmasked tokens have a strictly greater footprint. */
+  rowRanks: Uint32Array;
 }
 
 export interface SaeTopKResult {
@@ -1694,6 +1704,7 @@ export class MelatoninModel {
         topK,
         probes,
         aggW,
+        opts.rowTokenIds ? Uint32Array.from(opts.rowTokenIds) : undefined,
       )) as MultiLayerLensReadResult;
     });
   }
@@ -1729,6 +1740,8 @@ export class MelatoninModel {
       maskIds?: number[] | Uint32Array;
       topK?: number;
       probeTokenIds?: number[] | Uint32Array;
+      /** Each row's own tokens, `[nRows, m]` flattened with `m` from 1 to 9. */
+      rowTokenIds?: number[] | Uint32Array;
     } = {},
   ): Promise<FootprintReadResult> {
     const vecArr = toF32(vectors);
@@ -1744,6 +1757,7 @@ export class MelatoninModel {
         : Uint32Array.from(opts.probeTokenIds)
       : new Uint32Array(0);
     const topK = opts.topK ?? 10;
+    const rowIds = opts.rowTokenIds ? Uint32Array.from(opts.rowTokenIds) : undefined;
     return wrapGpuCall(this.ctx, async () => {
       if (opts.kMatrix instanceof MelatoninLensMatrix) {
         return (await this.inner.s_lens_footprint_with_matrix(
@@ -1758,6 +1772,7 @@ export class MelatoninModel {
           masks,
           topK,
           probes,
+          rowIds,
         )) as FootprintReadResult;
       }
       return (await this.inner.s_lens_footprint(
@@ -1771,6 +1786,7 @@ export class MelatoninModel {
         masks,
         topK,
         probes,
+        rowIds,
       )) as FootprintReadResult;
     });
   }

@@ -693,13 +693,14 @@ export class WasmModel {
      * @param {number} top_k
      * @param {Uint32Array | number[]} probe_token_ids
      * @param {number | null} [aggregate_top_w]
+     * @param {Uint32Array | number[] | null} [row_token_ids]
      * @returns {Promise<any>}
      */
-    lens_read_layers(vectors, n_layers, lens_matrices, top_k, probe_token_ids, aggregate_top_w) {
-        const val4 = +n_layers;
-        const val5 = +top_k;
-        const val6 = +(isLikeNone(aggregate_top_w) ? Number.MAX_SAFE_INTEGER : (aggregate_top_w) >>> 0);
-        let ptr0, len0, ptr1 = 0, ptr2, len2;
+    lens_read_layers(vectors, n_layers, lens_matrices, top_k, probe_token_ids, aggregate_top_w, row_token_ids) {
+        const val5 = +n_layers;
+        const val6 = +top_k;
+        const val7 = +(isLikeNone(aggregate_top_w) ? Number.MAX_SAFE_INTEGER : (aggregate_top_w) >>> 0);
+        let ptr0, len0, ptr1 = 0, ptr2, len2, ptr3, len3;
         try {
             ptr0 = passArrayF32ToWasm0(vectors, wasm.__wbindgen_malloc);
             len0 = WASM_VECTOR_LEN;
@@ -709,13 +710,16 @@ export class WasmModel {
             }
             ptr2 = passArray32ToWasm0(probe_token_ids, wasm.__wbindgen_malloc);
             len2 = WASM_VECTOR_LEN;
+            ptr3 = isLikeNone(row_token_ids) ? 0 : passArray32ToWasm0(row_token_ids, wasm.__wbindgen_malloc);
+            len3 = WASM_VECTOR_LEN;
         } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 4, 4); }
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 4, 4); }
             if (ptr1) wasm.__wbg_wasmlensmatrixlist_free(ptr1, 1);
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
             throw e;
         }
-        const ret = wasm.wasmmodel_lens_read_layers(this.__wbg_ptr, ptr0, len0, val4, ptr1, val5, ptr2, len2, val6);
+        const ret = wasm.wasmmodel_lens_read_layers(this.__wbg_ptr, ptr0, len0, val5, ptr1, val6, ptr2, len2, val7, ptr3, len3);
         return ret;
     }
     /**
@@ -949,12 +953,13 @@ export class WasmModel {
      * @param {Uint32Array | number[]} mask_ids
      * @param {number} top_k
      * @param {Uint32Array | number[]} probe_token_ids
+     * @param {Uint32Array | number[] | null} [row_token_ids]
      * @returns {Promise<any>}
      */
-    s_lens_footprint(vectors, n_rows, mean_e, k_matrix, neutral_mean, cov_e, var_u, mask_ids, top_k, probe_token_ids) {
-        const val5 = +n_rows;
-        const val6 = +top_k;
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+    s_lens_footprint(vectors, n_rows, mean_e, k_matrix, neutral_mean, cov_e, var_u, mask_ids, top_k, probe_token_ids, row_token_ids) {
+        const val6 = +n_rows;
+        const val7 = +top_k;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
         try {
             ptr0 = passArrayF32ToWasm0(vectors, wasm.__wbindgen_malloc);
             len0 = WASM_VECTOR_LEN;
@@ -964,14 +969,17 @@ export class WasmModel {
             len2 = WASM_VECTOR_LEN;
             ptr3 = passArray32ToWasm0(probe_token_ids, wasm.__wbindgen_malloc);
             len3 = WASM_VECTOR_LEN;
+            ptr4 = isLikeNone(row_token_ids) ? 0 : passArray32ToWasm0(row_token_ids, wasm.__wbindgen_malloc);
+            len4 = WASM_VECTOR_LEN;
         } catch (e) {
+            if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 4, 4); }
             if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 4, 4); }
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 4, 4); }
             if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
             throw e;
         }
-        const ret = wasm.wasmmodel_s_lens_footprint(this.__wbg_ptr, ptr0, len0, val5, ptr1, len1, isLikeNone(k_matrix) ? 0 : addToExternrefTable0(k_matrix), isLikeNone(neutral_mean) ? 0 : addToExternrefTable0(neutral_mean), isLikeNone(cov_e) ? 0 : addToExternrefTable0(cov_e), isLikeNone(var_u) ? 0 : addToExternrefTable0(var_u), ptr2, len2, val6, ptr3, len3);
+        const ret = wasm.wasmmodel_s_lens_footprint(this.__wbg_ptr, ptr0, len0, val6, ptr1, len1, isLikeNone(k_matrix) ? 0 : addToExternrefTable0(k_matrix), isLikeNone(neutral_mean) ? 0 : addToExternrefTable0(neutral_mean), isLikeNone(cov_e) ? 0 : addToExternrefTable0(cov_e), isLikeNone(var_u) ? 0 : addToExternrefTable0(var_u), ptr2, len2, val7, ptr3, len3, ptr4, len4);
         return ret;
     }
     /**
@@ -986,14 +994,15 @@ export class WasmModel {
      * @param {Uint32Array | number[]} mask_ids
      * @param {number} top_k
      * @param {Uint32Array | number[]} probe_token_ids
+     * @param {Uint32Array | number[] | null} [row_token_ids]
      * @returns {Promise<any>}
      */
-    s_lens_footprint_with_matrix(vectors, n_rows, mean_e, k_matrix, layer, neutral_mean, cov_e, var_u, mask_ids, top_k, probe_token_ids) {
+    s_lens_footprint_with_matrix(vectors, n_rows, mean_e, k_matrix, layer, neutral_mean, cov_e, var_u, mask_ids, top_k, probe_token_ids, row_token_ids) {
         _assertClass(k_matrix, WasmLensMatrix);
-        const val5 = +n_rows;
-        const val6 = +layer;
-        const val7 = +top_k;
-        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        const val6 = +n_rows;
+        const val7 = +layer;
+        const val8 = +top_k;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
         try {
             ptr0 = passArrayF32ToWasm0(vectors, wasm.__wbindgen_malloc);
             len0 = WASM_VECTOR_LEN;
@@ -1003,14 +1012,17 @@ export class WasmModel {
             len2 = WASM_VECTOR_LEN;
             ptr3 = passArray32ToWasm0(probe_token_ids, wasm.__wbindgen_malloc);
             len3 = WASM_VECTOR_LEN;
+            ptr4 = isLikeNone(row_token_ids) ? 0 : passArray32ToWasm0(row_token_ids, wasm.__wbindgen_malloc);
+            len4 = WASM_VECTOR_LEN;
         } catch (e) {
+            if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 4, 4); }
             if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 4, 4); }
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 4, 4); }
             if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
             throw e;
         }
-        const ret = wasm.wasmmodel_s_lens_footprint_with_matrix(this.__wbg_ptr, ptr0, len0, val5, ptr1, len1, k_matrix.__wbg_ptr, val6, isLikeNone(neutral_mean) ? 0 : addToExternrefTable0(neutral_mean), isLikeNone(cov_e) ? 0 : addToExternrefTable0(cov_e), isLikeNone(var_u) ? 0 : addToExternrefTable0(var_u), ptr2, len2, val7, ptr3, len3);
+        const ret = wasm.wasmmodel_s_lens_footprint_with_matrix(this.__wbg_ptr, ptr0, len0, val6, ptr1, len1, k_matrix.__wbg_ptr, val7, isLikeNone(neutral_mean) ? 0 : addToExternrefTable0(neutral_mean), isLikeNone(cov_e) ? 0 : addToExternrefTable0(cov_e), isLikeNone(var_u) ? 0 : addToExternrefTable0(var_u), ptr2, len2, val8, ptr3, len3, ptr4, len4);
         return ret;
     }
     /**
@@ -2502,32 +2514,32 @@ function __wbg_get_imports() {
             arg0.writeBuffer(arg1, arg2, getArrayU8FromWasm0(arg3, arg4), arg5, arg6);
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 591, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 592, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUDevice")], shim_idx: 536, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUDevice")], shim_idx: 537, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUDeviceLostInfo")], shim_idx: 539, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUDeviceLostInfo")], shim_idx: 540, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true_);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUUncapturedErrorEvent")], shim_idx: 539, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUUncapturedErrorEvent")], shim_idx: 540, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true__99);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("any")], shim_idx: 536, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("any")], shim_idx: 537, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__100);
             return ret;
         },
         __wbindgen_generic_0000000000000006: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("undefined")], shim_idx: 536, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("undefined")], shim_idx: 537, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__101);
             return ret;
         },
