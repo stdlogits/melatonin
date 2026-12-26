@@ -16,7 +16,7 @@ use crate::ops::shaders::{
     HOOK_SET_UNITS_WGSL, HOOK_UNIT_MEANS_WGSL,
 };
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
-use crate::tensor::{DType, StagingArena, StagingSlice, Tensor};
+use crate::tensor::{DType, PATTERN_SLICE_LABEL, StagingArena, StagingSlice, Tensor};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -978,7 +978,7 @@ impl<'a> HookRunner<'a> {
                     let batch_stride = (n_heads as u64) * head_stride;
                     let total_bytes = (numel as u64) * elem_bytes;
                     let pooled_out = self.ops.alloc_tensor(
-                        "hook-attn-pattern-slice",
+                        PATTERN_SLICE_LABEL,
                         out_shape.clone(),
                         tensor.dtype(),
                     );

@@ -60,6 +60,7 @@ pub struct BufferPool {
 const MAX_POOLED_PER_SIZE: usize = 32;
 
 pub(crate) const PATTERN_LABEL: &str = "attn-pattern";
+pub(crate) const PATTERN_SLICE_LABEL: &str = "hook-attn-pattern-slice";
 /// An attention pattern's size grows with the sequence, so decoding asks for a new one at every
 /// token. Only this many of the latest sizes stay pooled.
 const MAX_PATTERN_SIZES: usize = 8;
@@ -80,7 +81,7 @@ impl BufferPool {
 
     pub fn acquire(self: &Arc<Self>, label: &str, size_bytes: u64) -> Arc<PooledBuffer> {
         let size = size_bytes.max(4);
-        if label == PATTERN_LABEL {
+        if label == PATTERN_LABEL || label == PATTERN_SLICE_LABEL {
             self.note_pattern_size(size);
         }
         let reused = {
