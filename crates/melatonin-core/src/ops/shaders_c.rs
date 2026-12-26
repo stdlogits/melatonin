@@ -728,6 +728,91 @@ fn main(
 }
 "#;
 
+/// Dots of `m` vectors with selected rows of one row shard of a weight (f32, packed f16 or MLC
+/// `q4f32_1`), each row first taken as a norm's input reads it: times `gain` (`has_gain != 0`),
+/// less its mean (`centred != 0`) and at unit length (`unit != 0`). `out [m, n_ids]`:
+/// `out[r, j] = vecs[r] · row(ids[j])`; an id outside this shard is left to its own. Each workgroup
+/// covers 32 ids for one vector: 8 column slices per id, summed in workgroup memory.
+pub const MATRIX_ROW_DOTS_WGSL: &str = r#"
+struct Uniforms {
+    n_ids: u32,
+    cols: u32,
+    row_start: u32,
+    chunk_rows: u32,
+    dtype: u32,
+    has_gain: u32,
+    centred: u32,
+    unit: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> ids: array<u32>;
+@group(0) @binding(2) var<storage, read> vecs: array<f32>;
+@group(0) @binding(3) var<storage, read> weight_u32: array<u32>;
+@group(0) @binding(4) var<storage, read> scales: array<f32>;
+@group(0) @binding(5) var<storage, read> gain: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+
+const SLICES: u32 = 8u;
+// Per id and slice: Σ w·v, Σ w², Σ w, Σ v.
+var<workgroup> partial: array<vec4<f32>, 256>;
+
+fn weight_at(lr: u32, c: u32) -> f32 {
+    if (u.dtype == 1u) {
+        let pair = unpack2x16float(weight_u32[lr * ((u.cols + 1u) / 2u) + (c >> 1u)]);
+        return select(pair.x, pair.y, (c & 1u) != 0u);
+    }
+    if (u.dtype == 2u) {
+        let word = weight_u32[lr * (u.cols >> 3u) + (c >> 3u)];
+        let nib = (word >> ((c & 7u) * 4u)) & 15u;
+        return (f32(nib) - 7.0) * scales[lr * (u.cols >> 5u) + (c >> 5u)];
+    }
+    return bitcast<f32>(weight_u32[lr * u.cols + c]);
+}
+
+@compute @workgroup_size(32, 8, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let j = wg.x * 32u + lid.x;
+    let r = wg.y;
+    var acc = vec4<f32>(0.0);
+    var live = false;
+    if (j < u.n_ids) {
+        let row = ids[j];
+        if (row >= u.row_start && row < u.row_start + u.chunk_rows) {
+            live = true;
+            let lr = row - u.row_start;
+            let v0 = r * u.cols;
+            for (var c = lid.y; c < u.cols; c = c + SLICES) {
+                var w = weight_at(lr, c);
+                if (u.has_gain != 0u) { w = w * gain[c]; }
+                let v = vecs[v0 + c];
+                acc = acc + vec4<f32>(w * v, w * w, w, v);
+            }
+        }
+    }
+    partial[lid.y * 32u + lid.x] = acc;
+    workgroupBarrier();
+    if (lid.y == 0u && live) {
+        var s = vec4<f32>(0.0);
+        for (var y = 0u; y < SLICES; y = y + 1u) {
+            s = s + partial[y * 32u + lid.x];
+        }
+        var dot = s.x;
+        var square = s.y;
+        if (u.centred != 0u) {
+            let mean = s.z / f32(u.cols);
+            dot = dot - mean * s.w;
+            square = square - mean * s.z;
+        }
+        if (u.unit != 0u) { dot = dot / max(sqrt(max(square, 0.0)), 1e-12); }
+        out[r * u.n_ids + j] = dot;
+    }
+}
+"#;
+
 /// In-place row preparation on gathered `o_proj` columns `[n_rows, d]`:
 /// optionally subtracts each row's mean (`centred != 0`) and multiplies by `gamma[k]` (`has_gamma != 0`).
 pub const PREPARE_HEAD_WRITES_WGSL: &str = r#"

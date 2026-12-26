@@ -31,7 +31,7 @@ pub use ops::Ops;
 pub use ops::hook_ops::{CustomWgslCall, CustomWgslOutput};
 pub use ops::interp::{
     FootprintReadResult, LensAggregateResult, LensReadResult, LogitPenalties,
-    MultiLayerLensReadResult, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
+    MultiLayerLensReadResult, ReadRowForm, SaeTopKResult, SaeWeights, SampleParams, SampleResult,
     TopKLogitsOptions, TopKLogitsResult, TopUnitsResult,
 };
 pub use ops::profiler::OpTimingEntry;

@@ -120,6 +120,13 @@ export class WasmModel {
     lens_transport(vectors: Float32Array | number[], lens_matrices: WasmLensMatrixList, transpose: boolean): Promise<Float32Array>;
     memory_stats(): any;
     memory_stats_with_session(session: WasmSession): any;
+    /**
+     * Dots of `vectors [m, hidden_size]` with the read rows of `neuron_ids` at `layer` (the gate
+     * and up rows, or an ungated MLP's up rows), computed on the GPU: `[parts, m,
+     * neuron_ids.len()]`. A row is taken times `gain [hidden_size]` (none when empty), less its
+     * mean when `centred` and at unit length when `unit`.
+     */
+    neuron_read_dots(layer: number, vectors: Float32Array | number[], neuron_ids: Uint32Array | number[], gain: Float32Array | number[], centred: boolean, unit: boolean): Promise<Float32Array>;
     neuron_weights(layer: number, neuron_ids: Uint32Array | number[]): Promise<any>;
     /**
      * Dots of `vectors [m, hidden_size]` with the write vectors of `neuron_ids` at `layer`
@@ -304,6 +311,7 @@ export interface InitOutput {
     readonly wasmmodel_lens_transport: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly wasmmodel_memory_stats: (a: number) => [number, number, number];
     readonly wasmmodel_memory_stats_with_session: (a: number, b: number) => [number, number, number];
+    readonly wasmmodel_neuron_read_dots: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => any;
     readonly wasmmodel_neuron_weights: (a: number, b: number, c: number, d: number) => any;
     readonly wasmmodel_neuron_write_dots: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly wasmmodel_new_session: (a: number, b: number) => number;
@@ -360,10 +368,10 @@ export interface InitOutput {
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__100: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__101: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__102: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true__99: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true__100: (a: number, b: number, c: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

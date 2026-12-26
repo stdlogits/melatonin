@@ -19,8 +19,8 @@ use crate::hooks::{
 use crate::ops::Ops;
 use crate::ops::interp::{
     DOT_SKIP, DotWeight, FootprintReadResult, LensReadResult, MultiLayerLensReadResult,
-    SaeTopKResult, SaeWeights, SampleParams, SampleResult, TopKLogitsOptions, TopKLogitsResult,
-    TopUnitsResult,
+    ReadRowForm, SaeTopKResult, SaeWeights, SampleParams, SampleResult, TopKLogitsOptions,
+    TopKLogitsResult, TopUnitsResult,
 };
 use crate::site::SiteDescriptor;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1629,6 +1629,47 @@ impl LoadedModel {
         ops.matrix_col_dots_async(down, vectors, neuron_ids).await
     }
 
+    /// Dots of `vectors [m, d_model]` with the read vectors of selected MLP neurons at `layer`, each
+    /// taken in `form` first, computed on the GPU without reading the weights back: `[parts, m,
+    /// neuron_ids.len()]`, the parts a gated MLP's gate and up rows, or an ungated one's up rows
+    /// alone. A routed MoE's experts read through stacked weights: use `neuron_weights_async`.
+    pub async fn neuron_read_dots_async(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        neuron_ids: &[u32],
+        form: ReadRowForm<'_>,
+    ) -> Result<Vec<f32>> {
+        let matrices = match self {
+            LoadedModel::Qwen3(m) => {
+                let (gate, up, _) = m.layer_mlp_matrices(layer)?;
+                vec![gate, up]
+            }
+            LoadedModel::Decoder(m) => {
+                let blk = m.blocks.get(layer).ok_or_else(|| {
+                    MelatoninError::ShapeMismatch(format!(
+                        "layer {layer} out of range (num_layers={})",
+                        m.blocks.len()
+                    ))
+                })?;
+                match &blk.mlp {
+                    decoder::MlpLayer::DenseGated {
+                        gate_proj, up_proj, ..
+                    } => vec![gate_proj, up_proj],
+                    decoder::MlpLayer::DenseUngated { fc_proj, .. } => vec![fc_proj],
+                    decoder::MlpLayer::SparseMoe(_) => {
+                        return Err(MelatoninError::Unsupported(format!(
+                            "layer {layer} is a mixture of experts: its neurons' read dots are not on the GPU"
+                        )));
+                    }
+                }
+            }
+        };
+        self.ops()
+            .matrix_row_dots_async(&matrices, vectors, neuron_ids, form)
+            .await
+    }
+
     /// Dots of `vectors [m, d_model]` with the write vectors of selected softmax attention heads at
     /// `layer` (each head's `head_dim` columns of `o_proj`), computed on the GPU without reading the
     /// weights back: `[m, head_ids.len() · head_dim]`, `out[r, j·hd + c] = vectors[r] ·
@@ -2220,6 +2261,17 @@ impl LoadedModel {
         neuron_ids: &[u32],
     ) -> Result<NeuronWeights> {
         pollster::block_on(self.neuron_weights_async(layer, neuron_ids))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn neuron_read_dots_blocking(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        neuron_ids: &[u32],
+        form: ReadRowForm<'_>,
+    ) -> Result<Vec<f32>> {
+        pollster::block_on(self.neuron_read_dots_async(layer, vectors, neuron_ids, form))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

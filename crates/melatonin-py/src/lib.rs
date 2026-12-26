@@ -4,8 +4,9 @@ use std::sync::{Arc, OnceLock};
 use melatonin_core::{
     CustomWgslCall, CustomWorkgroups, GpuContext, HOOK_FLAG_COLD, HOOK_PROGRAM_WIRE_VERSION,
     HookProgram, LensMatrix, LoadedModel, LogitPenalties, LogitsMode, Ops, PatchSource, Phase,
-    PhaseFilter, PositionSpec, PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor,
-    TopKLogitsOptions, WeightDtype, WriteOp, decode_hook_program_wire, encode_hook_program_wire,
+    PhaseFilter, PositionSpec, PreparedHookProgram, ReadRowForm, SaeWeights, SampleParams, Session,
+    Tensor, TopKLogitsOptions, WeightDtype, WriteOp, decode_hook_program_wire,
+    encode_hook_program_wire,
 };
 use numpy::{IntoPyArray, PyArrayDyn, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -1758,6 +1759,39 @@ impl PyModel {
             .neuron_write_dots_blocking(layer, &vectors, &neuron_ids)
             .map_err(to_py_err)?;
         vec_to_numpy(py, &[m, neuron_ids.len()], dots)
+    }
+
+    /// Dots of `vectors [m, d]` with the read rows of `neuron_ids` at `layer`: `[parts, m, n]`, the
+    /// parts gate then up (an ungated MLP's up alone). With `gain [d]` a row is taken as the norm
+    /// before the MLP reads it (`centred` under a LayerNorm), with `unit` at unit length.
+    #[pyo3(signature = (layer, vectors, neuron_ids, gain=None, centred=false, unit=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn neuron_read_dots<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        vectors: &Bound<'py, PyAny>,
+        neuron_ids: Vec<u32>,
+        gain: Option<&Bound<'py, PyAny>>,
+        centred: bool,
+        unit: bool,
+    ) -> PyResult<Py<PyArrayDyn<f32>>> {
+        let (_, vectors) = extract_f32_array(vectors)?;
+        let gain = gain.map(extract_f32_array).transpose()?.map(|(_, g)| g);
+        let d_model = self.inner.info().hidden_size;
+        let m = vectors.len() / d_model.max(1);
+        let form = ReadRowForm {
+            gain: gain.as_deref(),
+            centred,
+            unit,
+        };
+        let dots = self
+            .inner
+            .neuron_read_dots_blocking(layer, &vectors, &neuron_ids, form)
+            .map_err(to_py_err)?;
+        let n = neuron_ids.len();
+        let parts = dots.len() / (m * n).max(1);
+        vec_to_numpy(py, &[parts, m, n], dots)
     }
 
     /// Dots of `vectors [m, d]` with each head's `head_dim` columns of `o_proj` at `layer`:

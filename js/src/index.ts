@@ -1913,6 +1913,26 @@ export class MelatoninModel {
     return wrapGpuCall(this.ctx, () => this.inner.neuron_write_dots(layer, v, ids));
   }
 
+  /**
+   * Dots of `vectors` (`[m, hidden_size]`, row-major) with the read rows of `neuronIds` at `layer`,
+   * on the GPU without reading the weights back: `[parts, m, n]`, the parts a gated MLP's gate and
+   * up rows, or an ungated one's up rows. With `gain` (`[hidden_size]`) each row is first taken as
+   * the norm before the MLP reads it (times the gain; less its mean with `centred`, as a LayerNorm
+   * has it), and with `unit` at unit length. A mixture of experts is refused.
+   */
+  async neuronReadDots(
+    layer: number,
+    vectors: Float32Array | number[],
+    neuronIds: number[] | Uint32Array,
+    form: { gain?: Float32Array | null; centred?: boolean; unit?: boolean } = {},
+  ): Promise<Float32Array> {
+    const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
+    const ids = neuronIds instanceof Uint32Array ? neuronIds : Uint32Array.from(neuronIds);
+    const { gain = null, centred = false, unit = false } = form;
+    return wrapGpuCall(this.ctx, () =>
+      this.inner.neuron_read_dots(layer, v, ids, gain ?? new Float32Array(0), centred, unit));
+  }
+
   async headWeights(layer: number, headIds: number[] | Uint32Array): Promise<HeadWeights> {
     const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
     return wrapGpuCall(this.ctx, () => this.inner.head_weights(layer, ids) as Promise<HeadWeights>);

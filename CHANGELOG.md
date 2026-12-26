@@ -6,6 +6,7 @@ All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin
 
 ### Added
 - `lensReadLayers` and `sLensFootprint` take `rowTokenIds`, each row's own tokens (1 to 9), and return their probability or footprint and their rank, the number of tokens scoring strictly higher, computed on the GPU from the scores the top k ranks.
+- `neuron_read_dots` / `model.neuronReadDots`: `vectors [m, d]` dotted with the gate and up rows of selected MLP neurons on the GPU, each row optionally taken as the norm before the MLP reads it (gain, centring) and at unit length. drowse.ai's search for the neurons that fire on a word read both weights of every layer back to do this.
 
 ### Fixed
 - Natively, flushing evicted pool buffers no longer destroys one another thread is still encoding with, which dropped that submit and left zeros.

@@ -6,7 +6,7 @@ use melatonin_core::{
     CustomWgslCall, CustomWorkgroups, GpuContext, HOOK_PROGRAM_WIRE_VERSION, HookProgram,
     InMemorySafetensors, LensMatrix, LoadedModel, LogitPenalties, LogitsMode, Matrix,
     MelatoninError, MlcModelMeta, Ops, Phase, PositionSpec, PreloadedWeightSource,
-    PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, TopKLogitsOptions,
+    PreparedHookProgram, ReadRowForm, SaeWeights, SampleParams, Session, Tensor, TopKLogitsOptions,
     TopKLogitsResult, WeightDtype, WirePositionSpec, WireWorkgroups, decode_hook_program_wire,
     decode_mlc_f32_bytes, decode_raw_f16_packed, decode_raw_f32, normalize_mlc_config,
     upload_mlc_q4_pair,
@@ -1655,6 +1655,32 @@ impl WasmModel {
         let data = self
             .model
             .neuron_write_dots_async(layer, vectors, neuron_ids)
+            .await
+            .map_err(core_err)?;
+        Ok(Float32Array::from(data.as_slice()))
+    }
+
+    /// Dots of `vectors [m, hidden_size]` with the read rows of `neuron_ids` at `layer` (the gate
+    /// and up rows, or an ungated MLP's up rows), computed on the GPU: `[parts, m,
+    /// neuron_ids.len()]`. A row is taken times `gain [hidden_size]` (none when empty), less its
+    /// mean when `centred` and at unit length when `unit`.
+    pub async fn neuron_read_dots(
+        &self,
+        layer: usize,
+        vectors: &[f32],
+        neuron_ids: &[u32],
+        gain: &[f32],
+        centred: bool,
+        unit: bool,
+    ) -> Result<Float32Array, JsValue> {
+        let form = ReadRowForm {
+            gain: (!gain.is_empty()).then_some(gain),
+            centred,
+            unit,
+        };
+        let data = self
+            .model
+            .neuron_read_dots_async(layer, vectors, neuron_ids, form)
             .await
             .map_err(core_err)?;
         Ok(Float32Array::from(data.as_slice()))

@@ -3,7 +3,7 @@ use melatonin_core::ops::norm::RmsNormMode;
 use melatonin_core::ops::rope::build_default_inv_freq;
 use melatonin_core::{
     CustomWorkgroups, DType, GpuContext, HookProgram, Matrix, Ops, Phase, PhaseFilter,
-    PositionSpec, RunContext, StateBank, Tensor, WriteOp,
+    PositionSpec, ReadRowForm, RunContext, StateBank, Tensor, WriteOp,
 };
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -3640,6 +3640,24 @@ fn host_col_dots(vectors: &[f32], cols: &[f32], rows: usize) -> Vec<f64> {
     out
 }
 
+/// A read row in `form`, on the host.
+fn host_read_row(row: &[f32], form: ReadRowForm<'_>) -> Vec<f32> {
+    let mut out: Vec<f64> = row
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| w as f64 * form.gain.map_or(1.0, |g| g[i] as f64))
+        .collect();
+    if form.centred {
+        let mean = out.iter().sum::<f64>() / out.len() as f64;
+        out.iter_mut().for_each(|w| *w -= mean);
+    }
+    if form.unit {
+        let norm = out.iter().map(|w| w * w).sum::<f64>().sqrt().max(1e-12);
+        out.iter_mut().for_each(|w| *w /= norm);
+    }
+    out.into_iter().map(|w| w as f32).collect()
+}
+
 /// `got` against `want` within f32 accumulation error: `tol · Σ_k |v_k w_k|` scaled by the
 /// largest magnitude, so the bound does not depend on cancellation in one dot.
 fn assert_dots_close(label: &str, got: &[f32], want: &[f64], tol: f64) {
@@ -3749,6 +3767,78 @@ fn test_v052_matrix_col_dots_match_gathered_columns() {
     let cols = pollster::block_on(ops.gather_matrix_cols_async(&f16_odd, &odd_ids)).unwrap();
     let got = pollster::block_on(ops.matrix_col_dots_async(&f16_odd, &vectors, &odd_ids)).unwrap();
     assert_dots_close("f16 odd", &got, &host_col_dots(&vectors, &cols, n), 1e-6);
+
+    // Rows of the same weights, as they stand and as a norm's input reads them.
+    let gain: Vec<f32> = (0..k).map(|i| 0.4 + (i % 7) as f32 * 0.21).collect();
+    let across: Vec<f32> = (0..3 * k)
+        .map(|i| ((i * 17 + 5) % 31) as f32 * 0.07 - 1.0)
+        .collect();
+    let row_ids: Vec<u32> = [76u32, 0, 31, 32, 49, 50, 76]
+        .into_iter()
+        .chain(0..n as u32)
+        .collect();
+    let plain = ReadRowForm::default();
+    let read = ReadRowForm {
+        gain: Some(&gain),
+        centred: false,
+        unit: true,
+    };
+    let forms = [
+        ("plain", plain),
+        ("unit", read),
+        (
+            "centred",
+            ReadRowForm {
+                centred: true,
+                ..read
+            },
+        ),
+    ];
+    for (label, matrix) in [
+        ("q4", &q4),
+        ("q4 split", &q4_split),
+        ("f32 split", &f32_split),
+        ("f16", &f16),
+    ] {
+        let rows = pollster::block_on(ops.gather_matrix_rows_async(matrix, &row_ids)).unwrap();
+        for (what, form) in forms {
+            let taken: Vec<f32> = rows
+                .chunks(k)
+                .flat_map(|row| host_read_row(row, form))
+                .collect();
+            let want = host_col_dots(&across, &taken, k);
+            let got = pollster::block_on(ops.matrix_row_dots_async(
+                &[matrix, &q4],
+                &across,
+                &row_ids,
+                form,
+            ))
+            .unwrap();
+            assert_eq!(got.len(), 2 * want.len());
+            assert_dots_close(
+                &format!("{label} rows {what}"),
+                &got[..want.len()],
+                &want,
+                2e-6,
+            );
+        }
+    }
+    let rows = pollster::block_on(ops.gather_matrix_rows_async(&f16_odd, &[76, 0])).unwrap();
+    let got =
+        pollster::block_on(ops.matrix_row_dots_async(&[&f16_odd], &vectors[..38], &[76, 0], plain))
+            .unwrap();
+    assert_dots_close(
+        "f16 odd rows",
+        &got,
+        &host_col_dots(&vectors[..38], &rows, 19),
+        1e-6,
+    );
+    assert!(pollster::block_on(ops.matrix_row_dots_async(&[&q4], &across, &[77], plain)).is_err());
+    let short = ReadRowForm {
+        gain: Some(&gain[1..]),
+        ..plain
+    };
+    assert!(pollster::block_on(ops.matrix_row_dots_async(&[&q4], &across, &[0], short)).is_err());
 
     // Empty requests and refusals.
     assert!(
@@ -3863,6 +3953,21 @@ fn test_v052_neuron_write_dots_match_neuron_weights() {
             .is_err()
     );
     assert!(model.neuron_write_dots_blocking(2, &vectors, &[0]).is_err());
+
+    // Their read rows: gate, then up.
+    let plain = ReadRowForm::default();
+    let weights = model.neuron_weights_blocking(1, &ids).unwrap();
+    let got = model
+        .neuron_read_dots_blocking(1, &vectors, &ids, plain)
+        .unwrap();
+    let mut want = host_col_dots(&vectors, &weights.gate.unwrap(), d);
+    want.extend(host_col_dots(&vectors, &weights.up, d));
+    assert_dots_close("qwen3 read rows", &got, &want, 1e-6);
+    assert!(
+        model
+            .neuron_read_dots_blocking(2, &vectors, &ids, plain)
+            .is_err()
+    );
 
     // Routed MoE neurons `e·I + i` (qwen3_moe, 4 experts of width 32): columns of the stacked
     // `[E, D, I]` down projection.

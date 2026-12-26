@@ -655,6 +655,18 @@ export declare class MelatoninModel {
      * `neuronWeights(layer, neuronIds).down` to f32 rounding, at a fraction of the cost.
      */
     neuronWriteDots(layer: number, vectors: Float32Array | number[], neuronIds: number[] | Uint32Array): Promise<Float32Array>;
+    /**
+     * Dots of `vectors` (`[m, hidden_size]`, row-major) with the read rows of `neuronIds` at `layer`,
+     * on the GPU without reading the weights back: `[parts, m, n]`, the parts a gated MLP's gate and
+     * up rows, or an ungated one's up rows. With `gain` (`[hidden_size]`) each row is first taken as
+     * the norm before the MLP reads it (times the gain; less its mean with `centred`, as a LayerNorm
+     * has it), and with `unit` at unit length. A mixture of experts is refused.
+     */
+    neuronReadDots(layer: number, vectors: Float32Array | number[], neuronIds: number[] | Uint32Array, form?: {
+        gain?: Float32Array | null;
+        centred?: boolean;
+        unit?: boolean;
+    }): Promise<Float32Array>;
     headWeights(layer: number, headIds: number[] | Uint32Array): Promise<HeadWeights>;
     /**
      * Dots of `vectors` (`[m, hidden_size]`, row-major) with the write vectors of `headIds` at
