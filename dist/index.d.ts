@@ -331,7 +331,10 @@ export declare class MelatoninContext {
     get maxBufferSize(): number;
     get isDeviceLost(): boolean;
     get deviceLostInfo(): DeviceLostInfo | null;
+    /** The out-of-memory message no failed call has reported yet. */
     get lastOomError(): string | null;
+    /** @internal */
+    _takeOomError(): string | null;
     /** Register a callback invoked once when the device is lost (or immediately if already lost). Returns an unsubscribe function. */
     onDeviceLost(cb: (info: DeviceLostInfo) => void): () => void;
     /** Register a callback invoked whenever WebGPU surfaces an uncaptured out-of-memory error. Returns an unsubscribe function. */
