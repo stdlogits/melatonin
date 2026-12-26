@@ -1594,9 +1594,7 @@ impl LoadedModel {
                 })?;
                 match &blk.mixer {
                     decoder::MixerLayer::SoftmaxAttn(a) => (&a.o_proj, a.n_heads, a.head_dim),
-                    decoder::MixerLayer::GatedDeltaNet(dn) => {
-                        (&dn.out_proj, dn.n_v_heads, dn.d_v)
-                    }
+                    decoder::MixerLayer::GatedDeltaNet(dn) => (&dn.out_proj, dn.n_v_heads, dn.d_v),
                 }
             }
         };
@@ -1637,7 +1635,10 @@ impl LoadedModel {
             decoder::MixerLayer::SoftmaxAttn(a) => {
                 let q_has_gate = matches!(
                     &a.qkv,
-                    decoder::QkvProjection::Separate { q_has_gate: true, .. }
+                    decoder::QkvProjection::Separate {
+                        q_has_gate: true,
+                        ..
+                    }
                 );
                 if !q_has_gate && a.attn_gate.is_none() {
                     return Err(MelatoninError::Unsupported(format!(
@@ -1787,13 +1788,21 @@ impl LoadedModel {
                             for c in 0..d_v {
                                 let vc = hu * d_v + c;
                                 o_cols.push(vc as u32);
-                                v_rows.push(if fused { (2 * key_width + vc) as u32 } else { vc as u32 });
+                                v_rows.push(if fused {
+                                    (2 * key_width + vc) as u32
+                                } else {
+                                    vc as u32
+                                });
                                 v_tap_idx.push(2 * key_width + vc);
                             }
                             for c in 0..d_k {
                                 let kc = kh * d_k + c;
                                 q_rows.push(kc as u32);
-                                k_rows.push(if fused { (key_width + kc) as u32 } else { kc as u32 });
+                                k_rows.push(if fused {
+                                    (key_width + kc) as u32
+                                } else {
+                                    kc as u32
+                                });
                                 q_tap_idx.push(kc);
                                 k_tap_idx.push(key_width + kc);
                             }
@@ -2014,11 +2023,15 @@ impl LoadedModel {
                     }
                 }
                 let o = ops.gather_matrix_cols_async(&dn.out_proj, unit_ids).await?;
-                let gate = ops.gather_matrix_rows_async(&dn.in_proj_z, unit_ids).await?;
+                let gate = ops
+                    .gather_matrix_rows_async(&dn.in_proj_z, unit_ids)
+                    .await?;
                 let mut value = match &dn.qkv {
                     decoder::DeltaNetQkv::Fused(mat) => {
-                        let v_rows: Vec<u32> =
-                            unit_ids.iter().map(|&u| (2 * key_width) as u32 + u).collect();
+                        let v_rows: Vec<u32> = unit_ids
+                            .iter()
+                            .map(|&u| (2 * key_width) as u32 + u)
+                            .collect();
                         ops.gather_matrix_rows_async(mat, &v_rows).await?
                     }
                     decoder::DeltaNetQkv::Separate { v_proj, .. } => {

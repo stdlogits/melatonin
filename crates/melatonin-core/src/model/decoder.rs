@@ -607,28 +607,16 @@ impl DecoderModel {
                 drop(mixer_in);
 
                 if let Some(post1) = &blk.post1 {
-                    local_runner.visit_layer(l, "attn.proj",
-                        &attn_out,
-                        encoder,
-                        uniforms,
-                    )?;
+                    local_runner.visit_layer(l, "attn.proj", &attn_out, encoder, uniforms)?;
                     attn_out = post1.apply(&self.ops, encoder, uniforms, &attn_out)?;
                 }
-                local_runner.visit_layer(l, "attn.out",
-                    &attn_out,
-                    encoder,
-                    uniforms,
-                )?;
+                local_runner.visit_layer(l, "attn.out", &attn_out, encoder, uniforms)?;
 
                 let (mlp_base_resid, mlp_in) = if blk.parallel_residual {
                     // GPT-NeoX parallel residual: MLP reads `resid_pre` (`x`) via `n2`
                     let h = if let Some(n2) = &blk.n2 {
                         let ln2 = n2.apply(&self.ops, encoder, uniforms, &x)?;
-                        local_runner.visit_layer(l, "ln2.out",
-                            &ln2,
-                            encoder,
-                            uniforms,
-                        )?;
+                        local_runner.visit_layer(l, "ln2.out", &ln2, encoder, uniforms)?;
                         ln2
                     } else {
                         x.clone()
@@ -637,18 +625,10 @@ impl DecoderModel {
                     (sum_attn, h)
                 } else {
                     let resid_mid = self.ops.add(encoder, uniforms, &x, &attn_out)?;
-                    local_runner.visit_layer(l, "resid_mid",
-                        &resid_mid,
-                        encoder,
-                        uniforms,
-                    )?;
+                    local_runner.visit_layer(l, "resid_mid", &resid_mid, encoder, uniforms)?;
                     let h = if let Some(n2) = &blk.n2 {
                         let ln2 = n2.apply(&self.ops, encoder, uniforms, &resid_mid)?;
-                        local_runner.visit_layer(l, "ln2.out",
-                            &ln2,
-                            encoder,
-                            uniforms,
-                        )?;
+                        local_runner.visit_layer(l, "ln2.out", &ln2, encoder, uniforms)?;
                         ln2
                     } else {
                         resid_mid.clone()
@@ -671,11 +651,7 @@ impl DecoderModel {
                 drop(mlp_in);
 
                 if let Some(post2) = &blk.post2 {
-                    local_runner.visit_layer(l, "mlp.proj",
-                        &mlp_out,
-                        encoder,
-                        uniforms,
-                    )?;
+                    local_runner.visit_layer(l, "mlp.proj", &mlp_out, encoder, uniforms)?;
                     mlp_out = post2.apply(&self.ops, encoder, uniforms, &mlp_out)?;
                 }
                 local_runner.visit_layer(l, "mlp.out", &mlp_out, encoder, uniforms)?;
@@ -704,11 +680,7 @@ impl DecoderModel {
                     let p_out = l_ple
                         .post_norm
                         .apply(&self.ops, encoder, uniforms, &p_proj)?;
-                    local_runner.visit_layer(l, "ple.out",
-                        &p_out,
-                        encoder,
-                        uniforms,
-                    )?;
+                    local_runner.visit_layer(l, "ple.out", &p_out, encoder, uniforms)?;
                     x = self.ops.add(encoder, uniforms, &x, &p_out)?;
                 }
 
@@ -1071,11 +1043,7 @@ impl DecoderModel {
         let pattern = self.ops.attn_scores_softmax(
             encoder, uniforms, &q_attn, kv, total_kv, pos_offset, a.scale, a.softcap,
         )?;
-        runner.visit_layer(l, "attn.pattern",
-            &pattern,
-            encoder,
-            uniforms,
-        )?;
+        runner.visit_layer(l, "attn.pattern", &pattern, encoder, uniforms)?;
 
         let mut z = self
             .ops
@@ -1084,11 +1052,7 @@ impl DecoderModel {
 
         if let Some(gate) = gate_opt {
             runner.visit_layer(l, "attn.gate", &gate, encoder, uniforms)?;
-            runner.visit_layer(l, "attn.z_pre_gate",
-                &z,
-                encoder,
-                uniforms,
-            )?;
+            runner.visit_layer(l, "attn.z_pre_gate", &z, encoder, uniforms)?;
             z = self.ops.sigmoid_mul(encoder, uniforms, &z, &gate)?;
         }
 
@@ -1134,11 +1098,7 @@ impl DecoderModel {
         let conv_out =
             self.ops
                 .causal_conv1d(encoder, uniforms, &mixed_qkv, &dn.conv_weight, rc)?;
-        runner.visit_layer(l, "attn.conv_out",
-            &conv_out,
-            encoder,
-            uniforms,
-        )?;
+        runner.visit_layer(l, "attn.conv_out", &conv_out, encoder, uniforms)?;
 
         let act = self.ops.unary_act(encoder, uniforms, &conv_out, 0)?; // SiLU
         let (q_raw, k_raw, v_raw) = self
@@ -1276,11 +1236,7 @@ impl DecoderModel {
                 let router_logits =
                     self.ops
                         .linear(encoder, uniforms, x, &moe.router_weight, None)?;
-                runner.visit_layer(l, "mlp.router_logits",
-                    &router_logits,
-                    encoder,
-                    uniforms,
-                )?;
+                runner.visit_layer(l, "mlp.router_logits", &router_logits, encoder, uniforms)?;
                 let (router_weights, router_indices) = self.ops.moe_router_topk(
                     encoder,
                     uniforms,
@@ -1289,16 +1245,8 @@ impl DecoderModel {
                     moe.norm_topk,
                     None,
                 )?;
-                runner.visit_layer(l, "mlp.router_weights",
-                    &router_weights,
-                    encoder,
-                    uniforms,
-                )?;
-                runner.visit_layer(l, "mlp.router_indices",
-                    &router_indices,
-                    encoder,
-                    uniforms,
-                )?;
+                runner.visit_layer(l, "mlp.router_weights", &router_weights, encoder, uniforms)?;
+                runner.visit_layer(l, "mlp.router_indices", &router_indices, encoder, uniforms)?;
 
                 let active_act = self.ops.moe_expert_act(
                     encoder,
@@ -1319,11 +1267,7 @@ impl DecoderModel {
                         let gl = self.ops.linear(encoder, uniforms, x, sh_gate, None)?;
                         sa = self.ops.sigmoid_mul(encoder, uniforms, &sa, &gl)?;
                     }
-                    runner.visit_layer(l, "mlp.shared.act",
-                        &sa,
-                        encoder,
-                        uniforms,
-                    )?;
+                    runner.visit_layer(l, "mlp.shared.act", &sa, encoder, uniforms)?;
                     Some(sa)
                 } else {
                     None
@@ -1394,11 +1338,7 @@ impl DecoderModel {
                     &router_indices,
                     self.info.hidden_size,
                 )?;
-                runner.visit_layer(l, "mlp.expert_out",
-                    &expert_out,
-                    encoder,
-                    uniforms,
-                )?;
+                runner.visit_layer(l, "mlp.expert_out", &expert_out, encoder, uniforms)?;
 
                 let norm_site = format!("blocks.{l}.mlp.expert_norm");
                 if runner.has_site(&norm_site) {

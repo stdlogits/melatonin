@@ -3155,14 +3155,18 @@ fn test_v05_multi_layer_lens_read_and_fused_aggregate() {
     }
     let chunk0_rows = 3072usize;
     let chunk1_rows = v - chunk0_rows;
-    let buf0 = std::sync::Arc::new(melatonin_core::device::OwnedBuffer::new(ctx.create_storage_buffer_init(
-        "lm-chunk0",
-        bytemuck::cast_slice(&w_data[..chunk0_rows * d]),
-    )));
-    let buf1 = std::sync::Arc::new(melatonin_core::device::OwnedBuffer::new(ctx.create_storage_buffer_init(
-        "lm-chunk1",
-        bytemuck::cast_slice(&w_data[chunk0_rows * d..]),
-    )));
+    let buf0 = std::sync::Arc::new(melatonin_core::device::OwnedBuffer::new(
+        ctx.create_storage_buffer_init(
+            "lm-chunk0",
+            bytemuck::cast_slice(&w_data[..chunk0_rows * d]),
+        ),
+    ));
+    let buf1 = std::sync::Arc::new(melatonin_core::device::OwnedBuffer::new(
+        ctx.create_storage_buffer_init(
+            "lm-chunk1",
+            bytemuck::cast_slice(&w_data[chunk0_rows * d..]),
+        ),
+    ));
     let lm_head = Matrix {
         rows: v,
         cols: d,
@@ -3936,7 +3940,10 @@ fn test_v055_attn_pattern_query_position_slice() {
         for k in 0..6 {
             let want = full0.data[h * 36 + 4 * 6 + k];
             let got = p4.data[h * 6 + k];
-            assert!((got - want).abs() < 1e-6, "h={h} k={k} got={got} want={want}");
+            assert!(
+                (got - want).abs() < 1e-6,
+                "h={h} k={k} got={got} want={want}"
+            );
         }
     }
     let full1 = &out_all.reads["blocks.1.attn.pattern"];
@@ -3946,7 +3953,10 @@ fn test_v055_attn_pattern_query_position_slice() {
         for k in 0..6 {
             let want = full1.data[h * 36 + 5 * 6 + k];
             let got = last.data[h * 6 + k];
-            assert!((got - want).abs() < 1e-6, "l1 h={h} k={k} got={got} want={want}");
+            assert!(
+                (got - want).abs() < 1e-6,
+                "l1 h={h} k={k} got={got} want={want}"
+            );
         }
     }
 
@@ -3964,10 +3974,17 @@ fn test_v055_attn_pattern_query_position_slice() {
     assert_eq!(hw.key_dim, hw.head_dim);
     let hd = hw.head_dim;
     let d = hw.d_model;
-    let gamma: Vec<f32> = (0..d).map(|k| 0.5 + (k as f32 * 0.13).cos() * 0.3).collect();
+    let gamma: Vec<f32> = (0..d)
+        .map(|k| 0.5 + (k as f32 * 0.13).cos() * 0.3)
+        .collect();
     for (use_gamma, centred) in [(false, false), (false, true), (true, false), (true, true)] {
-        let g_slice = if use_gamma { Some(gamma.as_slice()) } else { None };
-        let gpu_grams = pollster::block_on(model.head_write_grams_async(0, g_slice, centred)).unwrap();
+        let g_slice = if use_gamma {
+            Some(gamma.as_slice())
+        } else {
+            None
+        };
+        let gpu_grams =
+            pollster::block_on(model.head_write_grams_async(0, g_slice, centred)).unwrap();
         assert_eq!(gpu_grams.len(), 2 * hd * hd);
         let mut cpu_grams = vec![0.0f64; 2 * hd * hd];
         for h in 0..2 {

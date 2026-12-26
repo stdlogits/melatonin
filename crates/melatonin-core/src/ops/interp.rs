@@ -213,7 +213,14 @@ impl<'a> DotWeight<'a> {
             shards: m
                 .chunks
                 .iter()
-                .map(|c| (&**c.buffer, c.scales.as_deref().map(|b| &**b), c.row_start, c.rows))
+                .map(|c| {
+                    (
+                        &**c.buffer,
+                        c.scales.as_deref().map(|b| &**b),
+                        c.row_start,
+                        c.rows,
+                    )
+                })
                 .collect(),
         }
     }
@@ -2965,7 +2972,10 @@ impl Ops {
         enc.copy_buffer_to_buffer(gram_out.buffer(), 0, &staging, 0, gram_out.byte_size());
         uniforms.upload();
         self.ctx.queue.submit([enc.finish()]);
-        let result = self.ctx.read_staging_f32_async(&staging, gram_out.numel()).await;
+        let result = self
+            .ctx
+            .read_staging_f32_async(&staging, gram_out.numel())
+            .await;
         ids_t.destroy_transient();
         if let Some(gt) = gamma_t {
             gt.destroy_transient();

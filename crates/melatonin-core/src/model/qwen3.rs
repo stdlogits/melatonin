@@ -616,11 +616,7 @@ impl Qwen3Model {
                     encoder, uniforms, &q_rot, kv, total_kv, pos_offset, scale, None,
                 )?;
                 drop(q_rot);
-                local_runner.visit_layer(l, "attn.pattern",
-                    &pattern,
-                    encoder,
-                    uniforms,
-                )?;
+                local_runner.visit_layer(l, "attn.pattern", &pattern, encoder, uniforms)?;
 
                 let z = self
                     .ops
@@ -633,20 +629,12 @@ impl Qwen3Model {
                     self.ops
                         .linear(encoder, uniforms, &z, &layer.o_proj, layer.o_bias.as_ref())?;
                 drop(z);
-                local_runner.visit_layer(l, "attn.out",
-                    &attn_out,
-                    encoder,
-                    uniforms,
-                )?;
+                local_runner.visit_layer(l, "attn.out", &attn_out, encoder, uniforms)?;
 
                 let resid_mid = self.ops.add(encoder, uniforms, &x, &attn_out)?;
                 drop(x);
                 drop(attn_out);
-                local_runner.visit_layer(l, "resid_mid",
-                    &resid_mid,
-                    encoder,
-                    uniforms,
-                )?;
+                local_runner.visit_layer(l, "resid_mid", &resid_mid, encoder, uniforms)?;
 
                 let ln2 = self.ops.rms_norm(
                     encoder,
