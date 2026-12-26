@@ -5,10 +5,18 @@ All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin
 ## [Unreleased]
 
 ### Added
+- `ov_weights` / `model.ovWeights`: the value row, gate row and write column of chosen OV attention neurons at a gated layer, DeltaNet layers included. `ov_write_dots` / `model.ovWriteDots` dots vectors with those write columns on the GPU.
+- `head_write_grams` / `model.headWriteGrams`: each head's write columns dotted with each other on the GPU, so no weight is read back.
+- Positioned `attn.pattern` reads copy only the query rows asked for.
 - `lensReadLayers` and `sLensFootprint` take `rowTokenIds`, each row's own tokens (1 to 9), and return their probability or footprint and their rank, the number of tokens scoring strictly higher, computed on the GPU from the scores the top k ranks.
 - `neuron_read_dots` / `model.neuronReadDots`: `vectors [m, d]` dotted with the gate and up rows of selected MLP neurons on the GPU, each row optionally taken as the norm before the MLP reads it (gain, centring) and at unit length. drowse.ai's search for the neurons that fire on a word read both weights of every layer back to do this.
 
+### Changed
+- Uniform arenas are pooled and reused across forwards, and a `Matrix` or model destroys its GPU buffers on drop.
+- The packed f16 GEMV and GEMM and the DeltaNet kernels are faster.
+
 ### Fixed
+- In the browser, dropping a session or a prepared hook program destroys its GPU buffers.
 - Natively, flushing evicted pool buffers no longer destroys one another thread is still encoding with, which dropped that submit and left zeros.
 - `generate_greedy` destroys its session and hook buffers.
 - Python `head_weights` shapes `q` and `k` by `key_dim`, so DeltaNet layers no longer fail.
