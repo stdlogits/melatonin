@@ -1153,50 +1153,57 @@ impl Qwen3Model {
         }
 
         let max_seq = prompt_ids.len() + max_new_tokens;
-        let mut session = self.new_session(1, max_seq);
         let mut uniforms = self.ops.new_uniform_arena();
         let mut generated = Vec::with_capacity(max_new_tokens);
 
-        let prepared = PreparedHookProgram::prepare(&self.ops, hooks)?;
+        let mut prepared = PreparedHookProgram::prepare(&self.ops, hooks)?;
+        let mut session = self.new_session(1, max_seq);
         let mut next_input: Vec<u32> = prompt_ids.to_vec();
-        for _ in 0..max_new_tokens {
-            uniforms.reset();
-            let mut encoder =
-                self.ops
-                    .ctx
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("qwen3-greedy-step"),
-                    });
-            let (logits, runner, _) = self.encode_forward(
-                &next_input,
-                1,
-                Some(&mut session),
-                prepared.program(),
-                Some(&prepared),
-                &LogitsMode::Last,
-                0,
-                &mut encoder,
-                &mut uniforms,
-            )?;
-            let argmax_t = self.ops.argmax_last(&mut encoder, &mut uniforms, &logits)?;
-            let staging = self
-                .ops
-                .ctx
-                .create_staging_read_buffer("argmax-readback", 4);
-            encoder.copy_buffer_to_buffer(argmax_t.buffer(), 0, &staging, 0, 4);
+        // The session and hook buffers are destroyed whether or not a step fails: in the
+        // browser, dropping them would hold their memory until garbage collection.
+        let result: Result<()> =
+            async {
+                for _ in 0..max_new_tokens {
+                    uniforms.reset();
+                    let mut encoder = self.ops.ctx.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor {
+                            label: Some("qwen3-greedy-step"),
+                        },
+                    );
+                    let (logits, runner, _) = self.encode_forward(
+                        &next_input,
+                        1,
+                        Some(&mut session),
+                        prepared.program(),
+                        Some(&prepared),
+                        &LogitsMode::Last,
+                        0,
+                        &mut encoder,
+                        &mut uniforms,
+                    )?;
+                    let argmax_t = self.ops.argmax_last(&mut encoder, &mut uniforms, &logits)?;
+                    let staging = self
+                        .ops
+                        .ctx
+                        .create_staging_read_buffer("argmax-readback", 4);
+                    encoder.copy_buffer_to_buffer(argmax_t.buffer(), 0, &staging, 0, 4);
 
-            uniforms.upload();
-            self.ops.ctx.queue.submit([encoder.finish()]);
+                    uniforms.upload();
+                    self.ops.ctx.queue.submit([encoder.finish()]);
 
-            let _ = runner.finish_reads_async().await?;
-            let ids = self.ops.ctx.read_staging_u32_async(&staging, 1).await?;
-            let next_tok = ids[0];
-            generated.push(next_tok);
-            next_input.clear();
-            next_input.push(next_tok);
-        }
-
+                    let _ = runner.finish_reads_async().await?;
+                    let ids = self.ops.ctx.read_staging_u32_async(&staging, 1).await?;
+                    let next_tok = ids[0];
+                    generated.push(next_tok);
+                    next_input.clear();
+                    next_input.push(next_tok);
+                }
+                Ok(())
+            }
+            .await;
+        session.destroy_buffers();
+        prepared.destroy_buffers();
+        result?;
         Ok(generated)
     }
 }
