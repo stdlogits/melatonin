@@ -531,6 +531,62 @@ pub fn upload_mlc_q4_pair(
     Ok(out)
 }
 
+/// Pure-CPU counterpart to [`upload_mlc_q4_pair`]: validates and splits a fused MLC Q4
+/// `(q_weight, q_scale)` pair into `(canonical_name, [rows, cols], words, scales)` tuples
+/// without requiring a WebGPU device.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+pub fn decode_mlc_q4_pair_cpu(
+    meta: &MlcModelMeta,
+    mlc_base: &str,
+    total_rows: usize,
+    cols: usize,
+    q_weight_raw: &[u8],
+    q_scale_raw: &[u8],
+    scale_dtype: &str,
+    scale_format: &str,
+) -> Result<Vec<(String, Vec<usize>, Vec<u32>, Vec<f32>)>> {
+    if cols == 0 || !cols.is_multiple_of(32) {
+        return Err(MelatoninError::ShapeMismatch(format!(
+            "MLC q4 tensor '{mlc_base}' cols {cols} must be a positive multiple of 32"
+        )));
+    }
+    let row_words = cols / 8;
+    let row_weight_bytes = row_words * 4;
+    let k_groups = cols / 32;
+    if q_weight_raw.len() != total_rows * row_weight_bytes {
+        return Err(MelatoninError::ShapeMismatch(format!(
+            "MLC q4 weight '{mlc_base}' shape [{total_rows}, {cols}] expects {} bytes, got {}",
+            total_rows * row_weight_bytes,
+            q_weight_raw.len()
+        )));
+    }
+    let q_scales = decode_mlc_f32_bytes(
+        &format!("{mlc_base}.q_scale"),
+        scale_dtype,
+        scale_format,
+        q_scale_raw,
+    )?;
+    if q_scales.len() != total_rows * k_groups {
+        return Err(MelatoninError::ShapeMismatch(format!(
+            "MLC q4 scale '{mlc_base}' shape [{total_rows}, {cols}] expects {} scales, got {}",
+            total_rows * k_groups,
+            q_scales.len()
+        )));
+    }
+
+    let splits = meta.resolve_q4_splits(mlc_base, total_rows, cols)?;
+    let mut out = Vec::with_capacity(splits.len());
+    for (target_name, row_start, row_count) in splits {
+        let w_bytes =
+            &q_weight_raw[row_start * row_weight_bytes..(row_start + row_count) * row_weight_bytes];
+        let words = decode_mlc_u32_bytes(&target_name, w_bytes)?;
+        let scales = q_scales[row_start * k_groups..(row_start + row_count) * k_groups].to_vec();
+        out.push((target_name, vec![row_count, cols], words, scales));
+    }
+    Ok(out)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;

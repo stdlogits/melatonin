@@ -324,6 +324,8 @@ pub struct Session {
     pub step: usize,
     /// Persistent GPU-resident state bank accessible by hooks.
     pub state_bank: StateBank,
+    /// Lazily compiled single-pass fast-path decode graph (only allocated when `fast_path` is used).
+    pub(crate) fast_decode: Option<Box<crate::fast::FastDecodePlan>>,
 }
 
 impl Session {
@@ -335,6 +337,7 @@ impl Session {
             pos: 0,
             step: 0,
             state_bank: StateBank::new(),
+            fast_decode: None,
         }
     }
 
@@ -506,6 +509,7 @@ impl Session {
     /// Explicitly destroy all GPU buffers owned by this session. Call only between forwards
     /// (never while an unsubmitted command encoder references the session).
     pub fn destroy_buffers(&mut self) {
+        self.fast_decode = None;
         for layer in self.layers.drain(..) {
             match layer {
                 LayerCache::Kv(kv) => {

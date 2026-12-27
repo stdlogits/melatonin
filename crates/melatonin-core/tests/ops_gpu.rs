@@ -4295,3 +4295,1132 @@ fn pool_keeps_a_bounded_number_of_attention_pattern_sizes() {
     assert_eq!(ops.pool.allocated_bytes(), latest);
     ops.pool.flush_evicted();
 }
+
+fn cosine_sim_f32(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += (x as f64) * (y as f64);
+        na += (x as f64) * (x as f64);
+        nb += (y as f64) * (y as f64);
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 1.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tiny_qwen3_source_with_dtype(
+    vocab: usize,
+    d: usize,
+    inter: usize,
+    n_layers: usize,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    dtype: melatonin_core::WeightDtype,
+) -> melatonin_core::PreloadedWeightSource {
+    use melatonin_core::PreloadedWeightSource;
+    let config = format!(
+        r#"{{
+            "model_type": "qwen3",
+            "vocab_size": {vocab},
+            "hidden_size": {d},
+            "intermediate_size": {inter},
+            "num_hidden_layers": {n_layers},
+            "num_attention_heads": {n_heads},
+            "num_key_value_heads": {n_kv},
+            "head_dim": {head_dim},
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true,
+            "max_position_embeddings": 256
+        }}"#
+    );
+    let mut src = PreloadedWeightSource::new(config, dtype);
+    let fill = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i.wrapping_mul(37) + seed) % 29) as f32 - 14.0) * 0.015)
+            .collect()
+    };
+    src.insert_f32(
+        "model.embed_tokens.weight".into(),
+        vec![vocab, d],
+        fill(vocab * d, 1),
+    );
+    src.insert_f32("model.norm.weight".into(), vec![d], vec![1.0; d]);
+    for l in 0..n_layers {
+        let lp = format!("model.layers.{l}");
+        src.insert_f32(
+            format!("{lp}.input_layernorm.weight"),
+            vec![d],
+            vec![1.0; d],
+        );
+        src.insert_f32(
+            format!("{lp}.post_attention_layernorm.weight"),
+            vec![d],
+            vec![1.0; d],
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.q_proj.weight"),
+            vec![n_heads * head_dim, d],
+            fill(n_heads * head_dim * d, 3 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.k_proj.weight"),
+            vec![n_kv * head_dim, d],
+            fill(n_kv * head_dim * d, 5 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.v_proj.weight"),
+            vec![n_kv * head_dim, d],
+            fill(n_kv * head_dim * d, 7 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.o_proj.weight"),
+            vec![d, n_heads * head_dim],
+            fill(d * n_heads * head_dim, 11 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.q_norm.weight"),
+            vec![head_dim],
+            vec![1.0; head_dim],
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.k_norm.weight"),
+            vec![head_dim],
+            vec![1.0; head_dim],
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.gate_proj.weight"),
+            vec![inter, d],
+            fill(inter * d, 13 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.up_proj.weight"),
+            vec![inter, d],
+            fill(inter * d, 17 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.down_proj.weight"),
+            vec![d, inter],
+            fill(d * inter, 19 + l),
+        );
+    }
+    src
+}
+
+fn build_tiny_qwen3_5_source(
+    dtype: melatonin_core::WeightDtype,
+) -> melatonin_core::PreloadedWeightSource {
+    use melatonin_core::PreloadedWeightSource;
+    // 2 layers: layer 0 = linear_attention (DeltaNet with dk=dv=128), layer 1 = full_attention
+    // (gated GQA with head_dim=128), exercising BOTH FlashAttention HD128 + DELTANET_RULE_DK128!
+    let (vocab, d, inter) = (96usize, 128usize, 256usize);
+    let (n_heads, n_kv, head_dim) = (2usize, 1usize, 128usize);
+    let (hk, hv, dk, dv, conv_k) = (1usize, 2usize, 128usize, 128usize, 4usize);
+    let key_dim = hk * dk;
+    let val_dim = hv * dv;
+    let conv_ch = 2 * key_dim + val_dim;
+
+    let cfg = format!(
+        r#"{{
+            "model_type": "qwen3_5_text",
+            "vocab_size": {vocab},
+            "hidden_size": {d},
+            "intermediate_size": {inter},
+            "num_hidden_layers": 2,
+            "num_attention_heads": {n_heads},
+            "num_key_value_heads": {n_kv},
+            "head_dim": {head_dim},
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "partial_rotary_factor": 0.25,
+            "tie_word_embeddings": true,
+            "max_position_embeddings": 256,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_conv_kernel_dim": {conv_k},
+            "linear_key_head_dim": {dk},
+            "linear_value_head_dim": {dv},
+            "linear_num_key_heads": {hk},
+            "linear_num_value_heads": {hv}
+        }}"#
+    );
+    let mut src = PreloadedWeightSource::new(cfg, dtype);
+    let fill = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i.wrapping_mul(41) + seed) % 29) as f32 - 14.0) * 0.012)
+            .collect()
+    };
+    src.insert_f32(
+        "model.embed_tokens.weight".into(),
+        vec![vocab, d],
+        fill(vocab * d, 1),
+    );
+    src.insert_f32("model.norm.weight".into(), vec![d], vec![0.0; d]);
+
+    // Layer 0: Gated DeltaNet
+    let lp0 = "model.layers.0";
+    src.insert_f32(
+        format!("{lp0}.input_layernorm.weight"),
+        vec![d],
+        vec![0.0; d],
+    );
+    src.insert_f32(
+        format!("{lp0}.post_attention_layernorm.weight"),
+        vec![d],
+        vec![0.0; d],
+    );
+    src.insert_f32(
+        format!("{lp0}.linear_attn.in_proj_qkv.weight"),
+        vec![conv_ch, d],
+        fill(conv_ch * d, 3),
+    );
+    src.insert_f32(
+        format!("{lp0}.linear_attn.in_proj_z.weight"),
+        vec![val_dim, d],
+        fill(val_dim * d, 5),
+    );
+    src.insert_f32(
+        format!("{lp0}.linear_attn.in_proj_a.weight"),
+        vec![hv, d],
+        fill(hv * d, 7),
+    );
+    src.insert_f32(
+        format!("{lp0}.linear_attn.in_proj_b.weight"),
+        vec![hv, d],
+        fill(hv * d, 11),
+    );
+    src.insert_f32(
+        format!("{lp0}.linear_attn.conv1d.weight"),
+        vec![conv_ch, 1, conv_k],
+        fill(conv_ch * conv_k, 13),
+    );
+    src.insert_f32(format!("{lp0}.linear_attn.A_log"), vec![hv], vec![-1.0; hv]);
+    src.insert_f32(
+        format!("{lp0}.linear_attn.dt_bias"),
+        vec![hv],
+        vec![0.1; hv],
+    );
+    src.insert_f32(
+        format!("{lp0}.linear_attn.norm.weight"),
+        vec![dv],
+        vec![1.0; dv],
+    );
+    src.insert_f32(
+        format!("{lp0}.linear_attn.out_proj.weight"),
+        vec![d, val_dim],
+        fill(d * val_dim, 17),
+    );
+    src.insert_f32(
+        format!("{lp0}.mlp.gate_proj.weight"),
+        vec![inter, d],
+        fill(inter * d, 19),
+    );
+    src.insert_f32(
+        format!("{lp0}.mlp.up_proj.weight"),
+        vec![inter, d],
+        fill(inter * d, 23),
+    );
+    src.insert_f32(
+        format!("{lp0}.mlp.down_proj.weight"),
+        vec![d, inter],
+        fill(d * inter, 29),
+    );
+
+    // Layer 1: Gated GQA
+    let lp1 = "model.layers.1";
+    src.insert_f32(
+        format!("{lp1}.input_layernorm.weight"),
+        vec![d],
+        vec![0.0; d],
+    );
+    src.insert_f32(
+        format!("{lp1}.post_attention_layernorm.weight"),
+        vec![d],
+        vec![0.0; d],
+    );
+    src.insert_f32(
+        format!("{lp1}.self_attn.q_proj.weight"),
+        vec![2 * n_heads * head_dim, d],
+        fill(2 * n_heads * head_dim * d, 31),
+    );
+    src.insert_f32(
+        format!("{lp1}.self_attn.k_proj.weight"),
+        vec![n_kv * head_dim, d],
+        fill(n_kv * head_dim * d, 37),
+    );
+    src.insert_f32(
+        format!("{lp1}.self_attn.v_proj.weight"),
+        vec![n_kv * head_dim, d],
+        fill(n_kv * head_dim * d, 41),
+    );
+    src.insert_f32(
+        format!("{lp1}.self_attn.o_proj.weight"),
+        vec![d, n_heads * head_dim],
+        fill(d * n_heads * head_dim, 43),
+    );
+    src.insert_f32(
+        format!("{lp1}.self_attn.q_norm.weight"),
+        vec![head_dim],
+        vec![0.0; head_dim],
+    );
+    src.insert_f32(
+        format!("{lp1}.self_attn.k_norm.weight"),
+        vec![head_dim],
+        vec![0.0; head_dim],
+    );
+    src.insert_f32(
+        format!("{lp1}.mlp.gate_proj.weight"),
+        vec![inter, d],
+        fill(inter * d, 47),
+    );
+    src.insert_f32(
+        format!("{lp1}.mlp.up_proj.weight"),
+        vec![inter, d],
+        fill(inter * d, 53),
+    );
+    src.insert_f32(
+        format!("{lp1}.mlp.down_proj.weight"),
+        vec![d, inter],
+        fill(d * inter, 59),
+    );
+    src
+}
+
+fn build_tiny_gpt2_source(
+    dtype: melatonin_core::WeightDtype,
+) -> melatonin_core::PreloadedWeightSource {
+    use melatonin_core::PreloadedWeightSource;
+    let (vocab, d, inter, n_layers, n_head, max_pos) =
+        (64usize, 64usize, 128usize, 2usize, 4usize, 128usize);
+    let cfg = format!(
+        r#"{{
+            "model_type": "gpt2",
+            "vocab_size": {vocab},
+            "n_embd": {d},
+            "n_inner": {inter},
+            "n_layer": {n_layers},
+            "n_head": {n_head},
+            "n_positions": {max_pos},
+            "layer_norm_epsilon": 1e-5,
+            "activation_function": "gelu_new",
+            "tie_word_embeddings": true
+        }}"#
+    );
+    let mut src = PreloadedWeightSource::new(cfg, dtype);
+    let fill = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i.wrapping_mul(31) + seed) % 23) as f32 - 11.0) * 0.02)
+            .collect()
+    };
+    src.insert_f32("wte.weight".into(), vec![vocab, d], fill(vocab * d, 1));
+    src.insert_f32("wpe.weight".into(), vec![max_pos, d], fill(max_pos * d, 2));
+    src.insert_f32("ln_f.weight".into(), vec![d], vec![1.0; d]);
+    src.insert_f32("ln_f.bias".into(), vec![d], vec![0.0; d]);
+    for l in 0..n_layers {
+        let lp = format!("h.{l}");
+        src.insert_f32(format!("{lp}.ln_1.weight"), vec![d], vec![1.0; d]);
+        src.insert_f32(format!("{lp}.ln_1.bias"), vec![d], fill(d, 3 + l));
+        src.insert_f32(format!("{lp}.ln_2.weight"), vec![d], vec![1.0; d]);
+        src.insert_f32(format!("{lp}.ln_2.bias"), vec![d], fill(d, 5 + l));
+        // Hugging Face GPT-2 Conv1D layout is [in_features, out_features]
+        src.insert_f32(
+            format!("{lp}.attn.c_attn.weight"),
+            vec![d, 3 * d],
+            fill(3 * d * d, 7 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.attn.c_attn.bias"),
+            vec![3 * d],
+            fill(3 * d, 11 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.attn.c_proj.weight"),
+            vec![d, d],
+            fill(d * d, 13 + l),
+        );
+        src.insert_f32(format!("{lp}.attn.c_proj.bias"), vec![d], fill(d, 17 + l));
+        src.insert_f32(
+            format!("{lp}.mlp.c_fc.weight"),
+            vec![d, inter],
+            fill(d * inter, 19 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.c_fc.bias"),
+            vec![inter],
+            fill(inter, 23 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.c_proj.weight"),
+            vec![inter, d],
+            fill(inter * d, 29 + l),
+        );
+        src.insert_f32(format!("{lp}.mlp.c_proj.bias"), vec![d], fill(d, 31 + l));
+    }
+    src
+}
+
+fn build_tiny_gemma3_source(
+    dtype: melatonin_core::WeightDtype,
+) -> melatonin_core::PreloadedWeightSource {
+    use melatonin_core::PreloadedWeightSource;
+    let (vocab, d, inter, n_heads, n_kv, head_dim) =
+        (64usize, 64usize, 128usize, 2usize, 1usize, 32usize);
+    let cfg = format!(
+        r#"{{
+            "model_type": "gemma3_text",
+            "vocab_size": {vocab},
+            "hidden_size": {d},
+            "intermediate_size": {inter},
+            "num_hidden_layers": 2,
+            "num_attention_heads": {n_heads},
+            "num_key_value_heads": {n_kv},
+            "head_dim": {head_dim},
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 128,
+            "tie_word_embeddings": true,
+            "query_pre_attn_scalar": {head_dim},
+            "sliding_window": 4,
+            "final_logit_softcapping": 30.0,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "rope_theta": 1000000.0,
+            "rope_local_base_freq": 10000.0
+        }}"#
+    );
+    let mut src = PreloadedWeightSource::new(cfg, dtype);
+    let fill = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i.wrapping_mul(29) + seed) % 19) as f32 - 9.0) * 0.015)
+            .collect()
+    };
+    src.insert_f32(
+        "model.embed_tokens.weight".into(),
+        vec![vocab, d],
+        fill(vocab * d, 1),
+    );
+    src.insert_f32("model.norm.weight".into(), vec![d], vec![0.0; d]);
+    for l in 0..2 {
+        let lp = format!("model.layers.{l}");
+        for nm in [
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ] {
+            src.insert_f32(format!("{lp}.{nm}.weight"), vec![d], vec![0.0; d]);
+        }
+        src.insert_f32(
+            format!("{lp}.self_attn.q_proj.weight"),
+            vec![n_heads * head_dim, d],
+            fill(n_heads * head_dim * d, 3 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.k_proj.weight"),
+            vec![n_kv * head_dim, d],
+            fill(n_kv * head_dim * d, 5 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.v_proj.weight"),
+            vec![n_kv * head_dim, d],
+            fill(n_kv * head_dim * d, 7 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.o_proj.weight"),
+            vec![d, n_heads * head_dim],
+            fill(d * n_heads * head_dim, 11 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.q_norm.weight"),
+            vec![head_dim],
+            vec![0.0; head_dim],
+        );
+        src.insert_f32(
+            format!("{lp}.self_attn.k_norm.weight"),
+            vec![head_dim],
+            vec![0.0; head_dim],
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.gate_proj.weight"),
+            vec![inter, d],
+            fill(inter * d, 13 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.up_proj.weight"),
+            vec![inter, d],
+            fill(inter * d, 17 + l),
+        );
+        src.insert_f32(
+            format!("{lp}.mlp.down_proj.weight"),
+            vec![d, inter],
+            fill(d * inter, 19 + l),
+        );
+    }
+    src
+}
+
+fn verify_std_vs_fast_model(label: &str, model: &melatonin_core::LoadedModel, prompt: &[u32]) {
+    use melatonin_core::{FastGenerateOptions, LogitsMode, MelatoninError, SampleParams};
+
+    let empty = HookProgram::new();
+
+    // 1. Prefill LogitsMode::All and LogitsMode::Last
+    model.set_fast_path(false);
+    let std_all = model
+        .forward_to_host_blocking(prompt, 1, None, &empty, &LogitsMode::All, true)
+        .unwrap();
+    let mut s_std = model.new_session(1, 64);
+    let std_last = model
+        .forward_to_host_blocking(prompt, 1, Some(&mut s_std), &empty, &LogitsMode::Last, true)
+        .unwrap();
+
+    model.set_fast_path(true);
+    let fast_all = model
+        .forward_to_host_blocking(prompt, 1, None, &empty, &LogitsMode::All, true)
+        .unwrap();
+    let mut s_fast = model.new_session(1, 64);
+    let fast_last = model
+        .forward_to_host_blocking(
+            prompt,
+            1,
+            Some(&mut s_fast),
+            &empty,
+            &LogitsMode::Last,
+            true,
+        )
+        .unwrap();
+
+    let cos_all = cosine_sim_f32(&std_all.logits, &fast_all.logits);
+    let diff_all = max_abs_diff(&std_all.logits, &fast_all.logits);
+    assert!(
+        cos_all > 0.99999 && diff_all < 5e-4,
+        "{label} prefill All mismatch: cos={cos_all} max_abs={diff_all}"
+    );
+    let cos_last = cosine_sim_f32(&std_last.logits, &fast_last.logits);
+    let diff_last = max_abs_diff(&std_last.logits, &fast_last.logits);
+    assert!(
+        cos_last > 0.99999 && diff_last < 5e-4,
+        "{label} prefill Last mismatch: cos={cos_last} max_abs={diff_last}"
+    );
+
+    // 2. 10 sequential decode steps on persistent sessions
+    let mut tok = 5u32;
+    for step in 0..10 {
+        model.set_fast_path(false);
+        let d_std = model
+            .forward_to_host_blocking(&[tok], 1, Some(&mut s_std), &empty, &LogitsMode::Last, true)
+            .unwrap();
+        model.set_fast_path(true);
+        let d_fast = model
+            .forward_to_host_blocking(
+                &[tok],
+                1,
+                Some(&mut s_fast),
+                &empty,
+                &LogitsMode::Last,
+                true,
+            )
+            .unwrap();
+        let cos = cosine_sim_f32(&d_std.logits, &d_fast.logits);
+        let diff = max_abs_diff(&d_std.logits, &d_fast.logits);
+        assert!(
+            cos > 0.99999 && diff < 5e-4,
+            "{label} decode step {step} mismatch: cos={cos} max_abs={diff}"
+        );
+        tok = (tok + 7) % (model.info().vocab_size as u32);
+    }
+
+    // 3. sample_next (greedy & stochastic) parity
+    for temp in [0.0f32, 0.8f32] {
+        let params = SampleParams {
+            temperature: temp,
+            top_k: 16,
+            top_p: 0.95,
+            seed: 4242,
+            return_top_k: 4,
+        };
+        let mut s1 = model.new_session(1, 64);
+        let mut s2 = model.new_session(1, 64);
+        model.set_fast_path(false);
+        let (r1, _) = model
+            .sample_next_blocking(prompt, Some(&mut s1), &empty, None, params)
+            .unwrap();
+        let (r1b, _) = model
+            .sample_next_blocking(&[r1.token_id], Some(&mut s1), &empty, None, params)
+            .unwrap();
+        model.set_fast_path(true);
+        let (r2, _) = model
+            .sample_next_blocking(prompt, Some(&mut s2), &empty, None, params)
+            .unwrap();
+        let (r2b, _) = model
+            .sample_next_blocking(&[r2.token_id], Some(&mut s2), &empty, None, params)
+            .unwrap();
+        assert_eq!(
+            r1.token_id, r2.token_id,
+            "{label} sample prefill temp={temp}"
+        );
+        assert_eq!(
+            r1b.token_id, r2b.token_id,
+            "{label} sample decode temp={temp}"
+        );
+        assert!((r1.entropy - r2.entropy).abs() < 1e-3);
+        assert!((r1b.entropy - r2b.entropy).abs() < 1e-3);
+    }
+
+    // 4. generate_greedy (12 tokens -> spans MAX_BATCH_STEPS=8 + tail 4) & generate_fast EOS/callback
+    model.set_fast_path(false);
+    let g_std = model.generate_greedy_blocking(prompt, 12, &empty).unwrap();
+    model.set_fast_path(true);
+    let g_fast = model.generate_greedy_blocking(prompt, 12, &empty).unwrap();
+    assert_eq!(g_std, g_fast, "{label} generate_greedy 12 tokens mismatch");
+
+    let stop_tok = g_fast[4];
+    let first_stop = g_fast.iter().position(|&t| t == stop_tok).unwrap();
+    let g_eos = model
+        .generate_fast_blocking(
+            prompt,
+            None,
+            FastGenerateOptions {
+                max_new_tokens: 12,
+                temperature: 0.0,
+                eos_token_ids: vec![stop_tok],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        g_eos,
+        g_fast[..=first_stop],
+        "{label} generate_fast EOS stop mismatch"
+    );
+
+    let mut streamed = Vec::new();
+    let mut cb = |t: u32| -> bool {
+        streamed.push(t);
+        streamed.len() < 3
+    };
+    let g_cb = pollster::block_on(model.generate_fast_async(
+        prompt,
+        None,
+        FastGenerateOptions {
+            max_new_tokens: 12,
+            temperature: 0.0,
+            ..Default::default()
+        },
+        Some(&mut cb),
+    ))
+    .unwrap();
+    assert_eq!(
+        g_cb,
+        g_fast[..3],
+        "{label} generate_fast callback early-stop"
+    );
+    assert_eq!(streamed, g_fast[..3]);
+
+    // 5. fast_path + non-empty hooks rejected cleanly, and toggling back restores full hooks!
+    let mut hp = HookProgram::new();
+    hp.read_full("blocks.0.resid_post");
+    model.set_fast_path(true);
+    let err = model.forward_blocking(prompt, 1, None, &hp);
+    assert!(
+        matches!(err, Err(MelatoninError::InvalidHook(_))),
+        "{label} expected InvalidHook when fast_path=true"
+    );
+    model.set_fast_path(false);
+    let out_interp = model.forward_blocking(prompt, 1, None, &hp).unwrap();
+    assert!(out_interp.reads.contains_key("blocks.0.resid_post"));
+}
+
+#[test]
+fn test_fast_path_parity_qwen3_qwen35_gpt2_gemma3() {
+    use melatonin_core::{LoadedModel, WeightDtype};
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let prompt = [3u32, 11, 27, 45, 9, 52, 14, 21, 7];
+
+    // Qwen3 F32 & F16 (head_dim=128 exercises FlashAttention HD128 + Split-K FlashDecoding)
+    for (tag, dt) in [
+        ("qwen3-f32", WeightDtype::F32),
+        ("qwen3-f16", WeightDtype::F16),
+    ] {
+        let src = build_tiny_qwen3_source_with_dtype(96, 128, 256, 2, 2, 1, 128, dt);
+        let model = LoadedModel::load(ctx.clone(), &src).unwrap();
+        verify_std_vs_fast_model(tag, &model, &prompt);
+    }
+
+    // Qwen3.5 (hybrid Gated DeltaNet dk=128 + gated GQA head_dim=128)
+    let src35 = build_tiny_qwen3_5_source(WeightDtype::F16);
+    let m35 = LoadedModel::load(ctx.clone(), &src35).unwrap();
+    verify_std_vs_fast_model("qwen3.5-f16", &m35, &prompt);
+
+    // GPT-2 (fused Conv1D c_attn, learned wpe, LayerNorm, GELU-tanh)
+    let src_gpt = build_tiny_gpt2_source(WeightDtype::F32);
+    let m_gpt = LoadedModel::load(ctx.clone(), &src_gpt).unwrap();
+    verify_std_vs_fast_model("gpt2-f32", &m_gpt, &prompt);
+
+    // Gemma-3 (zero-centered RMSNorm, sliding window + full attn, softcap, post-norms)
+    let src_gem = build_tiny_gemma3_source(WeightDtype::F32);
+    let m_gem = LoadedModel::load(ctx.clone(), &src_gem).unwrap();
+    verify_std_vs_fast_model("gemma3-f32", &m_gem, &prompt);
+}
+
+#[test]
+fn test_fast_path_mobile_portable_fallback_no_subgroups_no_f16() {
+    use melatonin_core::{GpuInitOptions, LoadedModel, LogitsMode, WeightDtype};
+
+    // Simulate a constrained mobile / older browser GPU with NO subgroups, NO shader-f16,
+    // and capped 16 MiB max_storage_buffer_binding_size.
+    let mobile_ctx = GpuContext::new_with_options_blocking(GpuInitOptions {
+        disable_subgroups: true,
+        disable_shader_f16: true,
+        max_storage_buffer_binding_size_cap: Some(16 * 1024 * 1024),
+    })
+    .expect("mobile fallback GPU context");
+    assert!(!mobile_ctx.has_subgroups);
+    assert!(!mobile_ctx.has_shader_f16);
+    assert!(mobile_ctx.limits.max_storage_buffer_binding_size <= 16 * 1024 * 1024);
+
+    let full_ctx = GpuContext::new_blocking().expect("full GPU context");
+    let prompt = [2u32, 19, 33, 41, 7, 55, 12];
+    let empty = HookProgram::new();
+
+    for (tag, src) in [
+        (
+            "mobile-qwen3-f16",
+            build_tiny_qwen3_source_with_dtype(96, 128, 256, 2, 2, 1, 128, WeightDtype::F16),
+        ),
+        (
+            "mobile-qwen3.5-f16",
+            build_tiny_qwen3_5_source(WeightDtype::F16),
+        ),
+    ] {
+        let m_mobile = LoadedModel::load(mobile_ctx.clone(), &src).unwrap();
+        verify_std_vs_fast_model(tag, &m_mobile, &prompt);
+
+        let m_full = LoadedModel::load_fast(full_ctx.clone(), &src).unwrap();
+        m_mobile.set_fast_path(true);
+
+        let out_mob = m_mobile
+            .forward_to_host_blocking(&prompt, 1, None, &empty, &LogitsMode::Last, true)
+            .unwrap();
+        let out_full = m_full
+            .forward_to_host_blocking(&prompt, 1, None, &empty, &LogitsMode::Last, true)
+            .unwrap();
+        let cos = cosine_sim_f32(&out_mob.logits, &out_full.logits);
+        let diff = max_abs_diff(&out_mob.logits, &out_full.logits);
+        assert!(
+            cos > 0.99999 && diff < 5e-4,
+            "{tag} vs full GPU mismatch: cos={cos} max_abs={diff}"
+        );
+        let g_mob = m_mobile
+            .generate_greedy_blocking(&prompt, 10, &empty)
+            .unwrap();
+        let g_full = m_full
+            .generate_greedy_blocking(&prompt, 10, &empty)
+            .unwrap();
+        assert_eq!(g_mob, g_full, "{tag} greedy parity vs full GPU");
+    }
+}
+
+#[test]
+fn test_cpu_fallback_engine_parity_all_architectures() {
+    use melatonin_core::{
+        CpuModel, CpuPreloadedWeightSource, FastGenerateOptions, LoadedModel, LogitsMode,
+        SampleParams, WeightDtype,
+    };
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let prompt = [3u32, 11, 27, 45, 9, 52, 14];
+    let empty = HookProgram::new();
+
+    for (tag, src) in [
+        (
+            "cpu-qwen3-f32",
+            build_tiny_qwen3_source_with_dtype(64, 64, 128, 2, 2, 1, 32, WeightDtype::F32),
+        ),
+        (
+            "cpu-qwen3-f16",
+            build_tiny_qwen3_source_with_dtype(64, 64, 128, 2, 2, 1, 32, WeightDtype::F16),
+        ),
+        (
+            "cpu-qwen3.5-f16",
+            build_tiny_qwen3_5_source(WeightDtype::F16),
+        ),
+        ("cpu-gpt2-f32", build_tiny_gpt2_source(WeightDtype::F32)),
+        ("cpu-gemma3-f32", build_tiny_gemma3_source(WeightDtype::F32)),
+    ] {
+        let gpu_model = LoadedModel::load(ctx.clone(), &src).unwrap();
+        let cpu_model = CpuModel::load(&src).unwrap();
+
+        let gpu_all = gpu_model
+            .forward_to_host_blocking(&prompt, 1, None, &empty, &LogitsMode::All, true)
+            .unwrap();
+        let (cpu_all, cpu_shape) = cpu_model
+            .forward_logits(&prompt, None, &LogitsMode::All)
+            .unwrap();
+        assert_eq!(cpu_shape, gpu_all.logits_shape);
+        let cos = cosine_sim_f32(&gpu_all.logits, &cpu_all);
+        let diff = max_abs_diff(&gpu_all.logits, &cpu_all);
+        assert!(
+            cos > 0.9999 && diff < 2e-3,
+            "{tag} prefill vs GPU mismatch: cos={cos} max_abs={diff}"
+        );
+
+        let g_gpu = gpu_model
+            .generate_greedy_blocking(&prompt, 10, &empty)
+            .unwrap();
+        let g_cpu = cpu_model.generate_greedy(&prompt, 10).unwrap();
+        assert_eq!(g_gpu, g_cpu, "{tag} greedy 10 tokens mismatch vs GPU");
+
+        let params = SampleParams {
+            temperature: 0.7,
+            top_k: 16,
+            top_p: 0.9,
+            seed: 9876,
+            return_top_k: 4,
+        };
+        let (s_gpu, _) = gpu_model
+            .sample_next_blocking(&prompt, None, &empty, None, params)
+            .unwrap();
+        let s_cpu = cpu_model.sample_next(&prompt, None, params).unwrap();
+        assert_eq!(
+            s_gpu.token_id, s_cpu.token_id,
+            "{tag} stochastic sample mismatch"
+        );
+
+        // Verify EOS + streaming callback on CPU generate_fast
+        let mut streamed = Vec::new();
+        let mut cb = |tok: u32| -> bool {
+            streamed.push(tok);
+            true
+        };
+        let stop_tok = g_cpu[3];
+        let first_stop = g_cpu.iter().position(|&t| t == stop_tok).unwrap();
+        let g_eos = cpu_model
+            .generate_fast(
+                &prompt,
+                None,
+                FastGenerateOptions {
+                    max_new_tokens: 10,
+                    temperature: 0.0,
+                    eos_token_ids: vec![stop_tok],
+                    ..Default::default()
+                },
+                Some(&mut cb),
+            )
+            .unwrap();
+        assert_eq!(g_eos, g_cpu[..=first_stop]);
+        assert_eq!(streamed, g_cpu[..=first_stop]);
+    }
+
+    // Also verify Q4F32 CPU engine via CpuPreloadedWeightSource against GPU Q4F32!
+    let (vocab, d, inter, n_heads, n_kv, head_dim) =
+        (64usize, 64usize, 128usize, 2usize, 2usize, 32usize);
+    let cfg = format!(
+        r#"{{
+            "model_type": "qwen3",
+            "vocab_size": {vocab}, "hidden_size": {d}, "intermediate_size": {inter},
+            "num_hidden_layers": 1, "num_attention_heads": {n_heads},
+            "num_key_value_heads": {n_kv}, "head_dim": {head_dim},
+            "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "tie_word_embeddings": true,
+            "max_position_embeddings": 128
+        }}"#
+    );
+    let mut q4_src = CpuPreloadedWeightSource::new(cfg, WeightDtype::Q4F32);
+    let make_q4 = |rows: usize, cols: usize, seed: usize| -> (Vec<u32>, Vec<f32>) {
+        let words: Vec<u32> = (0..rows * (cols / 8))
+            .map(|i| {
+                let mut w = 0u32;
+                for j in 0..8 {
+                    let nib = (((i * 13 + j * 7 + seed) % 15) + 1) as u32;
+                    w |= nib << (j * 4);
+                }
+                w
+            })
+            .collect();
+        let scales: Vec<f32> = (0..rows * (cols / 32))
+            .map(|i| 0.005 + ((i + seed) % 7) as f32 * 0.002)
+            .collect();
+        (words, scales)
+    };
+    let (ew, es) = make_q4(vocab, d, 1);
+    q4_src.add_q4_f32("model.embed_tokens.weight".into(), vec![vocab, d], ew, es);
+    q4_src.add_f32("model.norm.weight".into(), vec![d], vec![1.0; d]);
+    q4_src.add_f32(
+        "model.layers.0.input_layernorm.weight".into(),
+        vec![d],
+        vec![1.0; d],
+    );
+    q4_src.add_f32(
+        "model.layers.0.post_attention_layernorm.weight".into(),
+        vec![d],
+        vec![1.0; d],
+    );
+    q4_src.add_f32(
+        "model.layers.0.self_attn.q_norm.weight".into(),
+        vec![head_dim],
+        vec![1.0; head_dim],
+    );
+    q4_src.add_f32(
+        "model.layers.0.self_attn.k_norm.weight".into(),
+        vec![head_dim],
+        vec![1.0; head_dim],
+    );
+    for (name, r, c, seed) in [
+        (
+            "model.layers.0.self_attn.q_proj.weight",
+            n_heads * head_dim,
+            d,
+            3,
+        ),
+        (
+            "model.layers.0.self_attn.k_proj.weight",
+            n_kv * head_dim,
+            d,
+            5,
+        ),
+        (
+            "model.layers.0.self_attn.v_proj.weight",
+            n_kv * head_dim,
+            d,
+            7,
+        ),
+        (
+            "model.layers.0.self_attn.o_proj.weight",
+            d,
+            n_heads * head_dim,
+            11,
+        ),
+        ("model.layers.0.mlp.gate_proj.weight", inter, d, 13),
+        ("model.layers.0.mlp.up_proj.weight", inter, d, 17),
+        ("model.layers.0.mlp.down_proj.weight", d, inter, 19),
+    ] {
+        let (w, s) = make_q4(r, c, seed);
+        q4_src.add_q4_f32(name.into(), vec![r, c], w, s);
+    }
+    let gpu_q4 = LoadedModel::load_fast(ctx.clone(), &q4_src).unwrap();
+    let cpu_q4 = CpuModel::load(&q4_src).unwrap();
+    let gpu_q4_out = gpu_q4
+        .forward_to_host_blocking(&prompt, 1, None, &empty, &LogitsMode::Last, true)
+        .unwrap();
+    let (cpu_q4_out, _) = cpu_q4
+        .forward_logits(&prompt, None, &LogitsMode::Last)
+        .unwrap();
+    let cos_q4 = cosine_sim_f32(&gpu_q4_out.logits, &cpu_q4_out);
+    assert!(cos_q4 > 0.99999, "Q4F32 CPU vs GPU mismatch: cos={cos_q4}");
+    assert_eq!(
+        gpu_q4.generate_greedy_blocking(&prompt, 8, &empty).unwrap(),
+        cpu_q4.generate_greedy(&prompt, 8).unwrap()
+    );
+}
+
+#[test]
+fn test_fast_path_edge_cases_truncate_reset_eos_non_aligned_and_cpu_batch() {
+    use melatonin_core::{CpuModel, FastGenerateOptions, LoadedModel, LogitsMode, WeightDtype};
+
+    let ctx = GpuContext::new_blocking().expect("GPU context");
+    let empty = HookProgram::new();
+
+    // 1. Non-multiple-of-16/32 K and N dimensions (K = 68 = 4*17, inter = 132 = 4*33, vocab = 97)
+    //    Verifies `k % 4 == 0` but `k % 8 != 0` across F16 & F32 in both std and fast_path!
+    for dtype in [WeightDtype::F16, WeightDtype::F32] {
+        let src = build_tiny_qwen3_source_with_dtype(97, 68, 132, 2, 2, 1, 32, dtype);
+        let model = LoadedModel::load(ctx.clone(), &src).unwrap();
+        let prompt = [
+            1u32, 13, 42, 77, 5, 88, 19, 31, 64, 9, 22, 50, 71, 3, 18, 44, 60, 81, 12,
+        ];
+        verify_std_vs_fast_model(&format!("non-aligned-k68-{dtype:?}"), &model, &prompt);
+
+        // Also verify CpuModel multi-chunk batched prefill (19 tokens = 8 + 8 + 3) + LogitsMode + step parity!
+        let cpu = CpuModel::load(&src).unwrap();
+        model.set_fast_path(true);
+        let mut s_gpu = model.new_session(1, 64);
+        let mut s_cpu = cpu.new_session(64);
+        let gpu_last = model
+            .forward_to_host_blocking(
+                &prompt,
+                1,
+                Some(&mut s_gpu),
+                &empty,
+                &LogitsMode::Last,
+                true,
+            )
+            .unwrap();
+        let (cpu_last, cpu_shape) = cpu
+            .forward_logits(&prompt, Some(&mut s_cpu), &LogitsMode::Last)
+            .unwrap();
+        assert_eq!(cpu_shape, gpu_last.logits_shape);
+        assert_eq!(s_gpu.pos, s_cpu.pos);
+        assert_eq!(
+            s_gpu.step, s_cpu.step,
+            "CPU prefill step must match GPU step (0)"
+        );
+        let cos = cosine_sim_f32(&gpu_last.logits, &cpu_last);
+        assert!(
+            cos > 0.9999,
+            "non-aligned CPU batch vs GPU mismatch: cos={cos}"
+        );
+
+        // One decode step on both sessions -> step must advance identically to 1!
+        let next_tok = [7u32];
+        let gpu_dec = model
+            .forward_to_host_blocking(
+                &next_tok,
+                1,
+                Some(&mut s_gpu),
+                &empty,
+                &LogitsMode::Last,
+                true,
+            )
+            .unwrap();
+        let (cpu_dec, _) = cpu
+            .forward_logits(&next_tok, Some(&mut s_cpu), &LogitsMode::Last)
+            .unwrap();
+        assert_eq!(s_gpu.pos, s_cpu.pos);
+        assert_eq!(s_gpu.step, s_cpu.step);
+        assert!(cosine_sim_f32(&gpu_dec.logits, &cpu_dec) > 0.9999);
+
+        // LogitsMode::Positions across chunk boundaries (indices 0, 7, 8, 15, 18)
+        let pos_mode = LogitsMode::Positions(vec![0, 7, 8, 15, 18]);
+        let gpu_pos = model
+            .forward_to_host_blocking(&prompt, 1, None, &empty, &pos_mode, true)
+            .unwrap();
+        let (cpu_pos, cpu_pos_shape) = cpu.forward_logits(&prompt, None, &pos_mode).unwrap();
+        assert_eq!(cpu_pos_shape, gpu_pos.logits_shape);
+        assert!(cosine_sim_f32(&gpu_pos.logits, &cpu_pos) > 0.9999);
+    }
+
+    // 2. Session truncate() + reset() AFTER FastDecodePlan compilation + multi-turn EOS (incl. EOS on token 0!)
+    let src_kv = build_tiny_qwen3_source_with_dtype(96, 128, 256, 2, 2, 1, 64, WeightDtype::F16);
+    let m_kv = LoadedModel::load_fast(ctx.clone(), &src_kv).unwrap();
+    let prompt_a = [4u32, 18, 33, 51, 9, 27];
+    let mut sess = m_kv.new_session(1, 64);
+
+    let full_gen = m_kv
+        .generate_fast_blocking(
+            &prompt_a,
+            Some(&mut sess),
+            FastGenerateOptions {
+                max_new_tokens: 10,
+                temperature: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(full_gen.len(), 10);
+    assert_eq!(sess.pos, prompt_a.len() + 9); // prompt + 9 fed decode steps (10th sampled at pos=prompt+9)
+
+    // Truncate back to prompt length AFTER FastDecodePlan is compiled, then continue decoding -> must match!
+    sess.truncate(&ctx, prompt_a.len()).unwrap();
+    let cont_toks = m_kv
+        .generate_fast_blocking(
+            &[full_gen[0]],
+            Some(&mut sess),
+            FastGenerateOptions {
+                max_new_tokens: 9,
+                temperature: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        cont_toks,
+        full_gen[1..],
+        "truncate after FastDecodePlan compile diverged"
+    );
+
+    // Reset AFTER FastDecodePlan compile -> re-running full_gen must produce identical tokens!
+    sess.reset(&ctx);
+    let after_reset = m_kv
+        .generate_fast_blocking(
+            &prompt_a,
+            Some(&mut sess),
+            FastGenerateOptions {
+                max_new_tokens: 10,
+                temperature: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        after_reset, full_gen,
+        "reset after FastDecodePlan compile diverged"
+    );
+
+    // EOS on the VERY FIRST generated token: on_token callback MUST still be invoked with that EOS token!
+    sess.reset(&ctx);
+    let mut seen_first_eos = Vec::new();
+    let mut cb_eos = |tok: u32| -> bool {
+        seen_first_eos.push(tok);
+        true
+    };
+    let eos0 = pollster::block_on(m_kv.generate_fast_async(
+        &prompt_a,
+        Some(&mut sess),
+        FastGenerateOptions {
+            max_new_tokens: 10,
+            temperature: 0.0,
+            eos_token_ids: vec![full_gen[0]],
+            ..Default::default()
+        },
+        Some(&mut cb_eos),
+    ))
+    .unwrap();
+    assert_eq!(eos0, vec![full_gen[0]]);
+    assert_eq!(
+        seen_first_eos,
+        vec![full_gen[0]],
+        "on_token skipped first EOS token!"
+    );
+
+    // 3. Multi-turn persistent session with EOS on DeltaNet (Qwen3.5) + reset()
+    let src_dn = build_tiny_qwen3_5_source(WeightDtype::F16);
+    let m_dn = LoadedModel::load_fast(ctx.clone(), &src_dn).unwrap();
+    let mut sess_dn = m_dn.new_session(1, 64);
+    let dn_ref = m_dn
+        .generate_fast_blocking(
+            &prompt_a,
+            Some(&mut sess_dn),
+            FastGenerateOptions {
+                max_new_tokens: 8,
+                temperature: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Reset DeltaNet session and re-run with EOS at token index 3, then continue a 2nd turn!
+    sess_dn.reset(&ctx);
+    let stop_dn = dn_ref[3];
+    let first_stop_dn = dn_ref.iter().position(|&t| t == stop_dn).unwrap();
+    let turn1 = m_dn
+        .generate_fast_blocking(
+            &prompt_a,
+            Some(&mut sess_dn),
+            FastGenerateOptions {
+                max_new_tokens: 8,
+                temperature: 0.0,
+                eos_token_ids: vec![stop_dn],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(turn1, dn_ref[..=first_stop_dn]);
+    // Turn 2 continues from the exact uncorrupted DeltaNet state right after `stop_dn`!
+    let turn2 = m_dn
+        .generate_fast_blocking(
+            &[stop_dn],
+            Some(&mut sess_dn),
+            FastGenerateOptions {
+                max_new_tokens: dn_ref.len() - first_stop_dn - 1,
+                temperature: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        turn2,
+        dn_ref[first_stop_dn + 1..],
+        "DeltaNet persistent session corrupted after EOS stop!"
+    );
+}

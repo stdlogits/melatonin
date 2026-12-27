@@ -32,6 +32,15 @@ fn format_adapter_name(info: &wgpu::AdapterInfo) -> String {
     String::new()
 }
 
+/// Optional overrides for `GpuContext::new_with_options_async` (useful for testing portable
+/// non-subgroup/non-f16 fallbacks or constrained mobile WebGPU limits).
+#[derive(Debug, Clone, Default)]
+pub struct GpuInitOptions {
+    pub disable_subgroups: bool,
+    pub disable_shader_f16: bool,
+    pub max_storage_buffer_binding_size_cap: Option<u64>,
+}
+
 /// Shared `wgpu` device, queue, adapter limits, and helper utilities.
 ///
 /// Works identically on native (Metal / Vulkan / DX12) and `wasm32-unknown-unknown` (browser WebGPU).
@@ -41,6 +50,11 @@ pub struct GpuContext {
     pub limits: wgpu::Limits,
     pub adapter_name: String,
     pub has_timestamp_query: bool,
+    pub has_subgroups: bool,
+    pub has_shader_f16: bool,
+    pub subgroup_min_size: u32,
+    pub subgroup_max_size: u32,
+    pub runtime_subgroup_size: u32,
     pub dummy_storage: wgpu::Buffer,
     pub dummy_storage_rw: wgpu::Buffer,
     lost_info: Arc<Mutex<Option<DeviceLostInfo>>>,
@@ -51,25 +65,55 @@ pub struct GpuContext {
 
 impl GpuContext {
     /// Asynchronously request a high-performance WebGPU adapter and device with maximum supported
-    /// storage buffer limits.
+    /// storage buffer limits and optional hardware compute features (`subgroups`, `shader-f16`).
     pub async fn new_async() -> Result<Arc<Self>> {
+        Self::new_with_options_async(GpuInitOptions::default()).await
+    }
+
+    /// Asynchronously initialize a `GpuContext` with explicit capability/limit overrides.
+    pub async fn new_with_options_async(opts: GpuInitOptions) -> Result<Arc<Self>> {
         let instance = wgpu::Instance::default();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| MelatoninError::GpuInit(format!("request_adapter failed: {e}")))?;
+        let mut adapter_opt = None;
+        let mut last_err = String::new();
+        for pref in [
+            wgpu::PowerPreference::HighPerformance,
+            wgpu::PowerPreference::None,
+            wgpu::PowerPreference::LowPower,
+        ] {
+            match instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: pref,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(a) => {
+                    adapter_opt = Some(a);
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{e}");
+                }
+            }
+        }
+        let adapter = adapter_opt.ok_or_else(|| {
+            MelatoninError::GpuInit(format!("request_adapter failed: {last_err}"))
+        })?;
 
         let adapter_info = adapter.get_info();
         let adapter_limits = adapter.limits();
+        let adapter_features = adapter.features();
 
-        let required_limits = wgpu::Limits {
+        let storage_binding_cap = opts
+            .max_storage_buffer_binding_size_cap
+            .map(|cap| cap.min(adapter_limits.max_storage_buffer_binding_size))
+            .unwrap_or(adapter_limits.max_storage_buffer_binding_size);
+
+        let maxed_limits = wgpu::Limits {
             max_buffer_size: adapter_limits.max_buffer_size,
-            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+            max_storage_buffer_binding_size: storage_binding_cap,
             max_compute_workgroup_storage_size: adapter_limits.max_compute_workgroup_storage_size,
             max_compute_invocations_per_workgroup: adapter_limits
                 .max_compute_invocations_per_workgroup,
@@ -84,24 +128,78 @@ impl GpuContext {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let required_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        let base_features = if adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY) {
             wgpu::Features::TIMESTAMP_QUERY
         } else {
             wgpu::Features::empty()
         };
         #[cfg(target_arch = "wasm32")]
-        let required_features = wgpu::Features::empty();
-        let has_timestamp_query = required_features.contains(wgpu::Features::TIMESTAMP_QUERY);
+        let base_features = wgpu::Features::empty();
 
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("melatonin-device"),
-                required_features,
-                required_limits,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| MelatoninError::GpuInit(format!("request_device failed: {e}")))?;
+        let want_subgroups =
+            !opts.disable_subgroups && adapter_features.contains(wgpu::Features::SUBGROUP);
+        let want_f16 =
+            !opts.disable_shader_f16 && adapter_features.contains(wgpu::Features::SHADER_F16);
+
+        let mut full_features = base_features;
+        if want_subgroups {
+            full_features |= wgpu::Features::SUBGROUP;
+        }
+        if want_f16 {
+            full_features |= wgpu::Features::SHADER_F16;
+        }
+
+        // Resilient request_device ladder for desktop & mobile browsers:
+        // 1. Full optional features (subgroups + shader-f16) + maxed limits
+        // 2. shader-f16 only (without subgroups) + maxed limits
+        // 3. Base features + maxed limits
+        // 4. Empty features + conservative default limits (capped by adapter limits)
+        let conservative_limits = wgpu::Limits {
+            max_buffer_size: adapter_limits.max_buffer_size.min(256 * 1024 * 1024),
+            max_storage_buffer_binding_size: storage_binding_cap.min(128 * 1024 * 1024),
+            ..wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits)
+        };
+        let mut candidates: Vec<(wgpu::Features, wgpu::Limits)> = Vec::with_capacity(4);
+        candidates.push((full_features, maxed_limits.clone()));
+        if want_subgroups && want_f16 {
+            candidates.push((
+                base_features | wgpu::Features::SHADER_F16,
+                maxed_limits.clone(),
+            ));
+        }
+        if full_features != base_features {
+            candidates.push((base_features, maxed_limits));
+        }
+        candidates.push((wgpu::Features::empty(), conservative_limits));
+
+        let mut dev_result = None;
+        let mut dev_err = String::new();
+        for (req_features, req_limits) in candidates {
+            match adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("melatonin-device"),
+                    required_features: req_features,
+                    required_limits: req_limits,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(pair) => {
+                    dev_result = Some((pair.0, pair.1, req_features));
+                    break;
+                }
+                Err(e) => {
+                    dev_err = format!("{e}");
+                }
+            }
+        }
+        let (device, queue, enabled_features) = dev_result
+            .ok_or_else(|| MelatoninError::GpuInit(format!("request_device failed: {dev_err}")))?;
+        let has_timestamp_query = enabled_features.contains(wgpu::Features::TIMESTAMP_QUERY);
+        let has_subgroups = enabled_features.contains(wgpu::Features::SUBGROUP);
+        let has_shader_f16 = enabled_features.contains(wgpu::Features::SHADER_F16);
+        let subgroup_min_size = adapter_info.subgroup_min_size;
+        let subgroup_max_size = adapter_info.subgroup_max_size;
 
         let lost_info: Arc<Mutex<Option<DeviceLostInfo>>> = Arc::new(Mutex::new(None));
         let lost_callbacks: Arc<Mutex<Vec<LostCallback>>> = Arc::new(Mutex::new(Vec::new()));
@@ -175,7 +273,11 @@ impl GpuContext {
                         }
                     }
                 }
-                wgpu::Error::Validation { .. } => {}
+                wgpu::Error::Validation { description, .. } => {
+                    if std::env::var_os("MELATONIN_LOG_WGPU").is_some() {
+                        eprintln!("[wgpu validation] {description}");
+                    }
+                }
             }));
         }
 
@@ -191,25 +293,161 @@ impl GpuContext {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
-        Ok(Arc::new(Self {
+        let mut ctx = Self {
             device,
             queue,
             limits,
             adapter_name: format_adapter_name(&adapter_info),
             has_timestamp_query,
+            has_subgroups,
+            has_shader_f16,
+            subgroup_min_size,
+            subgroup_max_size,
+            runtime_subgroup_size: if has_subgroups && subgroup_min_size == subgroup_max_size {
+                subgroup_min_size
+            } else {
+                0
+            },
             dummy_storage,
             dummy_storage_rw,
             lost_info,
             lost_callbacks,
             last_oom,
             oom_waiters,
-        }))
+        };
+
+        // When adapter reports a variable subgroup size range (e.g. Apple Metal reports 4..64 even
+        // though Apple GPUs execute 32-lane simdgroups), probe the actual runtime subgroup width
+        // with a 1-workgroup shader so we can unlock zero-barrier SG32 kernels safely across all OSes.
+        if ctx.has_subgroups && ctx.runtime_subgroup_size == 0 {
+            ctx.runtime_subgroup_size = ctx.probe_runtime_subgroup_size_async().await;
+        }
+
+        Ok(Arc::new(ctx))
     }
 
     /// Synchronously initialize a `GpuContext` on native targets.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_blocking() -> Result<Arc<Self>> {
         pollster::block_on(Self::new_async())
+    }
+
+    /// Synchronously initialize a `GpuContext` with explicit capability/limit overrides on native targets.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_with_options_blocking(opts: GpuInitOptions) -> Result<Arc<Self>> {
+        pollster::block_on(Self::new_with_options_async(opts))
+    }
+
+    /// Probe the actual runtime `@builtin(subgroup_size)` for a 1D `@workgroup_size(128, 1, 1)`
+    /// compute shader (returns `0` if probing fails or subgroup reduction doesn't match `sg_size`).
+    async fn probe_runtime_subgroup_size_async(&self) -> u32 {
+        let src = crate::ops::shaders_fast::wgsl_with_subgroups(
+            r#"
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let ones = subgroupAdd(1u);
+    if (lid.x == 0u) {
+        out[0] = sg_size;
+        out[1] = ones;
+    }
+}
+"#,
+        );
+        let bgl = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("sg-probe-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let pl = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("sg-probe-pl"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("sg-probe"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+        let pipe = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("sg-probe"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let out_buf = self.create_storage_buffer("sg-probe-out", 16);
+        let stg = self.create_staging_read_buffer("sg-probe-stg", 16);
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sg-probe-bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: out_buf.as_entire_binding(),
+            }],
+        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sg-probe"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sg-probe"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&out_buf, 0, &stg, 0, 16);
+        self.queue.submit([enc.finish()]);
+        let res = self.read_staging_u32_async(&stg, 2).await;
+        out_buf.destroy();
+        match res {
+            Ok(v)
+                if v.len() == 2
+                    && v[0] == v[1]
+                    && v[0].is_power_of_two()
+                    && v[0] >= 4
+                    && v[0] <= 64 =>
+            {
+                v[0]
+            }
+            _ => 0,
+        }
+    }
+
+    /// True when subgroup reductions over 64-lane rows are guaranteed not to cross row boundaries
+    /// (covers Apple=32, NVIDIA=32, AMD=32/64, Intel=8/16/32, Mali=16, Adreno=64).
+    #[inline]
+    pub fn can_use_subgroup_64(&self) -> bool {
+        self.has_subgroups && self.subgroup_min_size >= 4 && self.subgroup_max_size <= 64
+    }
+
+    /// True when hardware subgroup size is verified to be exactly 32 (zero-barrier warp reductions).
+    #[inline]
+    pub fn can_use_subgroup_32_exact(&self) -> bool {
+        self.has_subgroups && self.runtime_subgroup_size == 32
     }
 
     /// Returns device-lost details if this device has been lost or destroyed.
@@ -507,16 +745,32 @@ impl Drop for UniformChunk {
     }
 }
 
+/// Queued compute dispatch recorded into `UniformArena` when compute-pass batching is enabled.
+pub(crate) struct BatchedDispatch {
+    pub pipeline: Arc<crate::kernel::CachedPipeline>,
+    pub bind_group: wgpu::BindGroup,
+    pub uniform_offset: u32,
+    pub wg_x: u32,
+    pub wg_y: u32,
+}
+
 /// Chunked uniform arena for encoding an entire forward pass into one `CommandEncoder`.
 ///
 /// Each dispatch pushes a `Pod` uniform struct at aligned offset and binds `(chunk_idx, offset)`
 /// with a dynamic uniform offset. `upload()` copies each touched chunk once right before
 /// `queue.submit()`. Chunks are never reallocated mid-pass, so earlier bind groups remain valid.
+///
+/// When compute-pass batching is enabled (`enable_pass_batching()`), consecutive compute
+/// dispatches accumulate in `batched` and replay inside a single `wgpu::ComputePass` on
+/// `flush_compute_pass(encoder)`, eliminating hundreds of per-op compute pass transitions on
+/// Metal / Dawn / WebKit without altering any shader or numerical result.
 pub struct UniformArena {
     ctx: Arc<GpuContext>,
     align: usize,
     chunks: Vec<UniformChunk>,
     active_chunk: usize,
+    batch_enabled: bool,
+    batched: Vec<BatchedDispatch>,
 }
 
 impl UniformArena {
@@ -527,9 +781,69 @@ impl UniformArena {
             align,
             chunks: Vec::new(),
             active_chunk: 0,
+            batch_enabled: false,
+            batched: Vec::new(),
         };
         arena.alloc_chunk();
         arena
+    }
+
+    /// Enable coalescing consecutive compute dispatches into a single `wgpu::ComputePass`.
+    #[inline]
+    pub(crate) fn enable_pass_batching(&mut self) {
+        self.batch_enabled = true;
+    }
+
+    #[inline]
+    pub(crate) fn is_batching(&self) -> bool {
+        self.batch_enabled
+    }
+
+    #[inline]
+    pub(crate) fn push_dispatch(
+        &mut self,
+        pipeline: Arc<crate::kernel::CachedPipeline>,
+        bind_group: wgpu::BindGroup,
+        uniform_offset: u32,
+        wg_x: u32,
+        wg_y: u32,
+    ) {
+        self.batched.push(BatchedDispatch {
+            pipeline,
+            bind_group,
+            uniform_offset,
+            wg_x,
+            wg_y,
+        });
+    }
+
+    /// Replay all queued compute dispatches into one `wgpu::ComputePass` and clear the queue.
+    /// Must be called before any non-compute command (`copy_buffer_to_buffer`, `clear_buffer`),
+    /// custom unbatched pass, or `encoder.finish()`.
+    #[inline]
+    pub(crate) fn flush_compute_pass(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.batched.is_empty() {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("melatonin-batched-compute"),
+            timestamp_writes: None,
+        });
+        for d in &self.batched {
+            pass.set_pipeline(&d.pipeline.pipeline);
+            pass.set_bind_group(0, &d.bind_group, &[d.uniform_offset]);
+            pass.dispatch_workgroups(d.wg_x, d.wg_y, 1);
+        }
+        drop(pass);
+        self.batched.clear();
+    }
+
+    /// Flush any queued compute dispatches and disable pass batching so subsequent standalone
+    /// ops outside the batched scope dispatch immediately.
+    #[inline]
+    pub(crate) fn finish_pass_batching(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.flush_compute_pass(encoder);
+        self.batch_enabled = false;
     }
 
     fn alloc_chunk(&mut self) {
@@ -584,6 +898,11 @@ impl UniformArena {
 
     /// Upload all written uniform bytes to GPU before `queue.submit()`.
     pub fn upload(&self) {
+        debug_assert!(
+            self.batched.is_empty(),
+            "UniformArena::upload called with {} unflushed batched compute dispatches",
+            self.batched.len()
+        );
         for chunk in &self.chunks[..=self.active_chunk] {
             if chunk.cursor > 0 {
                 self.ctx
@@ -599,6 +918,8 @@ impl UniformArena {
             chunk.cursor = 0;
         }
         self.active_chunk = 0;
+        self.batch_enabled = false;
+        self.batched.clear();
     }
 }
 

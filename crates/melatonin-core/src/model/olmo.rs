@@ -393,6 +393,8 @@ pub fn load_olmo_hybrid_or_olmicro(
         norm_final,
         lm_head,
         final_logit_softcapping: None,
+        fast_path: std::sync::atomic::AtomicBool::new(false),
+        unique_id: crate::model::next_model_id(),
     })
 }
 
@@ -663,5 +665,7 @@ pub fn load_olmo3(
         norm_final,
         lm_head,
         final_logit_softcapping: None,
+        fast_path: std::sync::atomic::AtomicBool::new(false),
+        unique_id: crate::model::next_model_id(),
     })
 }

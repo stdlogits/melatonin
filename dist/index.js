@@ -1,7 +1,7 @@
 /**
  * `@stdlogits/melatonin` — WebGPU interpretability engine for browser & native.
  */
-import initWasm, { WasmGpuContext, WasmLensMatrixList, WasmWeightBuilder, } from "./wasm/melatonin_wasm.js";
+import initWasm, { WasmCpuWeightBuilder, WasmGpuContext, WasmLensMatrixList, WasmWeightBuilder, } from "./wasm/melatonin_wasm.js";
 import { HttpRangeWeightSource, InMemoryWeightSource, streamMlcWeightsToBuilder, streamWeightsToBuilder, } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamMlcWeightsToBuilder, streamWeightsToBuilder, };
@@ -202,17 +202,49 @@ function encodeSparsePenalties(pen) {
 }
 let wasmInitialized = false;
 let defaultContext = null;
-/** Initialize the wasm module and request a WebGPU adapter & device. */
-export async function initMelatonin(wasmModuleOrUrl) {
+let defaultCpuContext = null;
+/**
+ * Initialize the wasm module and request a WebGPU adapter & device (or fall back to the
+ * pure-Rust WASM SIMD128 CPU engine when `backend: "cpu"` or when WebGPU is unavailable
+ * under `backend: "auto"`).
+ */
+export async function initMelatonin(wasmModuleOrUrlOrOptions) {
+    let wasmModuleOrUrl;
+    let requestedBackend = "webgpu";
+    if (wasmModuleOrUrlOrOptions !== undefined &&
+        typeof wasmModuleOrUrlOrOptions === "object" &&
+        !(wasmModuleOrUrlOrOptions instanceof URL) &&
+        !(wasmModuleOrUrlOrOptions instanceof ArrayBuffer) &&
+        !ArrayBuffer.isView(wasmModuleOrUrlOrOptions)) {
+        wasmModuleOrUrl = wasmModuleOrUrlOrOptions.wasmModuleOrUrl;
+        requestedBackend = wasmModuleOrUrlOrOptions.backend ?? "auto";
+    }
+    else {
+        wasmModuleOrUrl = wasmModuleOrUrlOrOptions;
+    }
     if (!wasmInitialized) {
         await initWasm(wasmModuleOrUrl ? { module_or_path: wasmModuleOrUrl } : undefined);
         wasmInitialized = true;
+    }
+    if (requestedBackend === "cpu") {
+        const ctx = MelatoninContext._createCpu();
+        defaultCpuContext = ctx;
+        if (!defaultContext)
+            defaultContext = ctx;
+        return ctx;
     }
     let inner;
     try {
         inner = await WasmGpuContext.init();
     }
     catch (err) {
+        if (requestedBackend === "auto") {
+            const ctx = MelatoninContext._createCpu();
+            defaultCpuContext = ctx;
+            if (!defaultContext || defaultContext.isDeviceLost)
+                defaultContext = ctx;
+            return ctx;
+        }
         throw classifyGpuError(err);
     }
     const adapterInfo = await probeBrowserAdapterInfo(inner.adapter_name());
@@ -224,6 +256,7 @@ export async function initMelatonin(wasmModuleOrUrl) {
 export class MelatoninContext {
     /** @internal */
     _inner;
+    backend;
     adapterInfo;
     /** Resolves once with `{ reason, message }` when the underlying WebGPU device is lost. */
     deviceLost;
@@ -233,45 +266,79 @@ export class MelatoninContext {
     _oomPumpActive = false;
     constructor(inner, adapterInfo) {
         this._inner = inner;
-        this.adapterInfo = adapterInfo ?? formatAdapterInfo(inner.adapter_name());
-        this.deviceLost = inner.wait_device_lost().then((info) => {
-            this._lostInfo = info;
-            for (const cb of this._lostListeners) {
-                try {
-                    cb(info);
+        this.backend = inner ? "webgpu" : "cpu";
+        if (inner) {
+            this.adapterInfo = adapterInfo ?? formatAdapterInfo(inner.adapter_name());
+            this.deviceLost = inner.wait_device_lost().then((info) => {
+                this._lostInfo = info;
+                for (const cb of this._lostListeners) {
+                    try {
+                        cb(info);
+                    }
+                    catch {
+                        // Ignore listener exceptions.
+                    }
                 }
-                catch {
-                    // Ignore listener exceptions.
-                }
-            }
-            this._lostListeners.clear();
-            return info;
-        });
+                this._lostListeners.clear();
+                return info;
+            });
+        }
+        else {
+            this.adapterInfo = adapterInfo ?? {
+                name: "WASM SIMD128 CPU",
+                vendor: "cpu",
+                architecture: "wasm32-simd128",
+                device: "cpu",
+                description: "Pure-Rust WASM SIMD128 CPU fallback",
+            };
+            this.deviceLost = new Promise(() => { });
+        }
+    }
+    /** @internal */
+    static _createCpu() {
+        return new MelatoninContext(null);
+    }
+    _requireGpu(op) {
+        if (!this._inner) {
+            throw new Error(`${op} requires a WebGPU context (current backend is 'cpu')`);
+        }
+        return this._inner;
     }
     get adapterName() {
         return this.adapterInfo.name;
     }
+    get hasSubgroups() {
+        return this._inner ? this._inner.has_subgroups() : false;
+    }
+    get hasShaderF16() {
+        return this._inner ? this._inner.has_shader_f16() : false;
+    }
+    get runtimeSubgroupSize() {
+        return this._inner ? this._inner.runtime_subgroup_size() : 0;
+    }
     get maxStorageBufferBindingSize() {
-        return this._inner.max_storage_buffer_binding_size();
+        return this._inner ? this._inner.max_storage_buffer_binding_size() : 0;
     }
     get maxBufferSize() {
-        return this._inner.max_buffer_size();
+        return this._inner ? this._inner.max_buffer_size() : 0;
     }
     get isDeviceLost() {
-        return this._lostInfo !== null || this._inner.is_device_lost();
+        return this._lostInfo !== null || (this._inner ? this._inner.is_device_lost() : false);
     }
     get deviceLostInfo() {
         if (this._lostInfo)
             return this._lostInfo;
+        if (!this._inner)
+            return null;
         return this._inner.device_lost_info() ?? null;
     }
     /** The out-of-memory message no failed call has reported yet. */
     get lastOomError() {
-        return this._inner.last_oom_error() ?? null;
+        return this._inner ? (this._inner.last_oom_error() ?? null) : null;
     }
     /** @internal */
     _takeOomError() {
-        return this._inner.take_last_oom_error() ?? null;
+        return this._inner ? (this._inner.take_last_oom_error() ?? null) : null;
     }
     /** Register a callback invoked once when the device is lost (or immediately if already lost). Returns an unsubscribe function. */
     onDeviceLost(cb) {
@@ -287,6 +354,8 @@ export class MelatoninContext {
     }
     /** Register a callback invoked whenever WebGPU surfaces an uncaptured out-of-memory error. Returns an unsubscribe function. */
     onOutOfMemory(cb) {
+        if (!this._inner)
+            return () => { };
         this._oomListeners.add(cb);
         this._ensureOomPump();
         return () => {
@@ -294,15 +363,16 @@ export class MelatoninContext {
         };
     }
     _ensureOomPump() {
-        if (this._oomPumpActive)
+        if (this._oomPumpActive || !this._inner)
             return;
+        const inner = this._inner;
         this._oomPumpActive = true;
         const step = () => {
             if (this.isDeviceLost || this._oomListeners.size === 0) {
                 this._oomPumpActive = false;
                 return;
             }
-            this._inner.wait_next_oom().then((msg) => {
+            inner.wait_next_oom().then((msg) => {
                 if (msg === undefined) {
                     this._oomPumpActive = false;
                     return;
@@ -325,13 +395,16 @@ export class MelatoninContext {
     }
     /** Explicitly destroy the underlying WebGPU device (triggers `deviceLost`). */
     destroy() {
-        this._inner.destroy();
+        if (this._inner) {
+            this._inner.destroy();
+        }
     }
     /**
      * Dispatch a standalone `CustomWgsl` compute shader on a `[rows, dim]` or `[batch, seqLen, dim]`
      * float32 buffer without loading a model, using the exact same `@group(0)` hook ABI.
      */
     async runCustomWgsl(source, data, options) {
+        const inner = this._requireGpu("runCustomWgsl");
         const dataArr = toF32(data);
         const shapeArr = Uint32Array.from(options.shape);
         const paramsArr = options.params ? toF32(options.params) : undefined;
@@ -351,7 +424,7 @@ export class MelatoninContext {
             ? JSON.stringify(encodeWorkgroups(options.workgroups))
             : undefined;
         return wrapGpuCall(this, async () => {
-            return (await this._inner.run_custom_wgsl(source, dataArr, shapeArr, options.entryPoint, paramsArr, uniformsArr, stateArr, posJson, wgJson, options.posOffset, options.phase, options.step, options.cold));
+            return (await inner.run_custom_wgsl(source, dataArr, shapeArr, options.entryPoint, paramsArr, uniformsArr, stateArr, posJson, wgJson, options.posOffset, options.phase, options.step, options.cold));
         });
     }
     /**
@@ -360,11 +433,12 @@ export class MelatoninContext {
      * descending order with ties broken by lower token ID.
      */
     async topK(logitsRow, k, options = {}) {
+        const inner = this._requireGpu("topK");
         const row = toF32(logitsRow);
         const bias = encodeSparseFloatMap(options.bias);
         const pen = encodeSparsePenalties(options.penalties);
         return wrapGpuCall(this, async () => {
-            return (await this._inner.top_k_logits(row, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts));
+            return (await inner.top_k_logits(row, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts));
         });
     }
 }
@@ -763,72 +837,145 @@ export class MelatoninSae {
 export class MelatoninSession {
     /** @internal */
     _inner;
-    constructor(inner) {
-        this._inner = inner;
+    /** @internal */
+    _cpuInner;
+    backend;
+    constructor(inner, backend = "webgpu") {
+        this.backend = backend;
+        if (backend === "webgpu") {
+            this._inner = inner;
+            this._cpuInner = null;
+        }
+        else {
+            this._inner = null;
+            this._cpuInner = inner;
+        }
+    }
+    _requireGpu(op) {
+        if (!this._inner) {
+            throw new Error(`${op} requires a WebGPU session (current backend is 'cpu')`);
+        }
+        return this._inner;
     }
     get pos() {
-        return this._inner.pos();
+        return this._inner ? this._inner.pos() : this._cpuInner.pos();
     }
     get step() {
-        return this._inner.step();
+        return this._inner ? this._inner.step() : this._cpuInner.step();
     }
     reset() {
-        this._inner.reset();
+        if (this._inner)
+            this._inner.reset();
+        else
+            this._cpuInner.reset();
     }
     truncate(length) {
-        this._inner.truncate(length);
+        if (this._inner)
+            this._inner.truncate(length);
+        else
+            this._cpuInner.truncate(length);
     }
     clearState() {
-        this._inner.clear_state();
+        this._requireGpu("clearState").clear_state();
     }
     declareState(slot, length) {
-        this._inner.declare_state(slot, length);
+        this._requireGpu("declareState").declare_state(slot, length);
     }
     createStateZeros(slot, length) {
-        this._inner.create_state_zeros(slot, length);
+        this._requireGpu("createStateZeros").create_state_zeros(slot, length);
     }
     setState(slot, data) {
-        this._inner.set_state(slot, toF32(data));
+        this._requireGpu("setState").set_state(slot, toF32(data));
     }
     writeState(slot, data) {
-        this._inner.write_state(slot, toF32(data));
+        this._requireGpu("writeState").write_state(slot, toF32(data));
     }
     zeroState(slot) {
-        this._inner.zero_state(slot);
+        this._requireGpu("zeroState").zero_state(slot);
     }
     zeroAllState() {
-        this._inner.zero_all_state();
+        this._requireGpu("zeroAllState").zero_all_state();
     }
     hasState(slot) {
-        return this._inner.has_state(slot);
+        return this._requireGpu("hasState").has_state(slot);
     }
     async getState(slot) {
-        return this._inner.get_state(slot);
+        return this._requireGpu("getState").get_state(slot);
     }
     free() {
-        this._inner.free();
+        if (this._inner)
+            this._inner.free();
+        else if (this._cpuInner)
+            this._cpuInner.free();
     }
 }
 export class MelatoninModel {
     inner;
+    cpuInner;
     ctx;
+    backend;
     info;
-    constructor(inner, ctx) {
+    constructor(inner, cpuInner, ctx) {
         this.inner = inner;
+        this.cpuInner = cpuInner;
         this.ctx = ctx;
-        this.info = inner.info();
+        this.backend = inner ? "webgpu" : "cpu";
+        this.info = (inner ? inner.info() : cpuInner.info());
+    }
+    _requireGpu(op) {
+        if (!this.inner) {
+            throw new Error(`${op} requires WebGPU backend (current model is running on 'cpu')`);
+        }
+        return this.inner;
+    }
+    /** Whether the zero-interpretability fast path is currently enabled (`true` always on CPU backend). */
+    get fastPath() {
+        return this.inner ? this.inner.is_fast_path() : true;
+    }
+    /** Toggle the zero-interpretability fast path at runtime (WebGPU backend). */
+    setFastPath(enabled) {
+        if (this.inner) {
+            this.inner.set_fast_path(enabled);
+        }
+        else if (!enabled) {
+            throw new Error("CPU backend only supports fastPath generation (interpretability requires WebGPU)");
+        }
     }
     /**
      * Load a model by streaming tensors from any `WeightSource` (HTTP range, OPFS, or in-memory)
-     * directly into WebGPU buffers.
+     * directly into WebGPU buffers (or pure-Rust WASM SIMD128 CPU RAM when `backend: "cpu"` or
+     * WebGPU is unavailable under `backend: "auto"`).
      *
      * Automatically detects published MLC `q4f32_1` repositories (`tensor-cache.json` +
      * `mlc-chat-config.json` + `params_shard_*.bin`) vs Hugging Face safetensors checkpoints
      * (`config.json` + `*.safetensors`). Safetensors checkpoints default to packed f16 (`"f16"`).
      */
     static async load(source, options = {}) {
-        const ctx = options.context ??
-            (defaultContext && !defaultContext.isDeviceLost ? defaultContext : await initMelatonin());
+        const requestedBackend = options.backend ?? (options.fastPath ? "auto" : "webgpu");
+        let ctx;
+        if (options.context) {
+            if (options.backend &&
+                options.backend !== "auto" &&
+                options.context.backend !== options.backend) {
+                throw new Error(`MelatoninModel.load requested backend '${options.backend}' but provided context uses '${options.context.backend}'`);
+            }
+            ctx = options.context;
+        }
+        else if (requestedBackend === "cpu") {
+            ctx = defaultCpuContext ?? (await initMelatonin({ backend: "cpu" }));
+        }
+        else if (requestedBackend === "webgpu") {
+            ctx =
+                defaultContext && defaultContext.backend === "webgpu" && !defaultContext.isDeviceLost
+                    ? defaultContext
+                    : await initMelatonin({ backend: "webgpu" });
+        }
+        else {
+            ctx =
+                defaultContext && !defaultContext.isDeviceLost
+                    ? defaultContext
+                    : await initMelatonin({ backend: "auto" });
+        }
         let isMlc = false;
         let preloadedCacheJson;
         if (source.hasFile) {
@@ -843,9 +990,41 @@ export class MelatoninModel {
                 isMlc = false;
             }
         }
+        if (ctx.backend === "cpu") {
+            if (isMlc) {
+                const mlcChatConfigJson = await source.readText("mlc-chat-config.json");
+                const builder = WasmCpuWeightBuilder.from_mlc(mlcChatConfigJson);
+                try {
+                    await streamMlcWeightsToBuilder(source, (name, dtype, format, shape, raw) => {
+                        builder.add_mlc_tensor_bytes(name, dtype, format, shape, raw);
+                    }, (baseName, totalRows, cols, qWeightRaw, qScaleRaw, scaleDtype, scaleFormat) => {
+                        builder.add_mlc_q4_pair(baseName, totalRows, cols, qWeightRaw, qScaleRaw, scaleDtype, scaleFormat);
+                    }, options.onProgress, preloadedCacheJson);
+                    const cpuModel = builder.build();
+                    return new MelatoninModel(null, cpuModel, ctx);
+                }
+                finally {
+                    builder.free();
+                }
+            }
+            const weightDtype = options.weightDtype ?? "f16";
+            const configJson = await source.readText("config.json");
+            const builder = new WasmCpuWeightBuilder(configJson, weightDtype);
+            try {
+                await streamWeightsToBuilder(source, (name, dtype, shape, raw) => {
+                    builder.add_tensor_bytes(name, dtype, shape, raw);
+                }, options.onProgress);
+                const cpuModel = builder.build();
+                return new MelatoninModel(null, cpuModel, ctx);
+            }
+            finally {
+                builder.free();
+            }
+        }
+        const gpuCtx = ctx._inner;
         if (isMlc) {
             const mlcChatConfigJson = await source.readText("mlc-chat-config.json");
-            const builder = WasmWeightBuilder.from_mlc(ctx._inner, mlcChatConfigJson);
+            const builder = WasmWeightBuilder.from_mlc(gpuCtx, mlcChatConfigJson);
             try {
                 return await wrapGpuCall(ctx, async () => {
                     await streamMlcWeightsToBuilder(source, (name, dtype, format, shape, raw) => {
@@ -854,7 +1033,9 @@ export class MelatoninModel {
                         builder.add_mlc_q4_pair(baseName, totalRows, cols, qWeightRaw, qScaleRaw, scaleDtype, scaleFormat);
                     }, options.onProgress, preloadedCacheJson);
                     const model = builder.build();
-                    return new MelatoninModel(model, ctx);
+                    if (options.fastPath)
+                        model.set_fast_path(true);
+                    return new MelatoninModel(model, null, ctx);
                 });
             }
             finally {
@@ -863,14 +1044,16 @@ export class MelatoninModel {
         }
         const weightDtype = options.weightDtype ?? "f16";
         const configJson = await source.readText("config.json");
-        const builder = new WasmWeightBuilder(ctx._inner, configJson, weightDtype);
+        const builder = new WasmWeightBuilder(gpuCtx, configJson, weightDtype);
         try {
             return await wrapGpuCall(ctx, async () => {
                 await streamWeightsToBuilder(source, (name, dtype, shape, raw) => {
                     builder.add_tensor_bytes(name, dtype, shape, raw);
                 }, options.onProgress);
                 const model = builder.build();
-                return new MelatoninModel(model, ctx);
+                if (options.fastPath)
+                    model.set_fast_path(true);
+                return new MelatoninModel(model, null, ctx);
             });
         }
         finally {
@@ -883,71 +1066,162 @@ export class MelatoninModel {
         return MelatoninModel.load(src, options);
     }
     siteNames() {
-        return this.inner.site_names();
+        return this._requireGpu("siteNames").site_names();
     }
     sites() {
-        return this.inner.sites();
+        return this._requireGpu("sites").sites();
     }
     /** List canonical norm site names readable via `normWeights(site)`. */
     normSites() {
-        return this.inner.norm_sites();
+        return this._requireGpu("normSites").norm_sites();
     }
     /** Read the effective f32 norm gain (and optional LayerNorm bias) for `site` as applied by `forward`. */
     async normWeights(site) {
+        const inner = this._requireGpu("normWeights");
         return wrapGpuCall(this.ctx, async () => {
-            return (await this.inner.norm_weights(site));
+            return (await inner.norm_weights(site));
         });
     }
     newSession(maxSeq) {
-        return new MelatoninSession(this.inner.new_session(maxSeq));
+        if (this.inner) {
+            return new MelatoninSession(this.inner.new_session(maxSeq), "webgpu");
+        }
+        return new MelatoninSession(this.cpuInner.new_session(maxSeq), "cpu");
     }
     memoryStats(session) {
-        if (session) {
-            return this.inner.memory_stats_with_session(session._inner);
+        if (this.inner) {
+            if (session) {
+                if (!session._inner) {
+                    throw new Error("cannot pass a CPU session to a WebGPU model");
+                }
+                return this.inner.memory_stats_with_session(session._inner);
+            }
+            return this.inner.memory_stats();
         }
-        return this.inner.memory_stats();
+        if (session) {
+            if (!session._cpuInner) {
+                throw new Error("cannot pass a WebGPU session to a CPU model");
+            }
+            return this.cpuInner.memory_stats_with_session(session._cpuInner);
+        }
+        return this.cpuInner.memory_stats();
     }
     resetPoolPeak() {
-        this.inner.reset_pool_peak();
+        if (this.inner)
+            this.inner.reset_pool_peak();
     }
     prepareHooks(hooks) {
+        const inner = this._requireGpu("prepareHooks");
         const ser = hooks._serialize();
-        return new PreparedHookProgram(this.inner.prepare_hooks(ser.json, ser.buffers));
+        return new PreparedHookProgram(inner.prepare_hooks(ser.json, ser.buffers));
     }
     prepareHooksFromWire(json, buffers) {
-        return new PreparedHookProgram(this.inner.prepare_hooks(json, toF32List(buffers)));
+        const inner = this._requireGpu("prepareHooksFromWire");
+        return new PreparedHookProgram(inner.prepare_hooks(json, toF32List(buffers)));
     }
     async forward(tokens, options = {}) {
         const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
         const batchSize = options.batchSize ?? 1;
         const logitsMode = encodeLogitsMode(options.logits);
+        if (!this.inner) {
+            if (options.hooks) {
+                const empty = options.hooks instanceof PreparedHookProgram
+                    ? options.hooks.numActions === 0
+                    : options.hooks.numActions === 0;
+                if (!empty) {
+                    throw new Error("CPU backend does not support interpretability hooks (requires WebGPU)");
+                }
+            }
+            if (options.session) {
+                if (!options.session._cpuInner) {
+                    throw new Error("cannot pass a WebGPU session to a CPU model");
+                }
+                return this.cpuInner.forward_with_session(tokArr, batchSize, options.session._cpuInner, logitsMode);
+            }
+            return this.cpuInner.forward(tokArr, batchSize, logitsMode);
+        }
+        const inner = this.inner;
         return wrapGpuCall(this.ctx, async () => {
             if (options.hooks instanceof PreparedHookProgram) {
                 if (options.session) {
-                    return (await this.inner.forward_prepared_with_session(tokArr, batchSize, options.session._inner, options.hooks._inner, logitsMode));
+                    if (!options.session._inner) {
+                        throw new Error("cannot pass a CPU session to a WebGPU model");
+                    }
+                    return (await inner.forward_prepared_with_session(tokArr, batchSize, options.session._inner, options.hooks._inner, logitsMode));
                 }
-                return (await this.inner.forward_prepared(tokArr, batchSize, options.hooks._inner, logitsMode));
+                return (await inner.forward_prepared(tokArr, batchSize, options.hooks._inner, logitsMode));
             }
             const ser = options.hooks ? options.hooks._serialize() : null;
             if (options.session) {
-                return (await this.inner.forward_with_session(tokArr, batchSize, options.session._inner, ser?.json, ser?.buffers, logitsMode));
+                if (!options.session._inner) {
+                    throw new Error("cannot pass a CPU session to a WebGPU model");
+                }
+                return (await inner.forward_with_session(tokArr, batchSize, options.session._inner, ser?.json, ser?.buffers, logitsMode));
             }
-            return (await this.inner.forward(tokArr, batchSize, ser?.json, ser?.buffers, logitsMode));
+            return (await inner.forward(tokArr, batchSize, ser?.json, ser?.buffers, logitsMode));
         });
     }
     async generateGreedy(prompt, maxNewTokens, hooks) {
         const tokArr = prompt instanceof Uint32Array ? prompt : Uint32Array.from(prompt);
+        if (!this.inner) {
+            if (hooks && hooks.numActions > 0) {
+                throw new Error("CPU backend does not support interpretability hooks (requires WebGPU)");
+            }
+            return this.cpuInner.generate_greedy(tokArr, maxNewTokens);
+        }
+        const inner = this.inner;
         const ser = hooks ? hooks._serialize() : null;
-        return wrapGpuCall(this.ctx, () => this.inner.generate_greedy(tokArr, maxNewTokens, ser?.json, ser?.buffers));
+        return wrapGpuCall(this.ctx, () => inner.generate_greedy(tokArr, maxNewTokens, ser?.json, ser?.buffers));
+    }
+    /**
+     * High-throughput zero-interpretability generation (works on both WebGPU and WASM SIMD128 CPU).
+     *
+     * On WebGPU, always executes the fused single-ComputePass fast path with GPU-autonomous
+     * multi-step greedy batching when `temperature <= 0`, streaming tokens via `onToken` and
+     * optionally persisting KV/recurrent state across turns in `session`.
+     */
+    async generateFast(prompt, options) {
+        const tokArr = prompt instanceof Uint32Array ? prompt : Uint32Array.from(prompt);
+        const maxNew = options.maxNewTokens;
+        const temp = options.temperature ?? 0.0;
+        const topK = options.topK ?? 64;
+        const topP = options.topP ?? 1.0;
+        const seed = options.seed ?? 0;
+        const eosArr = options.eosTokenIds
+            ? options.eosTokenIds instanceof Uint32Array
+                ? options.eosTokenIds
+                : Uint32Array.from(options.eosTokenIds)
+            : undefined;
+        const onToken = options.onToken;
+        if (!this.inner) {
+            if (options.session) {
+                if (!options.session._cpuInner) {
+                    throw new Error("cannot pass a WebGPU session to a CPU model");
+                }
+                return this.cpuInner.generate_fast_with_session(tokArr, options.session._cpuInner, maxNew, temp, topK, topP, seed, eosArr, onToken);
+            }
+            return this.cpuInner.generate_fast(tokArr, maxNew, temp, topK, topP, seed, eosArr, onToken);
+        }
+        const inner = this.inner;
+        return wrapGpuCall(this.ctx, () => {
+            if (options.session) {
+                if (!options.session._inner) {
+                    throw new Error("cannot pass a CPU session to a WebGPU model");
+                }
+                return inner.generate_fast_with_session(tokArr, options.session._inner, maxNew, temp, topK, topP, seed, eosArr, onToken);
+            }
+            return inner.generate_fast(tokArr, maxNew, temp, topK, topP, seed, eosArr, onToken);
+        });
     }
     /**
      * Upload a `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens projection matrix
      * once onto WebGPU for zero-upload reuse in `lensRead` and `sLensFootprint`.
      */
     createLensMatrix(data) {
-        return new MelatoninLensMatrix(this.inner.create_lens_matrix(toF32(data)));
+        return new MelatoninLensMatrix(this._requireGpu("createLensMatrix").create_lens_matrix(toF32(data)));
     }
     async lensRead(vectors, opts = {}) {
+        const inner = this._requireGpu("lensRead");
         const vecArr = toF32(vectors);
         const nRows = opts.nRows ?? Math.floor(vecArr.length / this.info.hidden_size);
         const probes = opts.probeTokenIds
@@ -957,10 +1231,10 @@ export class MelatoninModel {
             : new Uint32Array(0);
         const topK = opts.topK ?? 10;
         if (opts.lensMatrix instanceof MelatoninLensMatrix) {
-            return (await this.inner.lens_read_with_matrix(vecArr, nRows, opts.lensMatrix._inner, opts.lensLayer ?? 0, topK, probes));
+            return (await inner.lens_read_with_matrix(vecArr, nRows, opts.lensMatrix._inner, opts.lensLayer ?? 0, topK, probes));
         }
         const mat = opts.lensMatrix ? toF32(opts.lensMatrix) : undefined;
-        return (await this.inner.lens_read(vecArr, nRows, mat, topK, probes));
+        return (await inner.lens_read(vecArr, nRows, mat, topK, probes));
     }
     /**
      * Batched multi-layer GPU R-lens / logit-lens read over `[nLayers, d_model]` rows and per-layer
@@ -1012,8 +1286,9 @@ export class MelatoninModel {
                 throw e;
             }
         }
+        const inner = this._requireGpu("lensReadLayers");
         return wrapGpuCall(this.ctx, async () => {
-            return (await this.inner.lens_read_layers(vecArr, nLayers, matList, topK, probes, aggW, opts.rowTokenIds ? Uint32Array.from(opts.rowTokenIds) : undefined));
+            return (await inner.lens_read_layers(vecArr, nLayers, matList, topK, probes, aggW, opts.rowTokenIds ? Uint32Array.from(opts.rowTokenIds) : undefined));
         });
     }
     /**
@@ -1041,12 +1316,13 @@ export class MelatoninModel {
                 : Uint32Array.from(opts.probeTokenIds)
             : new Uint32Array(0);
         const topK = opts.topK ?? 10;
+        const inner = this._requireGpu("sLensFootprint");
         const rowIds = opts.rowTokenIds ? Uint32Array.from(opts.rowTokenIds) : undefined;
         return wrapGpuCall(this.ctx, async () => {
             if (opts.kMatrix instanceof MelatoninLensMatrix) {
-                return (await this.inner.s_lens_footprint_with_matrix(vecArr, nRows, toF32(meanE), opts.kMatrix._inner, opts.kLayer ?? 0, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes, rowIds));
+                return (await inner.s_lens_footprint_with_matrix(vecArr, nRows, toF32(meanE), opts.kMatrix._inner, opts.kLayer ?? 0, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes, rowIds));
             }
-            return (await this.inner.s_lens_footprint(vecArr, nRows, toF32(meanE), opts.kMatrix ? toF32(opts.kMatrix) : undefined, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes, rowIds));
+            return (await inner.s_lens_footprint(vecArr, nRows, toF32(meanE), opts.kMatrix ? toF32(opts.kMatrix) : undefined, opts.neutralMean ? toF32(opts.neutralMean) : undefined, opts.covE ? toF32(opts.covE) : undefined, opts.varU ? toF32(opts.varU) : undefined, masks, topK, probes, rowIds));
         });
     }
     /**
@@ -1060,32 +1336,38 @@ export class MelatoninModel {
      *   Omit `maxAct` when raw unnormalized activations are desired (matching native drowse's SAE readout).
      */
     createSae(opts) {
-        const inner = this.inner.create_sae(opts.dModel, opts.nFeatures, toF32(opts.wEnc), toF32(opts.bEnc), opts.wDec ? toF32(opts.wDec) : undefined, opts.bDec ? toF32(opts.bDec) : undefined, opts.threshold ? toF32(opts.threshold) : undefined, opts.maxAct ? toF32(opts.maxAct) : undefined, opts.subtractBDec ?? false);
-        return new MelatoninSae(this.inner, inner);
+        const modelInner = this._requireGpu("createSae");
+        const inner = modelInner.create_sae(opts.dModel, opts.nFeatures, toF32(opts.wEnc), toF32(opts.bEnc), opts.wDec ? toF32(opts.wDec) : undefined, opts.bDec ? toF32(opts.bDec) : undefined, opts.threshold ? toF32(opts.threshold) : undefined, opts.maxAct ? toF32(opts.maxAct) : undefined, opts.subtractBDec ?? false);
+        return new MelatoninSae(modelInner, inner);
     }
     async topUnits(acts, scalePos, opts = {}) {
+        const inner = this._requireGpu("topUnits");
         const actsArr = toF32(acts);
         const spArr = toF32(scalePos);
         const nRows = opts.nRows ?? Math.floor(actsArr.length / spArr.length);
-        return wrapGpuCall(this.ctx, () => this.inner.top_units(actsArr, nRows, spArr, opts.scaleNeg ? toF32(opts.scaleNeg) : undefined, opts.topK ?? 16));
+        return wrapGpuCall(this.ctx, () => inner.top_units(actsArr, nRows, spArr, opts.scaleNeg ? toF32(opts.scaleNeg) : undefined, opts.topK ?? 16));
     }
     async attnRows(tokens, layer, opts = {}) {
+        const inner = this._requireGpu("attnRows");
         const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
         const heads = Uint32Array.from(opts.heads ?? []);
         const positions = Uint32Array.from(opts.positions ?? []);
-        return wrapGpuCall(this.ctx, () => this.inner.read_attn_rows(tokArr, opts.batchSize ?? 1, layer, heads, positions));
+        return wrapGpuCall(this.ctx, () => inner.read_attn_rows(tokArr, opts.batchSize ?? 1, layer, heads, positions));
     }
     async embedRows(tokenIds) {
+        const inner = this._requireGpu("embedRows");
         const ids = tokenIds instanceof Uint32Array ? tokenIds : Uint32Array.from(tokenIds);
-        return wrapGpuCall(this.ctx, () => this.inner.embed_rows(ids));
+        return wrapGpuCall(this.ctx, () => inner.embed_rows(ids));
     }
     async unembedRows(tokenIds) {
+        const inner = this._requireGpu("unembedRows");
         const ids = tokenIds instanceof Uint32Array ? tokenIds : Uint32Array.from(tokenIds);
-        return wrapGpuCall(this.ctx, () => this.inner.unembed_rows(ids));
+        return wrapGpuCall(this.ctx, () => inner.unembed_rows(ids));
     }
     async neuronWeights(layer, neuronIds) {
+        const inner = this._requireGpu("neuronWeights");
         const ids = neuronIds instanceof Uint32Array ? neuronIds : Uint32Array.from(neuronIds);
-        return wrapGpuCall(this.ctx, () => this.inner.neuron_weights(layer, ids));
+        return wrapGpuCall(this.ctx, () => inner.neuron_weights(layer, ids));
     }
     /**
      * Dots of `vectors` (`[m, hidden_size]`, row-major) with the write vectors of `neuronIds` at
@@ -1094,9 +1376,10 @@ export class MelatoninModel {
      * `neuronWeights(layer, neuronIds).down` to f32 rounding, at a fraction of the cost.
      */
     async neuronWriteDots(layer, vectors, neuronIds) {
+        const inner = this._requireGpu("neuronWriteDots");
         const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
         const ids = neuronIds instanceof Uint32Array ? neuronIds : Uint32Array.from(neuronIds);
-        return wrapGpuCall(this.ctx, () => this.inner.neuron_write_dots(layer, v, ids));
+        return wrapGpuCall(this.ctx, () => inner.neuron_write_dots(layer, v, ids));
     }
     /**
      * Dots of `vectors` (`[m, hidden_size]`, row-major) with the read rows of `neuronIds` at `layer`,
@@ -1109,11 +1392,13 @@ export class MelatoninModel {
         const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
         const ids = neuronIds instanceof Uint32Array ? neuronIds : Uint32Array.from(neuronIds);
         const { gain = null, centred = false, unit = false } = form;
-        return wrapGpuCall(this.ctx, () => this.inner.neuron_read_dots(layer, v, ids, gain ?? new Float32Array(0), centred, unit));
+        const inner = this._requireGpu("neuronReadDots");
+        return wrapGpuCall(this.ctx, () => inner.neuron_read_dots(layer, v, ids, gain ?? new Float32Array(0), centred, unit));
     }
     async headWeights(layer, headIds) {
+        const inner = this._requireGpu("headWeights");
         const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
-        return wrapGpuCall(this.ctx, () => this.inner.head_weights(layer, ids));
+        return wrapGpuCall(this.ctx, () => inner.head_weights(layer, ids));
     }
     /**
      * Dots of `vectors` (`[m, hidden_size]`, row-major) with the write vectors of `headIds` at
@@ -1123,29 +1408,33 @@ export class MelatoninModel {
      * `headWeights(layer, headIds).o` to f32 rounding.
      */
     async headWriteDots(layer, vectors, headIds) {
+        const inner = this._requireGpu("headWriteDots");
         const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
         const ids = headIds instanceof Uint32Array ? headIds : Uint32Array.from(headIds);
-        return wrapGpuCall(this.ctx, () => this.inner.head_write_dots(layer, v, ids));
+        return wrapGpuCall(this.ctx, () => inner.head_write_dots(layer, v, ids));
     }
     async ovWeights(layer, unitIds) {
+        const inner = this._requireGpu("ovWeights");
         const ids = unitIds instanceof Uint32Array ? unitIds : Uint32Array.from(unitIds);
-        return wrapGpuCall(this.ctx, () => this.inner.ov_weights(layer, ids));
+        return wrapGpuCall(this.ctx, () => inner.ov_weights(layer, ids));
     }
     async ovWriteDots(layer, vectors, unitIds) {
+        const inner = this._requireGpu("ovWriteDots");
         const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
         const ids = unitIds instanceof Uint32Array ? unitIds : Uint32Array.from(unitIds);
-        return wrapGpuCall(this.ctx, () => this.inner.ov_write_dots(layer, v, ids));
+        return wrapGpuCall(this.ctx, () => inner.ov_write_dots(layer, v, ids));
     }
     /**
      * Compute every head's write Gram matrix `[n_heads, head_dim, head_dim]` at `layer` directly on
      * GPU from `o_proj` / `out_proj` without reading any weights back to CPU.
      */
     async headWriteGrams(layer, opts) {
+        const inner = this._requireGpu("headWriteGrams");
         const g = opts?.gamma == null
             ? undefined
             : opts.gamma instanceof Float32Array ? opts.gamma : Float32Array.from(opts.gamma);
         const centred = opts?.centred ?? false;
-        return wrapGpuCall(this.ctx, () => this.inner.head_write_grams(layer, g, centred));
+        return wrapGpuCall(this.ctx, () => inner.head_write_grams(layer, g, centred));
     }
     /**
      * Rows through resident lens matrices in one GPU submission and one readback: `vectors` is
@@ -1156,6 +1445,7 @@ export class MelatoninModel {
      * Neither orientation copies or transposes a matrix.
      */
     async lensTransport(vectors, lensMatrices, opts) {
+        const inner = this._requireGpu("lensTransport");
         const v = vectors instanceof Float32Array ? vectors : Float32Array.from(vectors);
         const list = new WasmLensMatrixList();
         try {
@@ -1170,7 +1460,7 @@ export class MelatoninModel {
             list.free();
             throw e;
         }
-        return wrapGpuCall(this.ctx, () => this.inner.lens_transport(v, list, opts.transpose));
+        return wrapGpuCall(this.ctx, () => inner.lens_transport(v, list, opts.transpose));
     }
     async sampleNext(tokens, opts = {}) {
         const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
@@ -1179,18 +1469,42 @@ export class MelatoninModel {
         const topP = opts.topP ?? 1.0;
         const seed = opts.seed ?? 0;
         const retTopK = opts.returnTopK ?? 8;
+        if (!this.inner) {
+            if (opts.hooks) {
+                const empty = opts.hooks instanceof PreparedHookProgram
+                    ? opts.hooks.numActions === 0
+                    : opts.hooks.numActions === 0;
+                if (!empty) {
+                    throw new Error("CPU backend does not support interpretability hooks (requires WebGPU)");
+                }
+            }
+            if (opts.session) {
+                if (!opts.session._cpuInner) {
+                    throw new Error("cannot pass a WebGPU session to a CPU model");
+                }
+                return this.cpuInner.sample_next_with_session(tokArr, opts.session._cpuInner, temp, topK, topP, seed, retTopK);
+            }
+            return this.cpuInner.sample_next(tokArr, temp, topK, topP, seed, retTopK);
+        }
+        const inner = this.inner;
         return wrapGpuCall(this.ctx, async () => {
             if (opts.hooks instanceof PreparedHookProgram) {
                 if (!opts.session) {
                     throw new Error("sampleNext with PreparedHookProgram requires a MelatoninSession");
                 }
-                return (await this.inner.sample_next_prepared_with_session(tokArr, opts.session._inner, opts.hooks._inner, temp, topK, topP, seed, retTopK));
+                if (!opts.session._inner) {
+                    throw new Error("cannot pass a CPU session to a WebGPU model");
+                }
+                return (await inner.sample_next_prepared_with_session(tokArr, opts.session._inner, opts.hooks._inner, temp, topK, topP, seed, retTopK));
             }
             const ser = opts.hooks ? opts.hooks._serialize() : null;
             if (opts.session) {
-                return (await this.inner.sample_next_with_session(tokArr, opts.session._inner, temp, topK, topP, seed, retTopK, ser?.json, ser?.buffers));
+                if (!opts.session._inner) {
+                    throw new Error("cannot pass a CPU session to a WebGPU model");
+                }
+                return (await inner.sample_next_with_session(tokArr, opts.session._inner, temp, topK, topP, seed, retTopK, ser?.json, ser?.buffers));
             }
-            return (await this.inner.sample_next(tokArr, temp, topK, topP, seed, retTopK, ser?.json, ser?.buffers));
+            return (await inner.sample_next(tokArr, temp, topK, topP, seed, retTopK, ser?.json, ser?.buffers));
         });
     }
     /**
@@ -1199,11 +1513,12 @@ export class MelatoninModel {
      * descending order with ties broken by lower token ID.
      */
     async topK(logitsRow, k, options = {}) {
+        const inner = this._requireGpu("topK");
         const row = toF32(logitsRow);
         const bias = encodeSparseFloatMap(options.bias);
         const pen = encodeSparsePenalties(options.penalties);
         return wrapGpuCall(this.ctx, async () => {
-            return (await this.inner.top_k_logits(row, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts));
+            return (await inner.top_k_logits(row, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts));
         });
     }
     /**
@@ -1211,6 +1526,7 @@ export class MelatoninModel {
      * directly on the GPU-resident logits row without transferring the full vocabulary row to JS.
      */
     async forwardTopK(tokens, k, options = {}) {
+        const inner = this._requireGpu("forwardTopK");
         const tokArr = tokens instanceof Uint32Array ? tokens : Uint32Array.from(tokens);
         const bias = encodeSparseFloatMap(options.bias);
         const pen = encodeSparsePenalties(options.penalties);
@@ -1219,16 +1535,25 @@ export class MelatoninModel {
                 if (!options.session) {
                     throw new Error("forwardTopK with PreparedHookProgram requires a MelatoninSession");
                 }
-                return (await this.inner.forward_top_k_prepared_with_session(tokArr, options.session._inner, options.hooks._inner, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts));
+                if (!options.session._inner) {
+                    throw new Error("cannot pass a CPU session to a WebGPU model");
+                }
+                return (await inner.forward_top_k_prepared_with_session(tokArr, options.session._inner, options.hooks._inner, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts));
             }
             const ser = options.hooks ? options.hooks._serialize() : null;
             if (options.session) {
-                return (await this.inner.forward_top_k_with_session(tokArr, options.session._inner, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts, ser?.json, ser?.buffers));
+                if (!options.session._inner) {
+                    throw new Error("cannot pass a CPU session to a WebGPU model");
+                }
+                return (await inner.forward_top_k_with_session(tokArr, options.session._inner, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts, ser?.json, ser?.buffers));
             }
-            return (await this.inner.forward_top_k(tokArr, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts, ser?.json, ser?.buffers));
+            return (await inner.forward_top_k(tokArr, k, bias.ids, bias.vals, pen.presence, pen.frequency, pen.ids, pen.counts, ser?.json, ser?.buffers));
         });
     }
     free() {
-        this.inner.free();
+        if (this.inner)
+            this.inner.free();
+        else if (this.cpuInner)
+            this.cpuInner.free();
     }
 }

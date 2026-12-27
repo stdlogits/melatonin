@@ -173,13 +173,16 @@ impl Ops {
             });
         let (wx, wy) = dispatch_2d(batch * seq_len, 64);
         if wx > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("moe-router-topk"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "moe-router-topk",
+                &cached,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
         }
         Ok((weights, indices))
     }
@@ -268,13 +271,16 @@ impl Ops {
                 ],
             });
         if wg_x > 0 && wg_y > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("moe-expert-act"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "moe-expert-act",
+                &cached,
+                bg,
+                uo,
+                wg_x,
+                wg_y,
+            );
         }
         Ok(out)
     }
@@ -353,13 +359,16 @@ impl Ops {
                 ],
             });
         if wg_x > 0 && wg_y > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("moe-expert-down"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "moe-expert-down",
+                &cached,
+                bg,
+                uo,
+                wg_x,
+                wg_y,
+            );
         }
         Ok(out)
     }
@@ -426,13 +435,16 @@ impl Ops {
             });
         let (wx, wy) = dispatch_2d(batch * seq_len * num_experts, 64);
         if wx > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("moe-expert-norm"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "moe-expert-norm",
+                &cached,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
         }
         Ok(out)
     }
@@ -502,13 +514,16 @@ impl Ops {
             });
         let (wx, wy) = dispatch_2d(batch * seq_len * top_k * d_model, 256);
         if wx > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("moe-expert-rescale"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "moe-expert-rescale",
+                &cached,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
         }
         Ok(())
     }
@@ -573,13 +588,7 @@ impl Ops {
             });
         let (wx, wy) = dispatch_2d(batch * seq_len * d_model, 256);
         if wx > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("moe-combine"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(encoder, uniforms, "moe-combine", &cached, bg, uo, wx, wy);
         }
         Ok(out)
     }
@@ -661,13 +670,16 @@ impl Ops {
             });
         let (wx, wy) = dispatch_2d(batch * seq_len * width, 256);
         if wx > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("moe-dense-act-sync"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "moe-dense-act-sync",
+                &cached,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
         }
         Ok(())
     }
@@ -774,13 +786,16 @@ impl Ops {
             });
         let (wx, wy) = dispatch_2d(batch * n_pos * width, 256);
         if wx > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("moe-dense-act-scatter-pos"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "moe-dense-act-scatter-pos",
+                &cached,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
         }
         Ok(dense_act)
     }

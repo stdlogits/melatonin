@@ -11,6 +11,7 @@ pub mod rope;
 pub mod shaders;
 pub mod shaders_b;
 pub mod shaders_c;
+pub mod shaders_fast;
 
 use std::sync::Arc;
 
@@ -66,6 +67,32 @@ impl Ops {
             label: Some(label),
             timestamp_writes,
         })
+    }
+
+    /// Dispatch a single-bind-group compute kernel, coalescing into `uniforms`'s active batched
+    /// `ComputePass` when pass batching is enabled and hardware profiling is inactive.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn dispatch_1(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut crate::device::UniformArena,
+        label: &str,
+        cached: &Arc<crate::kernel::CachedPipeline>,
+        bg: wgpu::BindGroup,
+        u_off: u32,
+        wx: u32,
+        wy: u32,
+    ) {
+        if uniforms.is_batching() && !self.profiler.is_active() {
+            uniforms.push_dispatch(Arc::clone(cached), bg, u_off, wx, wy);
+        } else {
+            uniforms.flush_compute_pass(encoder);
+            let mut pass = self.begin_pass(encoder, label);
+            pass.set_pipeline(&cached.pipeline);
+            pass.set_bind_group(0, &bg, &[u_off]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
     }
 
     pub fn alloc_tensor(&self, label: &str, shape: Vec<usize>, dtype: DType) -> Tensor {

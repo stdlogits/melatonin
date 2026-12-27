@@ -160,10 +160,7 @@ impl Ops {
                         ],
                     })
             };
-            let mut pass = self.begin_pass(encoder, "embed");
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[u_off]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            self.dispatch_1(encoder, uniforms, "embed", &cached, bg, u_off, wg_x, wg_y);
         }
 
         Ok(out)
@@ -233,10 +230,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "add");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        self.dispatch_1(encoder, uniforms, "add", &cached, bg, u_off, wg_x, wg_y);
 
         Ok(out)
     }
@@ -305,10 +299,9 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "silu-mul");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        self.dispatch_1(
+            encoder, uniforms, "silu-mul", &cached, bg, u_off, wg_x, wg_y,
+        );
 
         Ok(out)
     }
@@ -373,10 +366,16 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "argmax-last");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        self.dispatch_1(
+            encoder,
+            uniforms,
+            "argmax-last",
+            &cached,
+            bg,
+            u_off,
+            wg_x,
+            wg_y,
+        );
 
         Ok(out)
     }
@@ -438,10 +437,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "scale");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "scale", &cached, bg, uo, wx, wy);
         Ok(out)
     }
 
@@ -502,10 +498,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "softcap");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "softcap", &cached, bg, uo, wx, wy);
         Ok(out)
     }
 
@@ -566,10 +559,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "unary-act");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "unary-act", &cached, bg, uo, wx, wy);
         Ok(out)
     }
 
@@ -643,10 +633,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "gelu-mul");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "gelu-mul", &cached, bg, uo, wx, wy);
         Ok(out)
     }
 
@@ -726,10 +713,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "sigmoid-mul");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "sigmoid-mul", &cached, bg, uo, wx, wy);
         Ok(out)
     }
 
@@ -800,10 +784,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "add-pos-embed");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "add-pos-embed", &cached, bg, uo, wx, wy);
         Ok(out)
     }
 
@@ -884,10 +865,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "split-q-gate");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "split-q-gate", &cached, bg, uo, wx, wy);
         Ok((q, g))
     }
 
@@ -967,10 +945,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "split-qkv");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "split-qkv", &cached, bg, uo, wx, wy);
         Ok((q, k, v))
     }
 
@@ -1045,10 +1020,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "concat-3");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "concat-3", &cached, bg, uo, wx, wy);
         Ok(out)
     }
 
@@ -1126,10 +1098,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "split-3");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "split-3", &cached, bg, uo, wx, wy);
         Ok((a, b, c))
     }
 
@@ -1196,10 +1165,7 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "slice-last");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "slice-last", &cached, bg, uo, wx, wy);
         Ok(out)
     }
 }

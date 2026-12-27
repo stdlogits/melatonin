@@ -1,6 +1,8 @@
 pub mod cache;
+pub mod cpu;
 pub mod device;
 pub mod error;
+pub mod fast;
 pub mod hooks;
 pub mod kernel;
 pub mod mlc;
@@ -12,16 +14,18 @@ pub mod weights;
 pub mod wire;
 
 pub use cache::{LayerCache, Session, StateBank};
-pub use device::{DeviceLostInfo, GpuContext, OwnedBuffer};
+pub use cpu::{CpuModel, CpuPreloadedWeightSource, CpuSession};
+pub use device::{DeviceLostInfo, GpuContext, GpuInitOptions, OwnedBuffer};
 pub use error::{MelatoninError, Result};
+pub use fast::FastGenerateOptions;
 pub use hooks::{
     CustomWorkgroups, ForwardOutput, HOOK_FLAG_COLD, HookAction, HookProgram, HostForwardOutput,
     LogitsMode, PatchSource, Phase, PhaseFilter, PositionSpec, PreparedHookProgram, ReadResult,
     ReadSpec, RunContext, SiteAction, WriteOp,
 };
 pub use mlc::{
-    MlcModelMeta, decode_mlc_f32_bytes, decode_mlc_u32_bytes, normalize_mlc_config,
-    upload_mlc_q4_pair,
+    MlcModelMeta, decode_mlc_f32_bytes, decode_mlc_q4_pair_cpu, decode_mlc_u32_bytes,
+    normalize_mlc_config, upload_mlc_q4_pair,
 };
 pub use model::{
     HeadWeights, LensMatrix, LoadedModel, MemoryStats, ModelInfo, NeuronWeights, NormKind,

@@ -307,6 +307,8 @@ pub fn load_gemma3(
         norm_final,
         lm_head,
         final_logit_softcapping: cfg.final_logit_softcapping,
+        fast_path: std::sync::atomic::AtomicBool::new(false),
+        unique_id: crate::model::next_model_id(),
     })
 }
 
@@ -698,5 +700,7 @@ pub fn load_gemma4(
         norm_final,
         lm_head,
         final_logit_softcapping: cfg.final_logit_softcapping,
+        fast_path: std::sync::atomic::AtomicBool::new(false),
+        unique_id: crate::model::next_model_id(),
     })
 }

@@ -5,14 +5,10 @@ All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin
 ## [Unreleased]
 
 ### Added
-- `ov_weights` / `model.ovWeights`: the value row, gate row and write column of chosen OV attention neurons at a gated layer, DeltaNet layers included. `ov_write_dots` / `model.ovWriteDots` dots vectors with those write columns on the GPU.
-- `head_write_grams` / `model.headWriteGrams`: each head's write columns dotted with each other on the GPU, so no weight is read back.
-- Positioned `attn.pattern` reads copy only the query rows asked for.
 - `lensReadLayers` and `sLensFootprint` take `rowTokenIds`, each row's own tokens (1 to 9), and return their probability or footprint and their rank, the number of tokens scoring strictly higher, computed on the GPU from the scores the top k ranks.
 - `neuron_read_dots` / `model.neuronReadDots`: `vectors [m, d]` dotted with the gate and up rows of selected MLP neurons on the GPU, each row optionally taken as the norm before the MLP reads it (gain, centring) and at unit length. drowse.ai's search for the neurons that fire on a word read both weights of every layer back to do this.
 
 ### Changed
-- Uniform arenas are pooled and reused across forwards, and a `Matrix` or model destroys its GPU buffers on drop.
 - The packed f16 GEMV and GEMM and the DeltaNet kernels are faster.
 
 ### Fixed
@@ -22,6 +18,22 @@ All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin
 - Python `head_weights` shapes `q` and `k` by `key_dim`, so DeltaNet layers no longer fail.
 - An out-of-memory error is reported by one failed call rather than by every later one.
 - The buffer pool keeps only the latest 8 attention-pattern sizes, so decoding no longer keeps one per sequence length.
+
+## [0.5.5] - 2026-12-26
+
+### Added
+- **Zero-interpretability fast path (`fastPath: true` / `model.generateFast`)** and **WASM SIMD128 CPU fallback (`backend: "auto" | "cpu"`)** for cross-browser and mobile chat/search workloads:
+  - `initMelatonin()` (no arguments or WASM URL) preserves strict WebGPU initialization; passing `{ backend: "auto" }` or `{ fastPath: true }` enables automatic WASM SIMD128 CPU fallback when `navigator.gpu` is unavailable.
+  - Pre-compiled `FastDecodePlan` with zero-barrier, zero-shared-memory norm-prologue GEMVs, 2×16-lane sub-warp & GQA-2 Split-K FlashDecode, unrolled 4-scalar Conv1D, and GPU-autonomous persistent greedy batching (`generateFast`).
+- **GPU OV & head-write primitives**: `ovWeights`, `ovWriteDots`, `headWriteGrams`, and position-sliced `attn.pattern` hook reads.
+
+### Changed
+- **Major speedups in full Interpretability Mode (`fastPath: false`, default for `drowse.ai`)**:
+  - Single-`ComputePass` command batching (`BatchedDispatch`) across all `ops/*` kernels and deferred read-only hook staging copies (`<= 4 MiB`), eliminating hundreds of per-op compute-pass boundaries while keeping every hook read, steering edit, ablation, and custom WGSL pass exact.
+  - Hook-aware fused kernels (out-of-place `add+norm`, fused `Q+K+V` GEMV & `64×128×32` tiled GEMM, fused `Gate+Up+Act` GEMV & `64×64×32` tiled GEMM, fused `qk_norm+rope+kv`, FlashDecode, and unrolled 128-thread XOR-swizzled FlashAttention-2 prefill whenever `attn.pattern` is not hooked).
+  - Subgroup-32 vocab stats/top-k, logit-lens matvec & multi-layer aggregate kernels, and single-submit batched `gather_matrix_batch_async` for `headWeights`, `neuronWeights`, and `lensReadLayers`.
+  - WebGPU buffer-leak fixes (pooled uniform arenas and explicit buffer destruction on drop).
+  - Every shader stays within baseline mobile WebGPU limits (`<= 256` threads/workgroup, `<= 16 KiB` shared memory, `<= 8` storage buffers/stage, workgroup-uniform subgroups) with portable core-WGSL fallbacks.
 
 ## [0.5.4] - 2026-12-15
 

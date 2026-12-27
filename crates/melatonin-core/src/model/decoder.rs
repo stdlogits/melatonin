@@ -4,6 +4,7 @@
 //! keeping model-specific code small and ensuring every site, cache, and hook contract is uniform.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::cache::{DeltaNetCache, KvCache, LayerCache, Session};
 use crate::device::{GpuContext, UniformArena};
@@ -48,6 +49,36 @@ impl NormLayer {
             NormLayer::LayerNorm { weight, bias, eps } => {
                 ops.layer_norm(encoder, uniforms, x, weight, bias.as_ref(), *eps)
             }
+        }
+    }
+
+    pub fn try_apply_after_add_oop(
+        &self,
+        ops: &Ops,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        resid: &Tensor,
+        delta: &Tensor,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        match self {
+            NormLayer::Rms { weight, eps, mode } => ops.try_fast_add_rms_norm_oop(
+                encoder,
+                uniforms,
+                resid,
+                delta,
+                weight.as_ref(),
+                *eps,
+                *mode,
+            ),
+            NormLayer::LayerNorm { weight, bias, eps } => ops.try_fast_add_layer_norm_oop(
+                encoder,
+                uniforms,
+                resid,
+                delta,
+                weight,
+                bias.as_ref(),
+                *eps,
+            ),
         }
     }
 }
@@ -228,6 +259,8 @@ pub struct DecoderModel {
     pub norm_final: NormLayer,
     pub lm_head: Matrix,
     pub final_logit_softcapping: Option<f32>,
+    pub(crate) fast_path: AtomicBool,
+    pub(crate) unique_id: u64,
 }
 
 impl DecoderModel {
@@ -413,7 +446,7 @@ impl DecoderModel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_forward<'a>(
+    pub(crate) fn encode_forward<'a>(
         &'a self,
         input_ids: &[u32],
         batch_size: usize,
@@ -424,6 +457,7 @@ impl DecoderModel {
         staging_hint: u64,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformArena,
+        finish_batch: bool,
     ) -> Result<(Tensor, HookRunner<'a>)> {
         if batch_size == 0 || !input_ids.len().is_multiple_of(batch_size) {
             return Err(MelatoninError::ShapeMismatch(format!(
@@ -488,7 +522,8 @@ impl DecoderModel {
             HookRunner::new(&self.ops, hooks, run_ctx, None)
         };
 
-        let (logits, staging, pending_reads, gpu_cache, payload_uploads) = {
+        uniforms.enable_pass_batching();
+        let logits = {
             let mut local_runner = if let Some(prep) = prepared {
                 HookRunner::with_prepared_staging_hint(
                     &self.ops,
@@ -567,14 +602,22 @@ impl DecoderModel {
 
             local_runner.visit("embed", &x, encoder, uniforms)?;
 
+            let n_blocks = self.blocks.len();
+            let mut prefetched_ln1: Option<Tensor> = None;
+
             for (l, blk) in self.blocks.iter().enumerate() {
                 local_runner.visit_layer(l, "resid_pre", &x, encoder, uniforms)?;
 
                 let mixer_in = if let Some(n1) = &blk.n1 {
-                    let h = n1.apply(&self.ops, encoder, uniforms, &x)?;
+                    let h = if let Some(ph) = prefetched_ln1.take() {
+                        ph
+                    } else {
+                        n1.apply(&self.ops, encoder, uniforms, &x)?
+                    };
                     local_runner.visit_layer(l, "ln1.out", &h, encoder, uniforms)?;
                     h
                 } else {
+                    prefetched_ln1 = None;
                     x.clone()
                 };
 
@@ -623,16 +666,25 @@ impl DecoderModel {
                     };
                     let sum_attn = self.ops.add(encoder, uniforms, &x, &attn_out)?;
                     (sum_attn, h)
+                } else if let Some(n2) = &blk.n2 {
+                    if !local_runner.has_layer_write(l, "resid_mid")
+                        && let Some((rm, ln2)) =
+                            n2.try_apply_after_add_oop(&self.ops, encoder, uniforms, &x, &attn_out)?
+                    {
+                        local_runner.visit_layer(l, "resid_mid", &rm, encoder, uniforms)?;
+                        local_runner.visit_layer(l, "ln2.out", &ln2, encoder, uniforms)?;
+                        (rm, ln2)
+                    } else {
+                        let resid_mid = self.ops.add(encoder, uniforms, &x, &attn_out)?;
+                        local_runner.visit_layer(l, "resid_mid", &resid_mid, encoder, uniforms)?;
+                        let ln2 = n2.apply(&self.ops, encoder, uniforms, &resid_mid)?;
+                        local_runner.visit_layer(l, "ln2.out", &ln2, encoder, uniforms)?;
+                        (resid_mid, ln2)
+                    }
                 } else {
                     let resid_mid = self.ops.add(encoder, uniforms, &x, &attn_out)?;
                     local_runner.visit_layer(l, "resid_mid", &resid_mid, encoder, uniforms)?;
-                    let h = if let Some(n2) = &blk.n2 {
-                        let ln2 = n2.apply(&self.ops, encoder, uniforms, &resid_mid)?;
-                        local_runner.visit_layer(l, "ln2.out", &ln2, encoder, uniforms)?;
-                        ln2
-                    } else {
-                        resid_mid.clone()
-                    };
+                    let h = resid_mid.clone();
                     (resid_mid, h)
                 };
                 drop(x);
@@ -656,7 +708,26 @@ impl DecoderModel {
                 }
                 local_runner.visit_layer(l, "mlp.out", &mlp_out, encoder, uniforms)?;
 
-                x = self.ops.add(encoder, uniforms, &mlp_base_resid, &mlp_out)?;
+                let can_fuse_next_n1 = l + 1 < n_blocks
+                    && blk.ple.is_none()
+                    && blk.layer_scalar.is_none()
+                    && !local_runner.has_layer_write(l, "resid_post")
+                    && !local_runner.has_layer_write(l + 1, "resid_pre");
+                if can_fuse_next_n1
+                    && let Some(next_n1) = &self.blocks[l + 1].n1
+                    && let Some((rp, next_h)) = next_n1.try_apply_after_add_oop(
+                        &self.ops,
+                        encoder,
+                        uniforms,
+                        &mlp_base_resid,
+                        &mlp_out,
+                    )?
+                {
+                    x = rp;
+                    prefetched_ln1 = Some(next_h);
+                } else {
+                    x = self.ops.add(encoder, uniforms, &mlp_base_resid, &mlp_out)?;
+                }
                 drop(mlp_base_resid);
                 drop(mlp_out);
 
@@ -847,23 +918,18 @@ impl DecoderModel {
                 }
             };
 
-            (
-                logits,
-                local_runner.staging,
-                local_runner.pending_reads,
-                local_runner.gpu_cache,
-                local_runner.payload_uploads,
-            )
+            if finish_batch {
+                local_runner.flush_deferred_reads(encoder, uniforms);
+                uniforms.finish_pass_batching(encoder);
+            }
+            runner.absorb_local(local_runner);
+            logits
         };
 
         active_session.pos = total_kv;
         if phase == Phase::Decode {
             active_session.step += 1;
         }
-        runner.staging = staging;
-        runner.pending_reads = pending_reads;
-        runner.gpu_cache = gpu_cache;
-        runner.payload_uploads = payload_uploads;
         runner.deferred_destroy.push(token_tensor);
         if let Some(ephem) = ephemeral_session {
             runner.deferred_destroy.extend(ephem.into_tensors());
@@ -886,169 +952,367 @@ impl DecoderModel {
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformArena,
     ) -> Result<Tensor> {
-        let (q_raw, k_raw_opt, v_raw_opt, mut gate_opt) = match &a.qkv {
-            QkvProjection::Separate {
-                q_proj,
-                q_bias,
-                k_proj,
-                k_bias,
-                v_proj,
-                v_bias,
-                q_has_gate,
-                k_eq_v,
-            } => {
-                let q_lin = self
-                    .ops
-                    .linear(encoder, uniforms, x, q_proj, q_bias.as_ref())?;
-                let (q_4d, gate_opt) = if *q_has_gate {
-                    let (q, g) = self
-                        .ops
-                        .split_q_gate(encoder, uniforms, &q_lin, a.n_heads, a.head_dim)?;
-                    (q, Some(g))
-                } else {
-                    (
-                        q_lin.reshape(vec![batch, seq_len, a.n_heads, a.head_dim])?,
-                        None,
-                    )
-                };
-
-                if a.kv_shared_source.is_some() {
-                    (q_4d, None, None, gate_opt)
-                } else {
-                    let kp = k_proj.as_ref().expect("k_proj present on non-shared layer");
-                    let k_lin = self
-                        .ops
-                        .linear(encoder, uniforms, x, kp, k_bias.as_ref())?
-                        .reshape(vec![batch, seq_len, a.n_kv_heads, a.head_dim])?;
-                    let v_lin = if *k_eq_v {
-                        k_lin.clone()
-                    } else {
-                        let vp = v_proj.as_ref().expect("v_proj present");
-                        self.ops
-                            .linear(encoder, uniforms, x, vp, v_bias.as_ref())?
-                            .reshape(vec![batch, seq_len, a.n_kv_heads, a.head_dim])?
-                    };
-                    (q_4d, Some(k_lin), Some(v_lin), gate_opt)
-                }
-            }
-            QkvProjection::Fused {
-                qkv_proj,
-                qkv_bias,
-                interleaved,
-            } => {
-                let qkv = self
-                    .ops
-                    .linear(encoder, uniforms, x, qkv_proj, qkv_bias.as_ref())?;
-                let (q, k, v) = self.ops.split_qkv(
-                    encoder,
-                    uniforms,
-                    &qkv,
-                    a.n_heads,
-                    a.head_dim,
-                    *interleaved,
-                )?;
-                (q, Some(k), Some(v), None)
-            }
-        };
-
-        if let Some(ag) = &a.attn_gate {
-            gate_opt = Some(self.ops.linear(encoder, uniforms, x, ag, None)?);
-        }
-
-        // Apply Q/K/V norms
-        let q = if let Some((qn, full_width)) = &a.q_norm {
-            if *full_width {
-                let flat = q_raw.reshape(vec![batch, seq_len, a.n_heads * a.head_dim])?;
-                qn.apply(&self.ops, encoder, uniforms, &flat)?
-                    .reshape(vec![batch, seq_len, a.n_heads, a.head_dim])?
-            } else {
-                qn.apply(&self.ops, encoder, uniforms, &q_raw)?
-            }
-        } else {
-            q_raw
-        };
-        runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
-
-        let k_opt = if let Some(kr) = k_raw_opt {
-            let k = if let Some((kn, full_width)) = &a.k_norm {
-                if *full_width {
-                    let flat = kr.reshape(vec![batch, seq_len, a.n_kv_heads * a.head_dim])?;
-                    kn.apply(&self.ops, encoder, uniforms, &flat)?
-                        .reshape(vec![batch, seq_len, a.n_kv_heads, a.head_dim])?
-                } else {
-                    kn.apply(&self.ops, encoder, uniforms, &kr)?
-                }
-            } else {
-                kr
-            };
-            runner.visit_layer(l, "attn.k", &k, encoder, uniforms)?;
-            Some(k)
-        } else {
-            None
-        };
-
-        let v_opt = if let Some(vr) = v_raw_opt {
-            let v = if let Some(vn) = &a.v_norm {
-                vn.apply(&self.ops, encoder, uniforms, &vr)?
-            } else {
-                vr
-            };
-            runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
-            Some(v)
-        } else {
-            None
-        };
-
-        let (q_attn, k_attn_opt) = if let Some(rc) = &a.rope {
-            let q_rot = self.ops.rope(
-                encoder,
-                uniforms,
-                &q,
-                &rc.inv_freq,
-                rc.rotary_dim,
-                pos_offset,
-                rc.attn_scaling,
-            )?;
-            runner.visit_layer(l, "attn.q_rot", &q_rot, encoder, uniforms)?;
-            let k_rot_opt = if let Some(k) = &k_opt {
-                let kr = self.ops.rope(
-                    encoder,
-                    uniforms,
-                    k,
-                    &rc.inv_freq,
-                    rc.rotary_dim,
-                    pos_offset,
-                    rc.attn_scaling,
-                )?;
-                runner.visit_layer(l, "attn.k_rot", &kr, encoder, uniforms)?;
-                Some(kr)
-            } else {
-                None
-            };
-            (q_rot, k_rot_opt)
-        } else {
-            (q, k_opt)
-        };
-
         let kv = session
             .kv_layer(l)
             .ok_or_else(|| MelatoninError::Config(format!("missing KV cache for layer {l}")))?;
-        if a.kv_shared_source.is_none() {
-            let k_to_cache = k_attn_opt.as_ref().expect("k present");
-            let v_to_cache = v_opt.as_ref().expect("v present");
+
+        let no_qkv_hooks = !runner.has_layer_site(l, "attn.q")
+            && !runner.has_layer_site(l, "attn.k")
+            && !runner.has_layer_site(l, "attn.v")
+            && !runner.has_layer_site(l, "attn.k_rot");
+
+        let mut gate_opt: Option<Tensor> = None;
+
+        // Fast fused path for GPT-2 / GPT-NeoX (Fused QKV, no RoPE/QKNorm, unhooked Q/K/V)
+        let q_attn = if let QkvProjection::Fused {
+            qkv_proj,
+            qkv_bias,
+            interleaved,
+        } = &a.qkv
+            && a.rope.is_none()
+            && a.q_norm.is_none()
+            && a.k_norm.is_none()
+            && a.v_norm.is_none()
+            && a.kv_shared_source.is_none()
+            && no_qkv_hooks
+        {
+            let qkv = self
+                .ops
+                .linear(encoder, uniforms, x, qkv_proj, qkv_bias.as_ref())?;
+            if let Some(ag) = &a.attn_gate {
+                gate_opt = Some(self.ops.linear(encoder, uniforms, x, ag, None)?);
+            }
+            self.ops.fast_split_qkv_kv(
+                encoder,
+                uniforms,
+                &qkv,
+                kv,
+                a.n_heads,
+                a.head_dim,
+                pos_offset,
+                *interleaved,
+            )?
+        } else {
+            let (q_raw, k_raw_opt, v_raw_opt) = match &a.qkv {
+                QkvProjection::Separate {
+                    q_proj,
+                    q_bias,
+                    k_proj,
+                    k_bias,
+                    v_proj,
+                    v_bias,
+                    q_has_gate,
+                    k_eq_v,
+                } => {
+                    if !*k_eq_v
+                        && a.kv_shared_source.is_none()
+                        && q_bias.is_none()
+                        && k_bias.is_none()
+                        && v_bias.is_none()
+                        && let (Some(kp), Some(vp)) = (k_proj.as_ref(), v_proj.as_ref())
+                        && let Some((yq, yk, yv)) = self
+                            .ops
+                            .try_fast_qkv_m1(encoder, uniforms, x, q_proj, kp, vp)?
+                    {
+                        let q_4d = if *q_has_gate {
+                            let (q, g) = self
+                                .ops
+                                .split_q_gate(encoder, uniforms, &yq, a.n_heads, a.head_dim)?;
+                            gate_opt = Some(g);
+                            q
+                        } else {
+                            yq.reshape(vec![batch, seq_len, a.n_heads, a.head_dim])?
+                        };
+                        (
+                            q_4d,
+                            Some(yk.reshape(vec![batch, seq_len, a.n_kv_heads, a.head_dim])?),
+                            Some(yv.reshape(vec![batch, seq_len, a.n_kv_heads, a.head_dim])?),
+                        )
+                    } else {
+                        let q_lin =
+                            self.ops
+                                .linear(encoder, uniforms, x, q_proj, q_bias.as_ref())?;
+                        let q_4d = if *q_has_gate {
+                            let (q, g) = self
+                                .ops
+                                .split_q_gate(encoder, uniforms, &q_lin, a.n_heads, a.head_dim)?;
+                            gate_opt = Some(g);
+                            q
+                        } else {
+                            q_lin.reshape(vec![batch, seq_len, a.n_heads, a.head_dim])?
+                        };
+
+                        if a.kv_shared_source.is_some() {
+                            (q_4d, None, None)
+                        } else {
+                            let kp = k_proj.as_ref().expect("k_proj present on non-shared layer");
+                            let k_lin = self
+                                .ops
+                                .linear(encoder, uniforms, x, kp, k_bias.as_ref())?
+                                .reshape(vec![batch, seq_len, a.n_kv_heads, a.head_dim])?;
+                            let v_lin = if *k_eq_v {
+                                k_lin.clone()
+                            } else {
+                                let vp = v_proj.as_ref().expect("v_proj present");
+                                self.ops
+                                    .linear(encoder, uniforms, x, vp, v_bias.as_ref())?
+                                    .reshape(vec![batch, seq_len, a.n_kv_heads, a.head_dim])?
+                            };
+                            (q_4d, Some(k_lin), Some(v_lin))
+                        }
+                    }
+                }
+                QkvProjection::Fused {
+                    qkv_proj,
+                    qkv_bias,
+                    interleaved,
+                } => {
+                    let qkv = self
+                        .ops
+                        .linear(encoder, uniforms, x, qkv_proj, qkv_bias.as_ref())?;
+                    let (q, k, v) = self.ops.split_qkv(
+                        encoder,
+                        uniforms,
+                        &qkv,
+                        a.n_heads,
+                        a.head_dim,
+                        *interleaved,
+                    )?;
+                    (q, Some(k), Some(v))
+                }
+            };
+
+            if let Some(ag) = &a.attn_gate {
+                gate_opt = Some(self.ops.linear(encoder, uniforms, x, ag, None)?);
+            }
+
+            // Check if Q/K/V norms + RoPE + KV-cache scatter can fuse into 1 dispatch.
+            type FusedNormCfg<'a> = (
+                Option<&'a Tensor>,
+                Option<&'a Tensor>,
+                bool,
+                f32,
+                RmsNormMode,
+            );
+            let fused_norm_cfg = (|| -> Option<FusedNormCfg<'_>> {
+                if !no_qkv_hooks
+                    || a.kv_shared_source.is_some()
+                    || a.head_dim > 256
+                    || !a.head_dim.is_multiple_of(4)
+                {
+                    return None;
+                }
+                let mut eps = 1e-6f32;
+                let mut mode = RmsNormMode::Standard;
+                let mut have_norm = false;
+                let qn_w = match &a.q_norm {
+                    None => None,
+                    Some((
+                        NormLayer::Rms {
+                            weight: Some(w),
+                            eps: e,
+                            mode: m,
+                        },
+                        false,
+                    )) => {
+                        eps = *e;
+                        mode = *m;
+                        have_norm = true;
+                        Some(w)
+                    }
+                    _ => return None,
+                };
+                let kn_w = match &a.k_norm {
+                    None => None,
+                    Some((
+                        NormLayer::Rms {
+                            weight: Some(w),
+                            eps: e,
+                            mode: m,
+                        },
+                        false,
+                    )) => {
+                        if have_norm && (*e != eps || *m != mode) {
+                            return None;
+                        }
+                        eps = *e;
+                        mode = *m;
+                        have_norm = true;
+                        Some(w)
+                    }
+                    _ => return None,
+                };
+                let has_vn = match &a.v_norm {
+                    None => false,
+                    Some(NormLayer::Rms {
+                        weight: None,
+                        eps: e,
+                        mode: RmsNormMode::Weightless,
+                    }) => {
+                        if have_norm && *e != eps {
+                            return None;
+                        }
+                        eps = *e;
+                        true
+                    }
+                    _ => return None,
+                };
+                Some((qn_w, kn_w, has_vn, eps, mode))
+            })();
+
+            if let (Some((qn_w, kn_w, has_vn, eps, mode)), Some(kr), Some(vr)) =
+                (fused_norm_cfg, k_raw_opt.as_ref(), v_raw_opt.as_ref())
+            {
+                let (inv_freq, rot_dim, attn_scaling) = match &a.rope {
+                    Some(rc) => (Some(&rc.inv_freq), rc.rotary_dim, rc.attn_scaling),
+                    None => (None, 0, 1.0),
+                };
+                self.ops.fast_qk_norm_rope_kv(
+                    encoder,
+                    uniforms,
+                    &q_raw,
+                    kr,
+                    vr,
+                    qn_w,
+                    kn_w,
+                    has_vn,
+                    eps,
+                    mode,
+                    inv_freq,
+                    rot_dim,
+                    attn_scaling,
+                    kv,
+                    pos_offset,
+                )?;
+                if a.rope.is_some() {
+                    runner.visit_layer(l, "attn.q_rot", &q_raw, encoder, uniforms)?;
+                }
+                q_raw
+            } else {
+                // Apply Q/K/V norms
+                let q = if let Some((qn, full_width)) = &a.q_norm {
+                    if *full_width {
+                        let flat = q_raw.reshape(vec![batch, seq_len, a.n_heads * a.head_dim])?;
+                        qn.apply(&self.ops, encoder, uniforms, &flat)?
+                            .reshape(vec![batch, seq_len, a.n_heads, a.head_dim])?
+                    } else {
+                        qn.apply(&self.ops, encoder, uniforms, &q_raw)?
+                    }
+                } else {
+                    q_raw
+                };
+                runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
+
+                let k_opt = if let Some(kr) = k_raw_opt {
+                    let k = if let Some((kn, full_width)) = &a.k_norm {
+                        if *full_width {
+                            let flat =
+                                kr.reshape(vec![batch, seq_len, a.n_kv_heads * a.head_dim])?;
+                            kn.apply(&self.ops, encoder, uniforms, &flat)?
+                                .reshape(vec![batch, seq_len, a.n_kv_heads, a.head_dim])?
+                        } else {
+                            kn.apply(&self.ops, encoder, uniforms, &kr)?
+                        }
+                    } else {
+                        kr
+                    };
+                    runner.visit_layer(l, "attn.k", &k, encoder, uniforms)?;
+                    Some(k)
+                } else {
+                    None
+                };
+
+                let v_opt = if let Some(vr) = v_raw_opt {
+                    let v = if let Some(vn) = &a.v_norm {
+                        vn.apply(&self.ops, encoder, uniforms, &vr)?
+                    } else {
+                        vr
+                    };
+                    runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
+                    Some(v)
+                } else {
+                    None
+                };
+
+                let (q_attn, k_attn_opt) = if let Some(rc) = &a.rope {
+                    let q_rot = self.ops.rope(
+                        encoder,
+                        uniforms,
+                        &q,
+                        &rc.inv_freq,
+                        rc.rotary_dim,
+                        pos_offset,
+                        rc.attn_scaling,
+                    )?;
+                    runner.visit_layer(l, "attn.q_rot", &q_rot, encoder, uniforms)?;
+                    let k_rot_opt = if let Some(k) = &k_opt {
+                        let kr = self.ops.rope(
+                            encoder,
+                            uniforms,
+                            k,
+                            &rc.inv_freq,
+                            rc.rotary_dim,
+                            pos_offset,
+                            rc.attn_scaling,
+                        )?;
+                        runner.visit_layer(l, "attn.k_rot", &kr, encoder, uniforms)?;
+                        Some(kr)
+                    } else {
+                        None
+                    };
+                    (q_rot, k_rot_opt)
+                } else {
+                    (q, k_opt)
+                };
+
+                if a.kv_shared_source.is_none() {
+                    let k_to_cache = k_attn_opt.as_ref().expect("k present");
+                    let v_to_cache = v_opt.as_ref().expect("v present");
+                    self.ops.kv_cache_update(
+                        encoder, uniforms, k_to_cache, v_to_cache, kv, pos_offset,
+                    )?;
+                }
+                q_attn
+            }
+        };
+
+        let mut z = if !runner.has_layer_site(l, "attn.pattern") {
+            let fuse_gate = gate_opt.is_some() && !runner.has_layer_site(l, "attn.z_pre_gate");
+            if fuse_gate && let Some(ref gate) = gate_opt {
+                runner.visit_layer(l, "attn.gate", gate, encoder, uniforms)?;
+            }
+            let pass_gate = if fuse_gate { gate_opt.as_ref() } else { None };
+            if let Some(zf) = self.ops.try_flash_attn(
+                encoder, uniforms, &q_attn, kv, total_kv, pos_offset, a.scale, a.softcap, pass_gate,
+            )? {
+                if fuse_gate {
+                    gate_opt = None;
+                }
+                zf
+            } else {
+                let pattern = self.ops.attn_scores_softmax(
+                    encoder, uniforms, &q_attn, kv, total_kv, pos_offset, a.scale, a.softcap,
+                )?;
+                runner.visit_layer(l, "attn.pattern", &pattern, encoder, uniforms)?;
+                let z0 = self
+                    .ops
+                    .attn_weighted_v(encoder, uniforms, &pattern, kv)?
+                    .reshape(vec![batch, seq_len, a.n_heads * a.head_dim])?;
+                if fuse_gate && let Some(gate) = gate_opt.take() {
+                    self.ops.sigmoid_mul(encoder, uniforms, &z0, &gate)?
+                } else {
+                    z0
+                }
+            }
+        } else {
+            let pattern = self.ops.attn_scores_softmax(
+                encoder, uniforms, &q_attn, kv, total_kv, pos_offset, a.scale, a.softcap,
+            )?;
+            runner.visit_layer(l, "attn.pattern", &pattern, encoder, uniforms)?;
             self.ops
-                .kv_cache_update(encoder, uniforms, k_to_cache, v_to_cache, kv, pos_offset)?;
-        }
-
-        let pattern = self.ops.attn_scores_softmax(
-            encoder, uniforms, &q_attn, kv, total_kv, pos_offset, a.scale, a.softcap,
-        )?;
-        runner.visit_layer(l, "attn.pattern", &pattern, encoder, uniforms)?;
-
-        let mut z = self
-            .ops
-            .attn_weighted_v(encoder, uniforms, &pattern, kv)?
-            .reshape(vec![batch, seq_len, a.n_heads * a.head_dim])?;
+                .attn_weighted_v(encoder, uniforms, &pattern, kv)?
+                .reshape(vec![batch, seq_len, a.n_heads * a.head_dim])?
+        };
 
         if let Some(gate) = gate_opt {
             runner.visit_layer(l, "attn.gate", &gate, encoder, uniforms)?;
@@ -1077,8 +1341,17 @@ impl DecoderModel {
         let key_dim = dn.n_k_heads * dn.d_k;
         let val_dim = dn.n_v_heads * dn.d_v;
 
-        let mixed_qkv = match &dn.qkv {
-            DeltaNetQkv::Fused(w) => self.ops.linear(encoder, uniforms, x, w, None)?,
+        let (mixed_qkv, mut prefetched_gate) = match &dn.qkv {
+            DeltaNetQkv::Fused(w) => {
+                if let Some((qkv, z)) =
+                    self.ops
+                        .try_fast_dn_qkvz_m1(encoder, uniforms, x, w, &dn.in_proj_z)?
+                {
+                    (qkv, Some(z))
+                } else {
+                    (self.ops.linear(encoder, uniforms, x, w, None)?, None)
+                }
+            }
             DeltaNetQkv::Separate {
                 q_proj,
                 k_proj,
@@ -1087,7 +1360,7 @@ impl DecoderModel {
                 let q0 = self.ops.linear(encoder, uniforms, x, q_proj, None)?;
                 let k0 = self.ops.linear(encoder, uniforms, x, k_proj, None)?;
                 let v0 = self.ops.linear(encoder, uniforms, x, v_proj, None)?;
-                self.ops.concat_3(encoder, uniforms, &q0, &k0, &v0)?
+                (self.ops.concat_3(encoder, uniforms, &q0, &k0, &v0)?, None)
             }
         };
 
@@ -1095,69 +1368,118 @@ impl DecoderModel {
             MelatoninError::Config(format!("missing DeltaNet cache for layer {l}"))
         })?;
 
-        let conv_out =
-            self.ops
-                .causal_conv1d(encoder, uniforms, &mixed_qkv, &dn.conv_weight, rc)?;
-        runner.visit_layer(l, "attn.conv_out", &conv_out, encoder, uniforms)?;
+        let (q_4d, k_4d, v) = if !runner.has_layer_site(l, "attn.conv_out") {
+            self.ops.fast_conv1d_silu_split(
+                encoder,
+                uniforms,
+                &mixed_qkv,
+                &dn.conv_weight,
+                rc,
+                dn.n_k_heads,
+                dn.d_k,
+                dn.n_v_heads,
+                dn.d_v,
+            )?
+        } else {
+            let conv_out =
+                self.ops
+                    .causal_conv1d(encoder, uniforms, &mixed_qkv, &dn.conv_weight, rc)?;
+            runner.visit_layer(l, "attn.conv_out", &conv_out, encoder, uniforms)?;
 
-        let act = self.ops.unary_act(encoder, uniforms, &conv_out, 0)?; // SiLU
-        let (q_raw, k_raw, v_raw) = self
-            .ops
-            .split_3(encoder, uniforms, &act, key_dim, key_dim, val_dim)?;
-        let q_4d = q_raw.reshape(vec![batch, seq_len, dn.n_k_heads, dn.d_k])?;
-        let k_4d = k_raw.reshape(vec![batch, seq_len, dn.n_k_heads, dn.d_k])?;
-        let v = v_raw.reshape(vec![batch, seq_len, dn.n_v_heads, dn.d_v])?;
+            let act = self.ops.unary_act(encoder, uniforms, &conv_out, 0)?; // SiLU
+            let (q_raw, k_raw, v_raw) = self
+                .ops
+                .split_3(encoder, uniforms, &act, key_dim, key_dim, val_dim)?;
+            (
+                q_raw.reshape(vec![batch, seq_len, dn.n_k_heads, dn.d_k])?,
+                k_raw.reshape(vec![batch, seq_len, dn.n_k_heads, dn.d_k])?,
+                v_raw.reshape(vec![batch, seq_len, dn.n_v_heads, dn.d_v])?,
+            )
+        };
 
-        let q = self
-            .ops
-            .l2_norm(encoder, uniforms, &q_4d, 1e-6, (dn.d_k as f32).powf(-0.5))?;
-        let k = self.ops.l2_norm(encoder, uniforms, &k_4d, 1e-6, 1.0)?;
-        runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
-        runner.visit_layer(l, "attn.k", &k, encoder, uniforms)?;
-        runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
-
-        let a_raw = self.ops.linear(encoder, uniforms, x, &dn.in_proj_a, None)?;
-        let b_raw = self.ops.linear(encoder, uniforms, x, &dn.in_proj_b, None)?;
-        let (beta, decay) = self.ops.deltanet_beta_decay(
+        let (beta, decay) = if let Some(bd) = self.ops.try_fast_deltanet_ab(
             encoder,
             uniforms,
-            &a_raw,
-            &b_raw,
+            x,
+            &dn.in_proj_a,
+            &dn.in_proj_b,
             &dn.a_log,
             &dn.dt_bias,
             dn.beta_scale,
-        )?;
+        )? {
+            bd
+        } else {
+            let a_raw = self.ops.linear(encoder, uniforms, x, &dn.in_proj_a, None)?;
+            let b_raw = self.ops.linear(encoder, uniforms, x, &dn.in_proj_b, None)?;
+            self.ops.deltanet_beta_decay(
+                encoder,
+                uniforms,
+                &a_raw,
+                &b_raw,
+                &dn.a_log,
+                &dn.dt_bias,
+                dn.beta_scale,
+            )?
+        };
         runner.visit_layer(l, "attn.beta", &beta, encoder, uniforms)?;
         runner.visit_layer(l, "attn.decay", &decay, encoder, uniforms)?;
 
-        let gate = self.ops.linear(encoder, uniforms, x, &dn.in_proj_z, None)?;
+        let gate = if let Some(g) = prefetched_gate.take() {
+            g
+        } else {
+            self.ops.linear(encoder, uniforms, x, &dn.in_proj_z, None)?
+        };
         runner.visit_layer(l, "attn.gate", &gate, encoder, uniforms)?;
 
-        // Query neuron key side: beta_bar * k_hat (only compute when hooked; writeback if written)
         let qk_site = format!("blocks.{l}.attn.query_key");
-        if runner.has_site(&qk_site) {
-            let query_key =
-                self.ops
-                    .alloc_tensor("dn-query-key", vec![batch, seq_len, key_dim], DType::F32);
-            self.ops
-                .deltanet_query_key(encoder, uniforms, &beta, &k, &query_key, false)?;
-            runner.visit(&qk_site, &query_key, encoder, uniforms)?;
-            if runner.has_write(&qk_site) {
-                self.ops
-                    .deltanet_query_key(encoder, uniforms, &beta, &k, &query_key, true)?;
-            }
-        }
-
         let qr_site = format!("blocks.{l}.attn.query_read");
-        let qr_params = if runner.has_site(&qr_site) {
-            Some((&gate, &dn.o_norm_weight, dn.o_norm_eps))
-        } else {
-            None
-        };
+        let can_fuse_l2_rule = dn.d_k == 128
+            && self.ops.ctx.can_use_subgroup_32_exact()
+            && !runner.has_layer_site(l, "attn.q")
+            && !runner.has_layer_site(l, "attn.k")
+            && !runner.has_site(&qk_site)
+            && !runner.has_site(&qr_site);
 
-        let (o, query_read_opt) = self
-            .ops
-            .deltanet_rule(encoder, uniforms, &q, &k, &v, &beta, &decay, rc, qr_params)?;
+        let (o, query_read_opt) = if can_fuse_l2_rule {
+            runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
+            let o = self.ops.deltanet_rule_dk128_fused_l2(
+                encoder, uniforms, &q_4d, &k_4d, &v, &beta, &decay, rc,
+            )?;
+            (o, None)
+        } else {
+            let q = self
+                .ops
+                .l2_norm(encoder, uniforms, &q_4d, 1e-6, (dn.d_k as f32).powf(-0.5))?;
+            let k = self.ops.l2_norm(encoder, uniforms, &k_4d, 1e-6, 1.0)?;
+            runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
+            runner.visit_layer(l, "attn.k", &k, encoder, uniforms)?;
+            runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
+
+            // Query neuron key side: beta_bar * k_hat (only compute when hooked; writeback if written)
+            if runner.has_site(&qk_site) {
+                let query_key = self.ops.alloc_tensor(
+                    "dn-query-key",
+                    vec![batch, seq_len, key_dim],
+                    DType::F32,
+                );
+                self.ops
+                    .deltanet_query_key(encoder, uniforms, &beta, &k, &query_key, false)?;
+                runner.visit(&qk_site, &query_key, encoder, uniforms)?;
+                if runner.has_write(&qk_site) {
+                    self.ops
+                        .deltanet_query_key(encoder, uniforms, &beta, &k, &query_key, true)?;
+                }
+            }
+
+            let qr_params = if runner.has_site(&qr_site) {
+                Some((&gate, &dn.o_norm_weight, dn.o_norm_eps))
+            } else {
+                None
+            };
+
+            self.ops
+                .deltanet_rule(encoder, uniforms, &q, &k, &v, &beta, &decay, rc, qr_params)?
+        };
         runner.visit_layer(l, "attn.o", &o, encoder, uniforms)?;
         if let Some(qr) = query_read_opt {
             runner.visit(&qr_site, &qr, encoder, uniforms)?;
@@ -1200,13 +1522,27 @@ impl DecoderModel {
                 act,
                 ..
             } => {
-                let gate = self.ops.linear(encoder, uniforms, x, gate_proj, None)?;
-                runner.visit_layer(l, "mlp.gate", &gate, encoder, uniforms)?;
-                let up = self.ops.linear(encoder, uniforms, x, up_proj, None)?;
-                runner.visit_layer(l, "mlp.up", &up, encoder, uniforms)?;
-                let h = match act {
-                    GatedAct::Silu => self.ops.silu_mul(encoder, uniforms, &gate, &up)?,
-                    GatedAct::GeluTanh => self.ops.gelu_mul(encoder, uniforms, &gate, &up, 1)?,
+                let act_mode = match act {
+                    GatedAct::Silu => 0u32,
+                    GatedAct::GeluTanh => 1u32,
+                };
+                let h = if !runner.has_layer_site(l, "mlp.gate")
+                    && !runner.has_layer_site(l, "mlp.up")
+                    && let Some(fused) = self.ops.try_fast_gate_up_act_m1(
+                        encoder, uniforms, x, gate_proj, up_proj, act_mode,
+                    )? {
+                    fused
+                } else {
+                    let gate = self.ops.linear(encoder, uniforms, x, gate_proj, None)?;
+                    runner.visit_layer(l, "mlp.gate", &gate, encoder, uniforms)?;
+                    let up = self.ops.linear(encoder, uniforms, x, up_proj, None)?;
+                    runner.visit_layer(l, "mlp.up", &up, encoder, uniforms)?;
+                    match act {
+                        GatedAct::Silu => self.ops.silu_mul(encoder, uniforms, &gate, &up)?,
+                        GatedAct::GeluTanh => {
+                            self.ops.gelu_mul(encoder, uniforms, &gate, &up, 1)?
+                        }
+                    }
                 };
                 runner.visit_layer(l, "mlp.act", &h, encoder, uniforms)?;
                 self.ops.linear(encoder, uniforms, &h, down_proj, None)
@@ -1219,15 +1555,27 @@ impl DecoderModel {
                 act,
                 ..
             } => {
-                let pre = self
-                    .ops
-                    .linear(encoder, uniforms, x, fc_proj, fc_bias.as_ref())?;
-                runner.visit_layer(l, "mlp.pre", &pre, encoder, uniforms)?;
-                let mode = match act {
-                    UngatedAct::GeluErf => 1,
-                    UngatedAct::GeluTanh => 2,
+                let (unary_mode, gemv_epilogue) = match act {
+                    UngatedAct::GeluErf => (1u32, 2u32),
+                    UngatedAct::GeluTanh => (2u32, 3u32),
                 };
-                let h = self.ops.unary_act(encoder, uniforms, &pre, mode)?;
+                let h = if !runner.has_layer_site(l, "mlp.pre")
+                    && let Some(fused) = self.ops.try_linear_gemv_act_m1(
+                        encoder,
+                        uniforms,
+                        x,
+                        fc_proj,
+                        fc_bias.as_ref(),
+                        gemv_epilogue,
+                    )? {
+                    fused
+                } else {
+                    let pre = self
+                        .ops
+                        .linear(encoder, uniforms, x, fc_proj, fc_bias.as_ref())?;
+                    runner.visit_layer(l, "mlp.pre", &pre, encoder, uniforms)?;
+                    self.ops.unary_act(encoder, uniforms, &pre, unary_mode)?
+                };
                 runner.visit_layer(l, "mlp.act", &h, encoder, uniforms)?;
                 self.ops
                     .linear(encoder, uniforms, &h, out_proj, out_bias.as_ref())
@@ -1355,6 +1703,7 @@ impl DecoderModel {
                             expert_norm.shape().to_vec(),
                             DType::F32,
                         );
+                        uniforms.flush_compute_pass(encoder);
                         encoder.copy_buffer_to_buffer(
                             expert_norm.buffer(),
                             0,
@@ -1434,6 +1783,7 @@ impl DecoderModel {
             0,
             &mut encoder,
             &mut uniforms,
+            true,
         )?;
 
         uniforms.upload();
@@ -1499,6 +1849,7 @@ impl DecoderModel {
             hint,
             &mut encoder,
             &mut uniforms,
+            true,
         )?;
         let logits_shape = logits.shape().to_vec();
         let logits_slice = if read_logits && logits.numel() > 0 {
@@ -1565,6 +1916,7 @@ impl DecoderModel {
             0,
             &mut encoder,
             &mut uniforms,
+            true,
         )?;
         let uploads = runner.payload_uploads;
 
@@ -1612,6 +1964,7 @@ impl DecoderModel {
             hint,
             &mut encoder,
             &mut uniforms,
+            true,
         )?;
         let uploads = runner.payload_uploads;
         let logits_shape = logits.shape().to_vec();
@@ -1662,46 +2015,53 @@ impl DecoderModel {
         let mut next_input: Vec<u32> = prompt_ids.to_vec();
         // The session and hook buffers are destroyed whether or not a step fails: in the
         // browser, dropping them would hold their memory until garbage collection.
-        let result: Result<()> =
-            async {
-                for _ in 0..max_new_tokens {
-                    uniforms.reset();
-                    let mut encoder = self.ops.ctx.device.create_command_encoder(
-                        &wgpu::CommandEncoderDescriptor {
-                            label: Some("decoder-greedy-step"),
-                        },
-                    );
-                    let (logits, runner) = self.encode_forward(
-                        &next_input,
-                        1,
-                        Some(&mut session),
-                        prepared.program(),
-                        Some(&prepared),
-                        &LogitsMode::Last,
-                        0,
-                        &mut encoder,
-                        &mut uniforms,
-                    )?;
-                    let argmax_t = self.ops.argmax_last(&mut encoder, &mut uniforms, &logits)?;
-                    let staging = self
-                        .ops
+        let result: Result<()> = async {
+            for _ in 0..max_new_tokens {
+                uniforms.reset();
+                let mut encoder =
+                    self.ops
                         .ctx
-                        .create_staging_read_buffer("argmax-readback", 4);
-                    encoder.copy_buffer_to_buffer(argmax_t.buffer(), 0, &staging, 0, 4);
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("decoder-greedy-step"),
+                        });
+                let (logits, mut runner) = self.encode_forward(
+                    &next_input,
+                    1,
+                    Some(&mut session),
+                    prepared.program(),
+                    Some(&prepared),
+                    &LogitsMode::Last,
+                    0,
+                    &mut encoder,
+                    &mut uniforms,
+                    false,
+                )?;
+                let argmax_t = self.ops.argmax_last(&mut encoder, &mut uniforms, &logits)?;
+                runner.flush_deferred_reads(&mut encoder, &mut uniforms);
+                uniforms.finish_pass_batching(&mut encoder);
+                let sl_argmax = runner
+                    .staging
+                    .stage_copy(&mut encoder, argmax_t.buffer(), 0, 4);
+                runner.deferred_destroy.push(argmax_t);
 
-                    uniforms.upload();
-                    self.ops.ctx.queue.submit([encoder.finish()]);
+                uniforms.upload();
+                self.ops.ctx.queue.submit([encoder.finish()]);
 
-                    let _ = runner.finish_reads_async().await?;
-                    let ids = self.ops.ctx.read_staging_u32_async(&staging, 1).await?;
-                    let next_tok = ids[0];
-                    generated.push(next_tok);
-                    next_input.clear();
-                    next_input.push(next_tok);
-                }
-                Ok(())
+                let (next_tok, _, _) = runner
+                    .finish_reads_with_extra_async(move |chunks| {
+                        bytemuck::cast_slice::<u8, u32>(crate::tensor::StagingArena::slice_bytes(
+                            chunks, sl_argmax,
+                        ))[0]
+                    })
+                    .await?;
+                generated.push(next_tok);
+                next_input.clear();
+                next_input.push(next_tok);
             }
-            .await;
+            Ok(())
+        }
+        .await;
         session.destroy_buffers();
         prepared.destroy_buffers();
         result?;
