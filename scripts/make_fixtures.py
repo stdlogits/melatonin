@@ -256,13 +256,8 @@ def make_olmo_hybrid_tiny() -> pathlib.Path:
 
 
 def make_olmicro_tiny() -> pathlib.Path | None:
-    import sys
-
-    nl_root = pathlib.Path.home() / "Work" / "neuron-lens"
-    if nl_root.exists() and str(nl_root) not in sys.path:
-        sys.path.insert(0, str(nl_root))
     try:
-        from neuron_lens.olmicro import OlmicroConfig, OlmicroForCausalLM
+        from neuron_lens.models.olmicro import OlmicroConfig, OlmicroForCausalLM
     except ImportError:
         return None
 

@@ -48,12 +48,11 @@ def resolve_real_checkpoint(repo_id: str, wrapper_fixture: str | None = None) ->
 
 
 def try_import_neuron_lens():
-    nl_root = pathlib.Path.home() / "Work" / "neuron-lens"
-    if nl_root.exists() and str(nl_root) not in sys.path:
-        sys.path.insert(0, str(nl_root))
     try:
         import neuron_lens  # noqa: F401
-        from neuron_lens import experts, ov_neurons, qk_neurons
+        from neuron_lens.models import experts
+        from neuron_lens.units import ov as ov_neurons
+        from neuron_lens.units import qk as qk_neurons
 
         return ov_neurons, qk_neurons, experts
     except Exception:
