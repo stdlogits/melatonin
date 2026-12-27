@@ -210,10 +210,7 @@ impl Ops {
                 ],
             });
 
-        let mut pass = self.begin_pass(encoder, "rope");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        self.dispatch_1(encoder, uniforms, "rope", &cached, bg, u_off, wg_x, wg_y);
 
         Ok(out)
     }

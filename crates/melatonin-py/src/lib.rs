@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use melatonin_core::{
-    CustomWgslCall, CustomWorkgroups, GpuContext, HOOK_FLAG_COLD, HOOK_PROGRAM_WIRE_VERSION,
-    HookProgram, LensMatrix, LoadedModel, LogitPenalties, LogitsMode, Ops, PatchSource, Phase,
-    PhaseFilter, PositionSpec, PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor,
-    TopKLogitsOptions, WeightDtype, WriteOp, decode_hook_program_wire, encode_hook_program_wire,
+    CustomWgslCall, CustomWorkgroups, FastGenerateOptions, GpuContext, HOOK_FLAG_COLD,
+    HOOK_PROGRAM_WIRE_VERSION, HookProgram, LensMatrix, LoadedModel, LogitPenalties, LogitsMode,
+    Ops, PatchSource, Phase, PhaseFilter, PositionSpec, PreparedHookProgram, SaeWeights,
+    SampleParams, Session, Tensor, TopKLogitsOptions, WeightDtype, WriteOp,
+    decode_hook_program_wire, encode_hook_program_wire,
 };
 use numpy::{IntoPyArray, PyArrayDyn, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -932,8 +933,8 @@ impl PyModel {
     /// DeltaNet `A_log`/`dt_bias`), `wpe.weight`, `conv1d`, per-layer scalars, and 3-D stacked
     /// MoE expert tensors intentionally stay `f32`.
     #[staticmethod]
-    #[pyo3(signature = (checkpoint_dir, weight_dtype=None))]
-    fn load(checkpoint_dir: &str, weight_dtype: Option<&str>) -> PyResult<Self> {
+    #[pyo3(signature = (checkpoint_dir, weight_dtype=None, fast_path=false))]
+    fn load(checkpoint_dir: &str, weight_dtype: Option<&str>, fast_path: bool) -> PyResult<Self> {
         let ctx = GpuContext::new_blocking().map_err(to_py_err)?;
         let inner = match weight_dtype {
             None => LoadedModel::load_dir(ctx, checkpoint_dir).map_err(to_py_err)?,
@@ -951,7 +952,19 @@ impl PyModel {
                 LoadedModel::load_dir_with_dtype(ctx, checkpoint_dir, dtype).map_err(to_py_err)?
             }
         };
+        if fast_path {
+            inner.set_fast_path(true);
+        }
         Ok(Self { inner })
+    }
+
+    #[getter]
+    fn fast_path(&self) -> bool {
+        self.inner.is_fast_path()
+    }
+
+    fn set_fast_path(&self, enabled: bool) {
+        self.inner.set_fast_path(enabled);
     }
 
     #[getter]
@@ -1190,6 +1203,38 @@ impl PyModel {
         let prog = hooks.map(|h| &h.inner).unwrap_or(&empty);
         self.inner
             .generate_greedy_blocking(&ids, max_new_tokens, prog)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (prompt_ids, max_new_tokens, *, session=None, temperature=0.0, top_k=64, top_p=1.0, seed=0, eos_token_ids=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn generate_fast(
+        &self,
+        prompt_ids: &Bound<'_, PyAny>,
+        max_new_tokens: usize,
+        session: Option<&mut PySession>,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        eos_token_ids: Option<Vec<u32>>,
+    ) -> PyResult<Vec<u32>> {
+        let (batch, ids) = parse_input_ids(prompt_ids)?;
+        if batch != 1 {
+            return Err(PyValueError::new_err(
+                "generate_fast currently expects batch_size == 1",
+            ));
+        }
+        let opts = FastGenerateOptions {
+            max_new_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            eos_token_ids: eos_token_ids.unwrap_or_default(),
+        };
+        self.inner
+            .generate_fast_blocking(&ids, session.map(|s| &mut s.inner), opts)
             .map_err(to_py_err)
     }
 

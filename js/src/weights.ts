@@ -320,46 +320,123 @@ export async function streamMlcWeightsToBuilder(
     }
   }
 
+  // Bounded concurrent prefetch window overlaps HTTP/OPFS I/O with WASM decode + GPU upload
+  // while keeping peak in-flight memory strictly capped (mobile-safe).
+  const MAX_CONCURRENCY = 6;
+  const MAX_INFLIGHT_BYTES = 32 * 1024 * 1024;
   let loadedBytes = 0;
-  for (let i = 0; i < jobs.length; i++) {
-    const job = jobs[i];
-    if (job.kind === "direct") {
-      const r = job.rec;
-      const bytes = await source.readRange(r.shardPath, r.byteOffset, r.byteOffset + r.nbytes);
-      addDirect(r.name, r.dtype, r.formatStr, Uint32Array.from(r.shape), bytes);
-      loadedBytes += r.nbytes;
-      if (onProgress) {
-        onProgress({
-          loadedTensors: i + 1,
-          totalTensors: jobs.length,
-          loadedBytes,
-          totalBytes,
-          currentTensor: r.name,
-        });
+  let completed = 0;
+  let nextIdx = 0;
+  let inflightBytes = 0;
+
+  type MlcJobResult =
+    | { kind: "direct"; rec: IndexedRec; bytes: Uint8Array; nbytes: number }
+    | {
+        kind: "q4";
+        baseName: string;
+        totalRows: number;
+        cols: number;
+        wBytes: Uint8Array;
+        sBytes: Uint8Array;
+        scaleDtype: string;
+        scaleFormat: string;
+        nbytes: number;
+      };
+
+  const pending: Array<Promise<MlcJobResult>> = [];
+  const enqueueNext = () => {
+    while (nextIdx < jobs.length && pending.length < MAX_CONCURRENCY) {
+      const job = jobs[nextIdx];
+      const estBytes = job.kind === "direct" ? job.rec.nbytes : job.wRec.nbytes + job.sRec.nbytes;
+      if (pending.length > 0 && inflightBytes + estBytes > MAX_INFLIGHT_BYTES) {
+        break;
       }
-    } else {
-      const { baseName, wRec, sRec } = job;
-      if (wRec.shape.length !== 2 || sRec.shape.length !== 2) {
-        throw new Error(`MLC q4 tensor '${baseName}' expected 2D shapes`);
-      }
-      const totalRows = wRec.shape[0];
-      const cols = wRec.shape[1] * 8;
-      const [wBytes, sBytes] = await Promise.all([
-        source.readRange(wRec.shardPath, wRec.byteOffset, wRec.byteOffset + wRec.nbytes),
-        source.readRange(sRec.shardPath, sRec.byteOffset, sRec.byteOffset + sRec.nbytes),
-      ]);
-      addQ4Pair(baseName, totalRows, cols, wBytes, sBytes, sRec.dtype, sRec.formatStr);
-      loadedBytes += wRec.nbytes + sRec.nbytes;
-      if (onProgress) {
-        onProgress({
-          loadedTensors: i + 1,
-          totalTensors: jobs.length,
-          loadedBytes,
-          totalBytes,
-          currentTensor: baseName,
-        });
+      nextIdx++;
+      inflightBytes += estBytes;
+      if (job.kind === "direct") {
+        const r = job.rec;
+        pending.push(
+          source
+            .readRange(r.shardPath, r.byteOffset, r.byteOffset + r.nbytes)
+            .then((bytes): MlcJobResult => ({ kind: "direct", rec: r, bytes, nbytes: r.nbytes })),
+        );
+      } else {
+        const { baseName, wRec, sRec } = job;
+        if (wRec.shape.length !== 2 || sRec.shape.length !== 2) {
+          throw new Error(`MLC q4 tensor '${baseName}' expected 2D shapes`);
+        }
+        const totalRows = wRec.shape[0];
+        const cols = wRec.shape[1] * 8;
+        pending.push(
+          Promise.all([
+            source.readRange(wRec.shardPath, wRec.byteOffset, wRec.byteOffset + wRec.nbytes),
+            source.readRange(sRec.shardPath, sRec.byteOffset, sRec.byteOffset + sRec.nbytes),
+          ]).then(
+            ([wBytes, sBytes]): MlcJobResult => ({
+              kind: "q4",
+              baseName,
+              totalRows,
+              cols,
+              wBytes,
+              sBytes,
+              scaleDtype: sRec.dtype,
+              scaleFormat: sRec.formatStr,
+              nbytes: wRec.nbytes + sRec.nbytes,
+            }),
+          ),
+        );
       }
     }
+  };
+
+  enqueueNext();
+  try {
+    while (pending.length > 0) {
+      const res = await pending.shift()!;
+      inflightBytes = Math.max(0, inflightBytes - res.nbytes);
+      enqueueNext();
+      if (res.kind === "direct") {
+        const r = res.rec;
+        addDirect(r.name, r.dtype, r.formatStr, Uint32Array.from(r.shape), res.bytes);
+        loadedBytes += res.nbytes;
+        completed++;
+        if (onProgress) {
+          onProgress({
+            loadedTensors: completed,
+            totalTensors: jobs.length,
+            loadedBytes,
+            totalBytes,
+            currentTensor: r.name,
+          });
+        }
+      } else {
+        addQ4Pair(
+          res.baseName,
+          res.totalRows,
+          res.cols,
+          res.wBytes,
+          res.sBytes,
+          res.scaleDtype,
+          res.scaleFormat,
+        );
+        loadedBytes += res.nbytes;
+        completed++;
+        if (onProgress) {
+          onProgress({
+            loadedTensors: completed,
+            totalTensors: jobs.length,
+            loadedBytes,
+            totalBytes,
+            currentTensor: res.baseName,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    for (const p of pending) {
+      p.catch(() => {});
+    }
+    throw err;
   }
 }
 
@@ -433,20 +510,56 @@ export async function streamWeightsToBuilder(
     }
   }
 
+  // Bounded concurrent prefetch window overlaps HTTP/OPFS I/O with WASM decode + GPU upload
+  // while keeping peak in-flight memory strictly capped (mobile-safe).
+  const MAX_CONCURRENCY = 6;
+  const MAX_INFLIGHT_BYTES = 32 * 1024 * 1024;
   let loadedBytes = 0;
-  for (let i = 0; i < jobs.length; i++) {
-    const job = jobs[i];
-    const bytes = await source.readRange(job.shardPath, job.absStart, job.absEnd);
-    addTensor(job.name, job.dtype, Uint32Array.from(job.shape), bytes);
-    loadedBytes += job.absEnd - job.absStart;
-    if (onProgress) {
-      onProgress({
-        loadedTensors: i + 1,
-        totalTensors: jobs.length,
-        loadedBytes,
-        totalBytes,
-        currentTensor: job.name,
-      });
+  let completed = 0;
+  let nextIdx = 0;
+  let inflightBytes = 0;
+
+  const pending: Array<Promise<{ job: TensorJob; bytes: Uint8Array; nbytes: number }>> = [];
+  const enqueueNext = () => {
+    while (nextIdx < jobs.length && pending.length < MAX_CONCURRENCY) {
+      const job = jobs[nextIdx];
+      const nbytes = job.absEnd - job.absStart;
+      if (pending.length > 0 && inflightBytes + nbytes > MAX_INFLIGHT_BYTES) {
+        break;
+      }
+      nextIdx++;
+      inflightBytes += nbytes;
+      pending.push(
+        source
+          .readRange(job.shardPath, job.absStart, job.absEnd)
+          .then((bytes) => ({ job, bytes, nbytes })),
+      );
     }
+  };
+
+  enqueueNext();
+  try {
+    while (pending.length > 0) {
+      const { job, bytes, nbytes } = await pending.shift()!;
+      inflightBytes = Math.max(0, inflightBytes - nbytes);
+      enqueueNext();
+      addTensor(job.name, job.dtype, Uint32Array.from(job.shape), bytes);
+      loadedBytes += nbytes;
+      completed++;
+      if (onProgress) {
+        onProgress({
+          loadedTensors: completed,
+          totalTensors: jobs.length,
+          loadedBytes,
+          totalBytes,
+          currentTensor: job.name,
+        });
+      }
+    }
+  } catch (err) {
+    for (const p of pending) {
+      p.catch(() => {});
+    }
+    throw err;
   }
 }

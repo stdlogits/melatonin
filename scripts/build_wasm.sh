@@ -28,7 +28,7 @@ REMAP=(
 for index in "$CARGO_HOME"/registry/src/*/; do
   REMAP+=("--remap-path-prefix=${index%/}=/cargo/registry/src/crates.io")
 done
-RUSTFLAGS="${REMAP[*]}" cargo build -p melatonin-wasm --target wasm32-unknown-unknown --release
+RUSTFLAGS="${REMAP[*]} -C target-feature=+simd128" cargo build -p melatonin-wasm --target wasm32-unknown-unknown --release
 rm -rf "$ROOT/dist"
 mkdir -p "$ROOT/dist/wasm"
 "$WASM_BINDGEN" --target web --remove-producers-section --remove-name-section --out-dir "$ROOT/dist/wasm" \

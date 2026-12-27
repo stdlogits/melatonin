@@ -20,8 +20,11 @@ use crate::ops::shaders_c::{
     PREPARE_HEAD_WRITES_WGSL, SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL,
     VOCAB_GATHER_COLS_WGSL,
 };
+use crate::ops::shaders_fast::{
+    lens_agg_block_topk_sg32_wgsl, lens_matvec_row_sg32_wgsl, vocab_block_stats_topk_sg32_wgsl,
+};
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
-use crate::tensor::{DType, Matrix, StagingArena, Tensor, WeightDtype};
+use crate::tensor::{DType, Matrix, StagingArena, StagingSlice, Tensor, WeightDtype};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -213,7 +216,14 @@ impl<'a> DotWeight<'a> {
             shards: m
                 .chunks
                 .iter()
-                .map(|c| (&**c.buffer, c.scales.as_deref().map(|b| &**b), c.row_start, c.rows))
+                .map(|c| {
+                    (
+                        &**c.buffer,
+                        c.scales.as_deref().map(|b| &**b),
+                        c.row_start,
+                        c.rows,
+                    )
+                })
                 .collect(),
         }
     }
@@ -599,6 +609,44 @@ struct ShardReduction {
     k_blk: usize,
 }
 
+/// Staged slices for a single-submit fused `forward + sample_next` readback inside `HookRunner::staging`.
+pub(crate) struct PendingSampleSlices {
+    pub vocab: usize,
+    pub n_blocks: usize,
+    pub k_blk: usize,
+    pub sl_stats: StagingSlice,
+    pub sl_vals: StagingSlice,
+    pub sl_ids: StagingSlice,
+    pub params: SampleParams,
+}
+
+impl PendingSampleSlices {
+    pub(crate) fn finalize(self, chunks: &[&[u8]]) -> SampleResult {
+        let stats =
+            bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, self.sl_stats));
+        let top_vals =
+            bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, self.sl_vals));
+        let top_ids =
+            bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(chunks, self.sl_ids));
+        finalize_sample_from_blocks(
+            self.vocab,
+            self.n_blocks,
+            self.k_blk,
+            stats,
+            top_vals,
+            top_ids,
+            self.params,
+        )
+    }
+}
+
+/// One matrix/tensor readback job packed into `Ops::gather_matrix_batch_async` (1 submit, 1 map).
+pub(crate) enum GatherJob<'a> {
+    Rows(&'a Matrix, &'a [u32]),
+    Cols(&'a Matrix, &'a [u32]),
+    Tensor(&'a Tensor),
+}
+
 /// Summary stats + top-k candidates merged across all GPU blocks & vocab shards for `n_rows`.
 struct MergedVocabReduction {
     lse: Vec<f32>,
@@ -608,7 +656,116 @@ struct MergedVocabReduction {
     probe_vals: Vec<f32>,
 }
 
-fn murmur3_f32(seed: u64) -> f32 {
+/// Finalize a `SampleResult` on host from GPU blockwise `(max, sum_exp, sum_x_exp)` + top-k
+/// reduction outputs (`VOCAB_BLOCK_STATS_TOPK_WGSL`) for a single logits row (`n_rows == 1`).
+/// Shared identically by the standard interpretability path and the fast decode/prefill path.
+pub(crate) fn finalize_sample_from_blocks(
+    vocab: usize,
+    n_blocks: usize,
+    k_blk: usize,
+    stats: &[f32],
+    top_vals: &[f32],
+    top_ids: &[u32],
+    params: SampleParams,
+) -> SampleResult {
+    let greedy = params.temperature <= 0.0;
+    let pool_k = if greedy {
+        params.return_top_k.max(1).min(vocab)
+    } else {
+        let want = if params.top_k == 0 { 256 } else { params.top_k };
+        want.max(params.return_top_k).clamp(1, vocab)
+    };
+    let reduced = ShardReduction {
+        stats: stats[..n_blocks * 4].to_vec(),
+        top_vals: top_vals[..n_blocks * k_blk].to_vec(),
+        top_ids: top_ids[..n_blocks * k_blk].to_vec(),
+        probes: Vec::new(),
+        k_blk,
+    };
+    let merged = Ops::merge_vocab_reductions(1, pool_k, 0, &[reduced]);
+    finalize_sample_from_merged(&merged, params)
+}
+
+fn finalize_sample_from_merged(
+    merged: &MergedVocabReduction,
+    params: SampleParams,
+) -> SampleResult {
+    let lse = merged.lse[0];
+    let entropy = merged.entropy[0];
+    let greedy = params.temperature <= 0.0;
+
+    let ret_k = params.return_top_k.min(merged.top_ids.len());
+    let top_ids = merged.top_ids[..ret_k].to_vec();
+    let top_probs: Vec<f32> = merged.top_vals[..ret_k]
+        .iter()
+        .map(|&v| (v - lse).exp())
+        .collect();
+
+    if greedy {
+        let token_id = merged.top_ids[0];
+        let logprob = merged.top_vals[0] - lse;
+        return SampleResult {
+            token_id,
+            logprob,
+            entropy,
+            top_ids,
+            top_probs,
+        };
+    }
+
+    // Top-k + Top-p nucleus filtering over the sorted candidate pool
+    let active_k = if params.top_k == 0 {
+        merged.top_ids.len()
+    } else {
+        params.top_k.min(merged.top_ids.len())
+    };
+    let mut probs: Vec<f64> = merged.top_vals[..active_k]
+        .iter()
+        .map(|&v| ((v - lse) as f64).exp())
+        .collect();
+    let sum_all: f64 = probs.iter().sum();
+    if sum_all > 0.0 {
+        for p in &mut probs {
+            *p /= sum_all;
+        }
+    }
+    // Apply top-p nucleus cutoff (always keep at least 1 token)
+    let mut keep = active_k;
+    if params.top_p < 1.0 && params.top_p > 0.0 {
+        let mut cum = 0.0f64;
+        for (i, &p) in probs.iter().enumerate() {
+            cum += p;
+            if cum >= params.top_p as f64 {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    let kept_sum: f64 = probs[..keep].iter().sum();
+    let u = murmur3_f32(params.seed) as f64 * kept_sum;
+    let mut acc = 0.0f64;
+    let mut chosen = keep - 1;
+    for (i, &p) in probs[..keep].iter().enumerate() {
+        acc += p;
+        if u < acc {
+            chosen = i;
+            break;
+        }
+    }
+    let token_id = merged.top_ids[chosen];
+    let logprob = merged.top_vals[chosen] - lse;
+
+    SampleResult {
+        token_id,
+        logprob,
+        entropy,
+        top_ids,
+        top_probs,
+    }
+}
+
+/// Deterministic RNG helper shared by GPU and CPU samplers.
+pub(crate) fn murmur3_f32(seed: u64) -> f32 {
     let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
     x ^= x >> 33;
     x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
@@ -687,18 +844,43 @@ impl Ops {
                     },
                 ],
             });
-        let mut pass = self.begin_pass(encoder, "bias-shift");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[uo]);
-        pass.dispatch_workgroups(wx, wy, 1);
+        self.dispatch_1(encoder, uniforms, "bias-shift", &cached, bg, uo, wx, wy);
         Ok(out)
     }
 
-    /// Run GPU blockwise `(max, sum_exp, sum_x_exp)` + top-k + optional probe gathers on one
-    /// `[n_rows, cols]` score matrix starting at global column `col_offset`.
+    #[inline]
+    fn vocab_block_stats_pipeline(&self) -> std::sync::Arc<crate::kernel::CachedPipeline> {
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, false),
+            bgl_storage(3, false),
+            bgl_storage(4, false),
+        ];
+        if self.ctx.can_use_subgroup_32_exact() {
+            self.kernels.get_or_compile_with_layout(
+                "vocab-block-stats-topk-sg32",
+                vocab_block_stats_topk_sg32_wgsl(),
+                "main",
+                &entries,
+            )
+        } else {
+            self.kernels.get_or_compile_with_layout(
+                "vocab-block-stats-topk",
+                VOCAB_BLOCK_STATS_TOPK_WGSL,
+                "main",
+                &entries,
+            )
+        }
+    }
+
+    /// Encode blockwise `(max, sum_exp, sum_x_exp)` + top-k + optional probe gathers on one
+    /// `[n_rows, cols]` score matrix into an existing `encoder` + `uniforms` (batched).
     #[allow(clippy::too_many_arguments)]
-    async fn reduce_vocab_shard_async(
+    fn encode_reduce_vocab_shard(
         &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
         scores: &Tensor,
         n_rows: usize,
         cols: usize,
@@ -707,7 +889,7 @@ impl Ops {
         inv_temp: f32,
         probe_buf: Option<&Tensor>,
         n_probes: usize,
-    ) -> Result<ShardReduction> {
+    ) -> Result<(Tensor, Tensor, Tensor, Option<Tensor>, usize)> {
         let block_cols = 2048usize;
         let n_blocks = cols.div_ceil(block_cols).max(1);
         let k_clamped = k_block.clamp(1, 256).min(cols);
@@ -727,28 +909,8 @@ impl Ops {
             None
         };
 
-        let mut uniforms = self.new_uniform_arena();
-        let mut enc = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("vocab-shard-reduce"),
-            });
-
         {
-            let entries = [
-                bgl_uniform_dynamic(0),
-                bgl_storage(1, true),
-                bgl_storage(2, false),
-                bgl_storage(3, false),
-                bgl_storage(4, false),
-            ];
-            let cached = self.kernels.get_or_compile_with_layout(
-                "vocab-block-stats-topk",
-                VOCAB_BLOCK_STATS_TOPK_WGSL,
-                "main",
-                &entries,
-            );
+            let cached = self.vocab_block_stats_pipeline();
             let (wx, wy, grid_x) = dispatch_rows(n_rows * n_blocks);
             let u = VocabBlockUniforms {
                 n_rows: n_rows as u32,
@@ -794,10 +956,16 @@ impl Ops {
                         },
                     ],
                 });
-            let mut pass = self.begin_pass(&mut enc, "vocab-block-stats-topk");
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "vocab-block-stats-topk",
+                &cached,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
         }
 
         if let (Some(pbuf), Some(pout)) = (probe_buf, &probe_out) {
@@ -850,11 +1018,57 @@ impl Ops {
                         },
                     ],
                 });
-            let mut pass = self.begin_pass(&mut enc, "vocab-gather-cols");
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "vocab-gather-cols",
+                &cached,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
         }
+
+        Ok((block_stats, top_vals, top_ids, probe_out, k_clamped))
+    }
+
+    /// Run GPU blockwise `(max, sum_exp, sum_x_exp)` + top-k + optional probe gathers on one
+    /// `[n_rows, cols]` score matrix starting at global column `col_offset`.
+    #[allow(clippy::too_many_arguments)]
+    async fn reduce_vocab_shard_async(
+        &self,
+        scores: &Tensor,
+        n_rows: usize,
+        cols: usize,
+        col_offset: usize,
+        k_block: usize,
+        inv_temp: f32,
+        probe_buf: Option<&Tensor>,
+        n_probes: usize,
+    ) -> Result<ShardReduction> {
+        let mut uniforms = self.new_uniform_arena();
+        uniforms.enable_pass_batching();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vocab-shard-reduce"),
+            });
+        let (block_stats, top_vals, top_ids, probe_out, k_clamped) = self
+            .encode_reduce_vocab_shard(
+                &mut enc,
+                &mut uniforms,
+                scores,
+                n_rows,
+                cols,
+                col_offset,
+                k_block,
+                inv_temp,
+                probe_buf,
+                n_probes,
+            )?;
+        uniforms.finish_pass_batching(&mut enc);
 
         // Pack all compact reduction outputs into a single pooled StagingArena (1 map_async).
         let total_hint = block_stats.byte_size()
@@ -893,6 +1107,9 @@ impl Ops {
                 (stats_vec, vals_vec, ids_vec, probes_vec)
             })
             .await?;
+        if let Some(pout) = probe_out {
+            pout.destroy_transient();
+        }
 
         Ok(ShardReduction {
             stats: stats_vec,
@@ -994,11 +1211,44 @@ impl Ops {
     }
 
     /// Sharded GPU lens read: applies `lm_head` shard-by-shard (+ optional softcap), reduces
-    /// `logsumexp` + top-k + `probe_token_ids` on GPU, and merges exact probabilities without
-    /// pulling `[n_rows, vocab_size]` to the host.
+    /// `logsumexp` + top-k + `probe_token_ids` on GPU in ONE `CommandEncoder`, ONE `ComputePass`,
+    /// ONE `queue.submit()`, and ONE pooled `StagingArena` `map_async()`.
     #[allow(clippy::too_many_arguments)]
     pub async fn vocab_lens_read_async(
         &self,
+        normed_vectors: &Tensor,
+        lm_head: &Matrix,
+        final_softcap: Option<f32>,
+        top_k: usize,
+        probe_token_ids: &[u32],
+    ) -> Result<LensReadResult> {
+        let mut uniforms = self.new_uniform_arena();
+        uniforms.enable_pass_batching();
+        let encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vocab-lens-read"),
+            });
+        self.finish_vocab_lens_read_async(
+            encoder,
+            uniforms,
+            normed_vectors,
+            lm_head,
+            final_softcap,
+            top_k,
+            probe_token_ids,
+        )
+        .await
+    }
+
+    /// Encode all `lm_head` shards + reduction into an existing `encoder` + `uniforms`, submit
+    /// ONCE, and read back ONCE via a single pooled `StagingArena`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn finish_vocab_lens_read_async(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        mut uniforms: crate::device::PooledUniformArena,
         normed_vectors: &Tensor,
         lm_head: &Matrix,
         final_softcap: Option<f32>,
@@ -1026,7 +1276,10 @@ impl Ops {
             None
         };
 
-        let mut shard_outputs = Vec::with_capacity(lm_head.chunks.len());
+        uniforms.enable_pass_batching();
+        let mut staged_tensors: Vec<(Tensor, Tensor, Tensor, Option<Tensor>, usize)> =
+            Vec::with_capacity(lm_head.chunks.len());
+        let mut total_hint = 0u64;
         for chunk in &lm_head.chunks {
             let shard_mat = Matrix {
                 rows: chunk.rows,
@@ -1040,34 +1293,87 @@ impl Ops {
                     cols: chunk.cols,
                 }],
             };
-            let mut uniforms = self.new_uniform_arena();
-            let mut enc = self
-                .ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("lens-shard-matmul"),
-                });
-            let mut shard_logits =
-                self.linear(&mut enc, &mut uniforms, normed_vectors, &shard_mat, None)?;
+            let mut shard_logits = self.linear(
+                &mut encoder,
+                &mut uniforms,
+                normed_vectors,
+                &shard_mat,
+                None,
+            )?;
             if let Some(cap) = final_softcap {
-                shard_logits = self.softcap(&mut enc, &mut uniforms, &shard_logits, cap)?;
+                shard_logits = self.softcap(&mut encoder, &mut uniforms, &shard_logits, cap)?;
             }
-            uniforms.upload();
-            self.ctx.queue.submit([enc.finish()]);
+            let (st, tv, ti, po, kb) = self.encode_reduce_vocab_shard(
+                &mut encoder,
+                &mut uniforms,
+                &shard_logits,
+                n_rows,
+                chunk.rows,
+                chunk.row_start,
+                k_per_blk,
+                1.0,
+                probe_buf.as_ref(),
+                probe_token_ids.len(),
+            )?;
+            total_hint += st.byte_size()
+                + tv.byte_size()
+                + ti.byte_size()
+                + po.as_ref().map_or(0, Tensor::byte_size);
+            staged_tensors.push((st, tv, ti, po, kb));
+        }
 
-            let reduced = self
-                .reduce_vocab_shard_async(
-                    &shard_logits,
-                    n_rows,
-                    chunk.rows,
-                    chunk.row_start,
-                    k_per_blk,
-                    1.0,
-                    probe_buf.as_ref(),
-                    probe_token_ids.len(),
-                )
-                .await?;
-            shard_outputs.push(reduced);
+        uniforms.finish_pass_batching(&mut encoder);
+        let mut arena = self.new_staging_arena(total_hint);
+        let mut slices = Vec::with_capacity(staged_tensors.len());
+        for (st, tv, ti, po, kb) in &staged_tensors {
+            let sl_st = arena.stage_copy(&mut encoder, st.buffer(), 0, st.byte_size());
+            let sl_tv = arena.stage_copy(&mut encoder, tv.buffer(), 0, tv.byte_size());
+            let sl_ti = arena.stage_copy(&mut encoder, ti.buffer(), 0, ti.byte_size());
+            let sl_po = po
+                .as_ref()
+                .map(|p| arena.stage_copy(&mut encoder, p.buffer(), 0, p.byte_size()));
+            slices.push((sl_st, sl_tv, sl_ti, sl_po, *kb));
+        }
+
+        uniforms.upload();
+        self.ctx.queue.submit([encoder.finish()]);
+
+        let shard_outputs: Vec<ShardReduction> = arena
+            .map_and_read_async(|chunks| {
+                slices
+                    .into_iter()
+                    .map(|(sl_st, sl_tv, sl_ti, sl_po, kb)| ShardReduction {
+                        stats: bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(
+                            chunks, sl_st,
+                        ))
+                        .to_vec(),
+                        top_vals: bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(
+                            chunks, sl_tv,
+                        ))
+                        .to_vec(),
+                        top_ids: bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(
+                            chunks, sl_ti,
+                        ))
+                        .to_vec(),
+                        probes: match sl_po {
+                            Some(sl) => bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(
+                                chunks, sl,
+                            ))
+                            .to_vec(),
+                            None => Vec::new(),
+                        },
+                        k_blk: kb,
+                    })
+                    .collect()
+            })
+            .await?;
+        for (_, _, _, po, _) in staged_tensors {
+            if let Some(p) = po {
+                p.destroy_transient();
+            }
+        }
+        if let Some(pb) = probe_buf {
+            pb.destroy_transient();
         }
 
         let merged =
@@ -1129,18 +1435,22 @@ impl Ops {
             bgl_storage(2, true),
             bgl_storage(3, false),
         ];
-        let cached = self.kernels.get_or_compile_with_layout(
-            "lens-matvec-row",
-            LENS_MATVEC_ROW_WGSL,
-            "main",
-            &entries,
-        );
+        let use_sg32 = d.is_multiple_of(4) && self.ctx.can_use_subgroup_32_exact();
+        let (label, wgsl, rows_per_wg) = if use_sg32 {
+            ("lens-matvec-row-sg32", lens_matvec_row_sg32_wgsl(), 8usize)
+        } else {
+            ("lens-matvec-row", LENS_MATVEC_ROW_WGSL, 4usize)
+        };
+        let cached = self
+            .kernels
+            .get_or_compile_with_layout(label, wgsl, "main", &entries);
         let row_bytes = (d * std::mem::size_of::<f32>()) as u64;
 
         for (l, mat_opt) in lens_matrices.iter().enumerate() {
             let Some(mat) = mat_opt else {
                 let off = (l as u64) * row_bytes;
                 if row_bytes > 0 {
+                    uniforms.flush_compute_pass(encoder);
                     encoder.copy_buffer_to_buffer(
                         vectors.buffer(),
                         off,
@@ -1163,7 +1473,7 @@ impl Ops {
                 )));
             }
             for chunk in &mat.chunks {
-                let (wx, wy, grid_x) = dispatch_rows(chunk.rows.div_ceil(4));
+                let (wx, wy, grid_x) = dispatch_rows(chunk.rows.div_ceil(rows_per_wg));
                 if wx == 0 {
                     continue;
                 }
@@ -1182,7 +1492,7 @@ impl Ops {
                     .ctx
                     .device
                     .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("lens-matvec-row"),
+                        label: Some(label),
                         layout: &cached.bind_group_layout,
                         entries: &[
                             wgpu::BindGroupEntry {
@@ -1203,10 +1513,7 @@ impl Ops {
                             },
                         ],
                     });
-                let mut pass = self.begin_pass(encoder, "lens-matvec-row");
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bg, &[uo]);
-                pass.dispatch_workgroups(wx, wy, 1);
+                self.dispatch_1(encoder, uniforms, label, &cached, bg, uo, wx, wy);
             }
         }
         Ok(mapped)
@@ -1310,19 +1617,8 @@ impl Ops {
             DType::U32,
         );
 
-        let stats_entries = [
-            bgl_uniform_dynamic(0),
-            bgl_storage(1, true),
-            bgl_storage(2, false),
-            bgl_storage(3, false),
-            bgl_storage(4, false),
-        ];
-        let stats_pipe = self.kernels.get_or_compile_with_layout(
-            "vocab-block-stats-topk",
-            VOCAB_BLOCK_STATS_TOPK_WGSL,
-            "main",
-            &stats_entries,
-        );
+        uniforms.enable_pass_batching();
+        let stats_pipe = self.vocab_block_stats_pipeline();
         let gather_entries = [
             bgl_uniform_dynamic(0),
             bgl_storage(1, true),
@@ -1414,10 +1710,16 @@ impl Ops {
                             },
                         ],
                     });
-                let mut pass = self.begin_pass(&mut encoder, "ll-vocab-block-stats-topk");
-                pass.set_pipeline(&stats_pipe.pipeline);
-                pass.set_bind_group(0, &bg, &[uo]);
-                pass.dispatch_workgroups(wx, wy, 1);
+                self.dispatch_1(
+                    &mut encoder,
+                    &mut uniforms,
+                    "ll-vocab-block-stats-topk",
+                    &stats_pipe,
+                    bg,
+                    uo,
+                    wx,
+                    wy,
+                );
             }
 
             if let (Some(pbuf), Some(pout), Some(gp)) = (&probe_buf, &probe_out, &gather_pipe) {
@@ -1458,10 +1760,16 @@ impl Ops {
                             },
                         ],
                     });
-                let mut pass = self.begin_pass(&mut encoder, "ll-vocab-gather-cols");
-                pass.set_pipeline(&gp.pipeline);
-                pass.set_bind_group(0, &bg, &[uo]);
-                pass.dispatch_workgroups(wx, wy, 1);
+                self.dispatch_1(
+                    &mut encoder,
+                    &mut uniforms,
+                    "ll-vocab-gather-cols",
+                    gp,
+                    bg,
+                    uo,
+                    wx,
+                    wy,
+                );
             }
 
             if agg_w.is_some() {
@@ -1512,10 +1820,16 @@ impl Ops {
                         },
                     ],
                 });
-            let mut pass = self.begin_pass(&mut encoder, "lens-row-lse");
-            pass.set_pipeline(&pipe.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                &mut encoder,
+                &mut uniforms,
+                "lens-row-lse",
+                &pipe,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
         }
         drop(block_stats);
 
@@ -1582,10 +1896,16 @@ impl Ops {
                         },
                     ],
                 });
-            let mut pass = self.begin_pass(&mut encoder, "lens-merge-per-layer");
-            pass.set_pipeline(&merge_pipe.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                &mut encoder,
+                &mut uniforms,
+                "lens-merge-per-layer",
+                &merge_pipe,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
         }
         drop(blk_top_vals);
         drop(blk_top_ids);
@@ -1603,12 +1923,14 @@ impl Ops {
                 bgl_storage(3, false),
                 bgl_storage(4, false),
             ];
-            let agg_pipe = self.kernels.get_or_compile_with_layout(
-                "lens-agg-block-topk",
-                LENS_AGG_BLOCK_TOPK_WGSL,
-                "main",
-                &agg_entries,
-            );
+            let (agg_label, agg_wgsl) = if self.ctx.can_use_subgroup_32_exact() {
+                ("lens-agg-block-topk-sg32", lens_agg_block_topk_sg32_wgsl())
+            } else {
+                ("lens-agg-block-topk", LENS_AGG_BLOCK_TOPK_WGSL)
+            };
+            let agg_pipe =
+                self.kernels
+                    .get_or_compile_with_layout(agg_label, agg_wgsl, "main", &agg_entries);
 
             for (chunk_logits, chunk_rows, col_offset, blk_offset, nb) in &kept_chunk_logits {
                 let (wx, wy, grid_x) = dispatch_rows(*nb);
@@ -1656,10 +1978,16 @@ impl Ops {
                             },
                         ],
                     });
-                let mut pass = self.begin_pass(&mut encoder, "lens-agg-block-topk");
-                pass.set_pipeline(&agg_pipe.pipeline);
-                pass.set_bind_group(0, &bg, &[uo]);
-                pass.dispatch_workgroups(wx, wy, 1);
+                self.dispatch_1(
+                    &mut encoder,
+                    &mut uniforms,
+                    agg_label,
+                    &agg_pipe,
+                    bg,
+                    uo,
+                    wx,
+                    wy,
+                );
             }
 
             let agg_strengths = self.alloc_tensor("ll-agg-strengths", vec![w], DType::F32);
@@ -1709,10 +2037,16 @@ impl Ops {
                             },
                         ],
                     });
-                let mut pass = self.begin_pass(&mut encoder, "lens-agg-merge");
-                pass.set_pipeline(&merge_pipe.pipeline);
-                pass.set_bind_group(0, &bg, &[uo]);
-                pass.dispatch_workgroups(1, 1, 1);
+                self.dispatch_1(
+                    &mut encoder,
+                    &mut uniforms,
+                    "lens-agg-merge",
+                    &merge_pipe,
+                    bg,
+                    uo,
+                    1,
+                    1,
+                );
             }
             drop(agg_blk_vals);
             drop(agg_blk_ids);
@@ -1770,10 +2104,16 @@ impl Ops {
                             },
                         ],
                     });
-                let mut pass = self.begin_pass(&mut encoder, "lens-agg-gather-probs");
-                pass.set_pipeline(&agg_gather_pipe.pipeline);
-                pass.set_bind_group(0, &bg, &[uo]);
-                pass.dispatch_workgroups(wx, wy, 1);
+                self.dispatch_1(
+                    &mut encoder,
+                    &mut uniforms,
+                    "lens-agg-gather-probs",
+                    &agg_gather_pipe,
+                    bg,
+                    uo,
+                    wx,
+                    wy,
+                );
             }
             drop(kept_chunk_logits);
             Some((w, agg_ids, agg_strengths, agg_layer_probs))
@@ -1781,7 +2121,8 @@ impl Ops {
             None
         };
 
-        // Stage every compact output into ONE pooled StagingArena, submit ONCE, map ONCE.
+        // Flush single ComputePass and stage every compact output into ONE pooled StagingArena.
+        uniforms.finish_pass_batching(&mut encoder);
         let mut hint = row_lse.byte_size()
             + final_top_ids.byte_size()
             + final_top_probs.byte_size()
@@ -1931,7 +2272,34 @@ impl Ops {
             None
         };
 
-        let mut shard_outputs = Vec::with_capacity(embed_tokens.chunks.len());
+        let mut uniforms = self.new_uniform_arena();
+        uniforms.enable_pass_batching();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("slens-all-shards"),
+            });
+        let aff_entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, false),
+            bgl_storage(2, true),
+            bgl_storage(3, true),
+            bgl_storage(4, true),
+        ];
+        let aff_cached = self.kernels.get_or_compile_with_layout(
+            "footprint-affine",
+            FOOTPRINT_AFFINE_WGSL,
+            "main",
+            &aff_entries,
+        );
+        let mask_buf = mask_t
+            .as_ref()
+            .map(|t| t.buffer())
+            .unwrap_or(&self.ctx.dummy_storage);
+
+        let mut staged_tensors = Vec::with_capacity(embed_tokens.chunks.len());
+        let mut total_hint = 0u64;
         for chunk in &embed_tokens.chunks {
             let shard_mat = Matrix {
                 rows: chunk.rows,
@@ -1945,30 +2313,10 @@ impl Ops {
                     cols: chunk.cols,
                 }],
             };
-            let mut uniforms = self.new_uniform_arena();
-            let mut enc = self
-                .ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("slens-shard"),
-                });
             let shard_scores = self.linear(&mut enc, &mut uniforms, u_vectors, &shard_mat, None)?;
 
             // Apply (scale_e * dot - u_dot_mean) * inv_denom and mask excluded IDs in-place
             {
-                let entries = [
-                    bgl_uniform_dynamic(0),
-                    bgl_storage(1, false),
-                    bgl_storage(2, true),
-                    bgl_storage(3, true),
-                    bgl_storage(4, true),
-                ];
-                let cached = self.kernels.get_or_compile_with_layout(
-                    "footprint-affine",
-                    FOOTPRINT_AFFINE_WGSL,
-                    "main",
-                    &entries,
-                );
                 let u = FootprintAffineUniforms {
                     n_rows: n_rows as u32,
                     cols: chunk.rows as u32,
@@ -1980,16 +2328,12 @@ impl Ops {
                     _pad2: 0,
                 };
                 let (uc, uo) = uniforms.push(&u);
-                let mask_buf = mask_t
-                    .as_ref()
-                    .map(|t| t.buffer())
-                    .unwrap_or(&self.ctx.dummy_storage);
                 let bg = self
                     .ctx
                     .device
                     .create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("footprint-affine"),
-                        layout: &cached.bind_group_layout,
+                        layout: &aff_cached.bind_group_layout,
                         entries: &[
                             wgpu::BindGroupEntry {
                                 binding: 0,
@@ -2014,28 +2358,93 @@ impl Ops {
                         ],
                     });
                 let (wx, wy) = dispatch_2d(n_rows * chunk.rows, 256);
-                let mut pass = self.begin_pass(&mut enc, "footprint-affine");
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bg, &[uo]);
-                pass.dispatch_workgroups(wx, wy, 1);
+                self.dispatch_1(
+                    &mut enc,
+                    &mut uniforms,
+                    "footprint-affine",
+                    &aff_cached,
+                    bg,
+                    uo,
+                    wx,
+                    wy,
+                );
             }
 
-            uniforms.upload();
-            self.ctx.queue.submit([enc.finish()]);
+            let (st, tv, ti, po, kb) = self.encode_reduce_vocab_shard(
+                &mut enc,
+                &mut uniforms,
+                &shard_scores,
+                n_rows,
+                chunk.rows,
+                chunk.row_start,
+                k_per_blk,
+                1.0,
+                probe_buf.as_ref(),
+                probe_token_ids.len(),
+            )?;
+            total_hint += st.byte_size()
+                + tv.byte_size()
+                + ti.byte_size()
+                + po.as_ref().map_or(0, Tensor::byte_size);
+            staged_tensors.push((st, tv, ti, po, kb));
+        }
 
-            let reduced = self
-                .reduce_vocab_shard_async(
-                    &shard_scores,
-                    n_rows,
-                    chunk.rows,
-                    chunk.row_start,
-                    k_per_blk,
-                    1.0,
-                    probe_buf.as_ref(),
-                    probe_token_ids.len(),
-                )
-                .await?;
-            shard_outputs.push(reduced);
+        uniforms.finish_pass_batching(&mut enc);
+        let mut arena = self.new_staging_arena(total_hint);
+        let mut slices = Vec::with_capacity(staged_tensors.len());
+        for (st, tv, ti, po, kb) in &staged_tensors {
+            let sl_st = arena.stage_copy(&mut enc, st.buffer(), 0, st.byte_size());
+            let sl_tv = arena.stage_copy(&mut enc, tv.buffer(), 0, tv.byte_size());
+            let sl_ti = arena.stage_copy(&mut enc, ti.buffer(), 0, ti.byte_size());
+            let sl_po = po
+                .as_ref()
+                .map(|p| arena.stage_copy(&mut enc, p.buffer(), 0, p.byte_size()));
+            slices.push((sl_st, sl_tv, sl_ti, sl_po, *kb));
+        }
+        uniforms.upload();
+        self.ctx.queue.submit([enc.finish()]);
+
+        let shard_outputs: Vec<ShardReduction> = arena
+            .map_and_read_async(|chunks| {
+                slices
+                    .into_iter()
+                    .map(|(sl_st, sl_tv, sl_ti, sl_po, kb)| ShardReduction {
+                        stats: bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(
+                            chunks, sl_st,
+                        ))
+                        .to_vec(),
+                        top_vals: bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(
+                            chunks, sl_tv,
+                        ))
+                        .to_vec(),
+                        top_ids: bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(
+                            chunks, sl_ti,
+                        ))
+                        .to_vec(),
+                        probes: match sl_po {
+                            Some(sl) => bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(
+                                chunks, sl,
+                            ))
+                            .to_vec(),
+                            None => Vec::new(),
+                        },
+                        k_blk: kb,
+                    })
+                    .collect()
+            })
+            .await?;
+        for (_, _, _, po, _) in staged_tensors {
+            if let Some(p) = po {
+                p.destroy_transient();
+            }
+        }
+        u_dot_mean_t.destroy_transient();
+        inv_denom_t.destroy_transient();
+        if let Some(mt) = mask_t {
+            mt.destroy_transient();
+        }
+        if let Some(pb) = probe_buf {
+            pb.destroy_transient();
         }
 
         let merged =
@@ -2308,40 +2717,31 @@ impl Ops {
             pass.dispatch_workgroups(wx, wy, 1);
         }
 
-        let st_ids = self
-            .ctx
-            .create_staging_read_buffer("tu-ids-stg", out_ids.byte_size());
-        let st_scores = self
-            .ctx
-            .create_staging_read_buffer("tu-scores-stg", out_scores.byte_size());
-        let st_raw = self
-            .ctx
-            .create_staging_read_buffer("tu-raw-stg", out_raw.byte_size());
-        enc.copy_buffer_to_buffer(out_ids.buffer(), 0, &st_ids, 0, out_ids.byte_size());
-        enc.copy_buffer_to_buffer(
-            out_scores.buffer(),
-            0,
-            &st_scores,
-            0,
-            out_scores.byte_size(),
-        );
-        enc.copy_buffer_to_buffer(out_raw.buffer(), 0, &st_raw, 0, out_raw.byte_size());
+        let total_hint = out_ids.byte_size() + out_scores.byte_size() + out_raw.byte_size();
+        let mut arena = self.new_staging_arena(total_hint);
+        let sl_ids = arena.stage_copy(&mut enc, out_ids.buffer(), 0, out_ids.byte_size());
+        let sl_scores = arena.stage_copy(&mut enc, out_scores.buffer(), 0, out_scores.byte_size());
+        let sl_raw = arena.stage_copy(&mut enc, out_raw.buffer(), 0, out_raw.byte_size());
 
         uniforms.upload();
         self.ctx.queue.submit([enc.finish()]);
 
-        let all_ids = self
-            .ctx
-            .read_staging_u32_async(&st_ids, out_ids.numel())
+        let (all_ids, all_scores, all_raw) = arena
+            .map_and_read_async(|chunks| {
+                (
+                    bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(chunks, sl_ids))
+                        .to_vec(),
+                    bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl_scores))
+                        .to_vec(),
+                    bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl_raw))
+                        .to_vec(),
+                )
+            })
             .await?;
-        let all_scores = self
-            .ctx
-            .read_staging_f32_async(&st_scores, out_scores.numel())
-            .await?;
-        let all_raw = self
-            .ctx
-            .read_staging_f32_async(&st_raw, out_raw.numel())
-            .await?;
+        sp_t.destroy_transient();
+        if let Some(s) = sn_t {
+            s.destroy_transient();
+        }
 
         let mut pos_ids = Vec::with_capacity(n_rows * k);
         let mut pos_scores = Vec::with_capacity(n_rows * k);
@@ -2372,16 +2772,16 @@ impl Ops {
         })
     }
 
-    /// Gather rows `row_ids` from a resident (f32 or packed-f16, possibly row-sharded) GPU `Matrix`
-    /// into `[row_ids.len(), cols]` f32 (exact dequantized values).
-    pub async fn gather_matrix_rows_async(
+    /// Encode a row gather into an existing `encoder` + `uniforms` (batched), pushing transient
+    /// index buffers into `transients`.
+    fn encode_gather_matrix_rows(
         &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
         matrix: &Matrix,
         row_ids: &[u32],
-    ) -> Result<Vec<f32>> {
-        if row_ids.is_empty() {
-            return Ok(Vec::new());
-        }
+        transients: &mut Vec<Tensor>,
+    ) -> Result<Tensor> {
         for &r in row_ids {
             if (r as usize) >= matrix.rows {
                 return Err(MelatoninError::ShapeMismatch(format!(
@@ -2392,15 +2792,6 @@ impl Ops {
         }
         let ids_t = Tensor::from_u32_slice(&self.ctx, "mgr-ids", vec![row_ids.len()], row_ids)?;
         let out = self.alloc_tensor("mgr-out", vec![row_ids.len(), matrix.cols], DType::F32);
-
-        let mut uniforms = self.new_uniform_arena();
-        let mut enc = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("matrix-gather-rows"),
-            });
-
         let is_q4 = matrix.dtype == WeightDtype::Q4F32;
         let cached = if is_q4 {
             let entries = [
@@ -2503,33 +2894,31 @@ impl Ops {
                         ],
                     })
             };
-            let mut pass = self.begin_pass(&mut enc, "matrix-gather-rows");
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "matrix-gather-rows",
+                &cached,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
         }
-
-        let staging = self
-            .ctx
-            .create_staging_read_buffer("mgr-stg", out.byte_size());
-        enc.copy_buffer_to_buffer(out.buffer(), 0, &staging, 0, out.byte_size());
-        uniforms.upload();
-        self.ctx.queue.submit([enc.finish()]);
-        let rows = self.ctx.read_staging_f32_async(&staging, out.numel()).await;
-        ids_t.destroy_transient();
-        rows
+        transients.push(ids_t);
+        Ok(out)
     }
 
-    /// Gather columns `col_ids` from a resident GPU `Matrix` `[rows, cols]` into
-    /// `[col_ids.len(), rows]` f32 (each column becomes a row of length `rows`).
-    pub async fn gather_matrix_cols_async(
+    /// Encode a column gather into an existing `encoder` + `uniforms` (batched), pushing transient
+    /// index buffers into `transients`.
+    fn encode_gather_matrix_cols(
         &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
         matrix: &Matrix,
         col_ids: &[u32],
-    ) -> Result<Vec<f32>> {
-        if col_ids.is_empty() {
-            return Ok(Vec::new());
-        }
+        transients: &mut Vec<Tensor>,
+    ) -> Result<Tensor> {
         for &c in col_ids {
             if (c as usize) >= matrix.cols {
                 return Err(MelatoninError::ShapeMismatch(format!(
@@ -2540,15 +2929,6 @@ impl Ops {
         }
         let ids_t = Tensor::from_u32_slice(&self.ctx, "mgc-ids", vec![col_ids.len()], col_ids)?;
         let out = self.alloc_tensor("mgc-out", vec![col_ids.len(), matrix.rows], DType::F32);
-
-        let mut uniforms = self.new_uniform_arena();
-        let mut enc = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("matrix-gather-cols"),
-            });
-
         let is_q4 = matrix.dtype == WeightDtype::Q4F32;
         let cached = if is_q4 {
             let entries = [
@@ -2651,21 +3031,149 @@ impl Ops {
                         ],
                     })
             };
-            let mut pass = self.begin_pass(&mut enc, "matrix-gather-cols");
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[uo]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            self.dispatch_1(
+                encoder,
+                uniforms,
+                "matrix-gather-cols",
+                &cached,
+                bg,
+                uo,
+                wx,
+                wy,
+            );
+        }
+        transients.push(ids_t);
+        Ok(out)
+    }
+
+    /// Execute a batch of row/column matrix gathers and/or tensor readbacks in ONE `ComputePass`,
+    /// ONE `queue.submit()`, and ONE pooled `StagingArena` `map_async()`.
+    pub(crate) async fn gather_matrix_batch_async(
+        &self,
+        jobs: &[GatherJob<'_>],
+    ) -> Result<Vec<Vec<f32>>> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut uniforms = self.new_uniform_arena();
+        uniforms.enable_pass_batching();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("matrix-gather-batch"),
+            });
+        let mut transients: Vec<Tensor> = Vec::new();
+        let mut outputs: Vec<Option<Tensor>> = Vec::with_capacity(jobs.len());
+        let mut total_hint = 0u64;
+
+        for job in jobs {
+            let out_opt = match *job {
+                GatherJob::Rows(mat, ids) => {
+                    if ids.is_empty() {
+                        None
+                    } else {
+                        let t = self.encode_gather_matrix_rows(
+                            &mut enc,
+                            &mut uniforms,
+                            mat,
+                            ids,
+                            &mut transients,
+                        )?;
+                        total_hint += t.byte_size();
+                        Some(t)
+                    }
+                }
+                GatherJob::Cols(mat, ids) => {
+                    if ids.is_empty() {
+                        None
+                    } else {
+                        let t = self.encode_gather_matrix_cols(
+                            &mut enc,
+                            &mut uniforms,
+                            mat,
+                            ids,
+                            &mut transients,
+                        )?;
+                        total_hint += t.byte_size();
+                        Some(t)
+                    }
+                }
+                GatherJob::Tensor(t) => {
+                    if t.numel() == 0 {
+                        None
+                    } else {
+                        total_hint += t.byte_size();
+                        Some(t.clone())
+                    }
+                }
+            };
+            outputs.push(out_opt);
         }
 
-        let staging = self
-            .ctx
-            .create_staging_read_buffer("mgc-stg", out.byte_size());
-        enc.copy_buffer_to_buffer(out.buffer(), 0, &staging, 0, out.byte_size());
+        uniforms.finish_pass_batching(&mut enc);
+        let mut arena = self.new_staging_arena(total_hint);
+        let mut slices = Vec::with_capacity(outputs.len());
+        for out_opt in &outputs {
+            slices.push(
+                out_opt
+                    .as_ref()
+                    .map(|t| arena.stage_copy(&mut enc, t.buffer(), 0, t.byte_size())),
+            );
+        }
         uniforms.upload();
         self.ctx.queue.submit([enc.finish()]);
-        let rows = self.ctx.read_staging_f32_async(&staging, out.numel()).await;
-        ids_t.destroy_transient();
-        rows
+
+        let res = arena
+            .map_and_read_async(|chunks| {
+                slices
+                    .into_iter()
+                    .map(|sl_opt| match sl_opt {
+                        Some(sl) if sl.byte_len > 0 => {
+                            bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl))
+                                .to_vec()
+                        }
+                        _ => Vec::new(),
+                    })
+                    .collect()
+            })
+            .await;
+        for t in transients {
+            t.destroy_transient();
+        }
+        res
+    }
+
+    /// Gather rows `row_ids` from a resident (f32 or packed-f16, possibly row-sharded) GPU `Matrix`
+    /// into `[row_ids.len(), cols]` f32 (exact dequantized values).
+    pub async fn gather_matrix_rows_async(
+        &self,
+        matrix: &Matrix,
+        row_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        if row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut batch = self
+            .gather_matrix_batch_async(&[GatherJob::Rows(matrix, row_ids)])
+            .await?;
+        Ok(batch.pop().unwrap_or_default())
+    }
+
+    /// Gather columns `col_ids` from a resident GPU `Matrix` `[rows, cols]` into
+    /// `[col_ids.len(), rows]` f32 (each column becomes a row of length `rows`).
+    pub async fn gather_matrix_cols_async(
+        &self,
+        matrix: &Matrix,
+        col_ids: &[u32],
+    ) -> Result<Vec<f32>> {
+        if col_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut batch = self
+            .gather_matrix_batch_async(&[GatherJob::Cols(matrix, col_ids)])
+            .await?;
+        Ok(batch.pop().unwrap_or_default())
     }
 
     /// Compute every head's write Gram matrix `[n_heads, head_dim, head_dim]` directly on GPU from
@@ -2965,7 +3473,10 @@ impl Ops {
         enc.copy_buffer_to_buffer(gram_out.buffer(), 0, &staging, 0, gram_out.byte_size());
         uniforms.upload();
         self.ctx.queue.submit([enc.finish()]);
-        let result = self.ctx.read_staging_f32_async(&staging, gram_out.numel()).await;
+        let result = self
+            .ctx
+            .read_staging_f32_async(&staging, gram_out.numel())
+            .await;
         ids_t.destroy_transient();
         if let Some(gt) = gamma_t {
             gt.destroy_transient();
@@ -3325,6 +3836,145 @@ impl Ops {
         Ok(result)
     }
 
+    /// Encode GPU-accelerated sampling from the last row of `logits` directly into an existing
+    /// batched `CommandEncoder` + `HookRunner::staging`, flushing the batched compute pass and
+    /// all deferred hook reads so forward + sampling execute in ONE `ComputePass`, ONE
+    /// `queue.submit()`, and ONE `map_async()`.
+    pub(crate) fn encode_sample_next_with_runner(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        logits: &Tensor,
+        params: SampleParams,
+        runner: &mut crate::ops::hook_ops::HookRunner<'_>,
+    ) -> Result<PendingSampleSlices> {
+        let shape = logits.shape();
+        let vocab = *shape.last().ok_or_else(|| {
+            MelatoninError::ShapeMismatch("sample_next expects logits of rank >= 1".into())
+        })?;
+        let n_rows = logits.numel() / vocab.max(1);
+        if n_rows == 0 || vocab == 0 {
+            return Err(MelatoninError::ShapeMismatch("empty logits tensor".into()));
+        }
+        let last_row = if n_rows == 1 {
+            logits.reshape(vec![1, vocab])?
+        } else {
+            let row_bytes = (vocab * 4) as u64;
+            let src_off = ((n_rows - 1) as u64) * row_bytes;
+            let t = self.alloc_tensor("sample-last-row", vec![1, vocab], DType::F32);
+            uniforms.flush_compute_pass(encoder);
+            encoder.copy_buffer_to_buffer(logits.buffer(), src_off, t.buffer(), 0, row_bytes);
+            t
+        };
+
+        let greedy = params.temperature <= 0.0;
+        let inv_temp = if greedy {
+            1.0
+        } else {
+            1.0 / params.temperature
+        };
+        let pool_k = if greedy {
+            params.return_top_k.max(1).min(vocab)
+        } else {
+            let want = if params.top_k == 0 { 256 } else { params.top_k };
+            want.max(params.return_top_k).clamp(1, vocab)
+        };
+        let k_clamped = pool_k.clamp(1, 256).min(vocab);
+        let block_cols = 2048usize;
+        let n_blocks = vocab.div_ceil(block_cols).max(1);
+
+        let block_stats = self.alloc_tensor("vb-stats", vec![n_blocks * 4], DType::F32);
+        let top_vals = self.alloc_tensor("vb-tvals", vec![n_blocks * k_clamped], DType::F32);
+        let top_ids = self.alloc_tensor("vb-tids", vec![n_blocks * k_clamped], DType::U32);
+
+        let cached = self.vocab_block_stats_pipeline();
+        let (wx, wy, grid_x) = dispatch_rows(n_blocks);
+        let u = VocabBlockUniforms {
+            n_rows: 1,
+            cols: vocab as u32,
+            k: k_clamped as u32,
+            n_blocks: n_blocks as u32,
+            block_cols: block_cols as u32,
+            col_offset: 0,
+            inv_temp,
+            grid_x,
+            blk_offset: 0,
+            total_blocks: n_blocks as u32,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let (uc, uo) = uniforms.push(&u);
+        let bg = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vocab-block-stats-topk"),
+                layout: &cached.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.binding(uc),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: last_row.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: block_stats.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: top_vals.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: top_ids.buffer().as_entire_binding(),
+                    },
+                ],
+            });
+        self.dispatch_1(
+            encoder,
+            uniforms,
+            "vocab-block-stats-topk",
+            &cached,
+            bg,
+            uo,
+            wx,
+            wy,
+        );
+
+        // Flush the single ComputePass (forward + sampling) and all deferred hook copies!
+        runner.flush_deferred_reads(encoder, uniforms);
+        uniforms.finish_pass_batching(encoder);
+
+        let sl_stats =
+            runner
+                .staging
+                .stage_copy(encoder, block_stats.buffer(), 0, block_stats.byte_size());
+        let sl_vals =
+            runner
+                .staging
+                .stage_copy(encoder, top_vals.buffer(), 0, top_vals.byte_size());
+        let sl_ids = runner
+            .staging
+            .stage_copy(encoder, top_ids.buffer(), 0, top_ids.byte_size());
+        // Keep pooled buffers pinned until map_async completes
+        runner.deferred_destroy.push(block_stats);
+        runner.deferred_destroy.push(top_vals);
+        runner.deferred_destroy.push(top_ids);
+
+        Ok(PendingSampleSlices {
+            vocab,
+            n_blocks,
+            k_blk: k_clamped,
+            sl_stats,
+            sl_vals,
+            sl_ids,
+            params,
+        })
+    }
+
     /// GPU-accelerated sampling from the last position of `logits [1, T, V]` (or `[1, V]`):
     /// computes exact full-vocab logsumexp, entropy, and top-k candidates on GPU, applies
     /// temperature, top-k, and top-p nucleus filtering, and draws deterministically from `seed`.
@@ -3378,77 +4028,7 @@ impl Ops {
             .reduce_vocab_shard_async(&last_row, 1, vocab, 0, k_per_blk, inv_temp, None, 0)
             .await?;
         let merged = Self::merge_vocab_reductions(1, pool_k, 0, &[reduced]);
-        let lse = merged.lse[0];
-        let entropy = merged.entropy[0];
-
-        let ret_k = params.return_top_k.min(merged.top_ids.len());
-        let top_ids = merged.top_ids[..ret_k].to_vec();
-        let top_probs: Vec<f32> = merged.top_vals[..ret_k]
-            .iter()
-            .map(|&v| (v - lse).exp())
-            .collect();
-
-        if greedy {
-            let token_id = merged.top_ids[0];
-            let logprob = merged.top_vals[0] - lse;
-            return Ok(SampleResult {
-                token_id,
-                logprob,
-                entropy,
-                top_ids,
-                top_probs,
-            });
-        }
-
-        // Top-k + Top-p nucleus filtering over the sorted candidate pool
-        let active_k = if params.top_k == 0 {
-            merged.top_ids.len()
-        } else {
-            params.top_k.min(merged.top_ids.len())
-        };
-        let mut probs: Vec<f64> = merged.top_vals[..active_k]
-            .iter()
-            .map(|&v| ((v - lse) as f64).exp())
-            .collect();
-        let sum_all: f64 = probs.iter().sum();
-        if sum_all > 0.0 {
-            for p in &mut probs {
-                *p /= sum_all;
-            }
-        }
-        // Apply top-p nucleus cutoff (always keep at least 1 token)
-        let mut keep = active_k;
-        if params.top_p < 1.0 && params.top_p > 0.0 {
-            let mut cum = 0.0f64;
-            for (i, &p) in probs.iter().enumerate() {
-                cum += p;
-                if cum >= params.top_p as f64 {
-                    keep = i + 1;
-                    break;
-                }
-            }
-        }
-        let kept_sum: f64 = probs[..keep].iter().sum();
-        let u = murmur3_f32(params.seed) as f64 * kept_sum;
-        let mut acc = 0.0f64;
-        let mut chosen = keep - 1;
-        for (i, &p) in probs[..keep].iter().enumerate() {
-            acc += p;
-            if u < acc {
-                chosen = i;
-                break;
-            }
-        }
-        let token_id = merged.top_ids[chosen];
-        let logprob = merged.top_vals[chosen] - lse;
-
-        Ok(SampleResult {
-            token_id,
-            logprob,
-            entropy,
-            top_ids,
-            top_probs,
-        })
+        Ok(finalize_sample_from_merged(&merged, params))
     }
 
     /// Exact device-side top-K selection on the last row of a GPU logits tensor (`[V]` or `[..., V]`),
@@ -3907,13 +4487,6 @@ impl Ops {
         let count_buf = self.ctx.create_storage_buffer("topk-cnt", 4);
         let out_ids_buf = self.ctx.create_storage_buffer("topk-ids", cap_bytes);
         let out_vals_buf = self.ctx.create_storage_buffer("topk-vals", cap_bytes);
-        let count_stg = self.ctx.create_staging_read_buffer("topk-cnt-stg", 4);
-        let ids_stg = self
-            .ctx
-            .create_staging_read_buffer("topk-ids-stg", cap_bytes);
-        let vals_stg = self
-            .ctx
-            .create_staging_read_buffer("topk-vals-stg", cap_bytes);
 
         let mut uniforms = self.new_uniform_arena();
         let u = LogitsThresholdGatherUniforms {
@@ -3970,21 +4543,29 @@ impl Ops {
             pass.set_bind_group(0, &bg, &[uo]);
             pass.dispatch_workgroups(wx_v, wy_v, 1);
         }
-        enc.copy_buffer_to_buffer(&count_buf, 0, &count_stg, 0, 4);
-        enc.copy_buffer_to_buffer(&out_ids_buf, 0, &ids_stg, 0, cap_bytes);
-        enc.copy_buffer_to_buffer(&out_vals_buf, 0, &vals_stg, 0, cap_bytes);
+        let mut arena = self.new_staging_arena(4 + 2 * cap_bytes);
+        let sl_cnt = arena.stage_copy(&mut enc, &count_buf, 0, 4);
+        let sl_ids = arena.stage_copy(&mut enc, &out_ids_buf, 0, cap_bytes);
+        let sl_vals = arena.stage_copy(&mut enc, &out_vals_buf, 0, cap_bytes);
         uniforms.upload();
         self.ctx.queue.submit([enc.finish()]);
 
-        let actual_count =
-            (self.ctx.read_staging_u32_async(&count_stg, 1).await?[0] as usize).min(gather_cap);
-        let raw_ids = self
-            .ctx
-            .read_staging_u32_async(&ids_stg, actual_count)
-            .await?;
-        let raw_vals = self
-            .ctx
-            .read_staging_f32_async(&vals_stg, actual_count)
+        let (raw_ids, raw_vals) = arena
+            .map_and_read_async(|chunks| {
+                let actual_count =
+                    (bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(chunks, sl_cnt))[0]
+                        as usize)
+                        .min(gather_cap);
+                let ids =
+                    bytemuck::cast_slice::<u8, u32>(StagingArena::slice_bytes(chunks, sl_ids))
+                        [..actual_count]
+                        .to_vec();
+                let vals =
+                    bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl_vals))
+                        [..actual_count]
+                        .to_vec();
+                (ids, vals)
+            })
             .await?;
 
         let mut pairs: Vec<(u32, f32)> = raw_ids.into_iter().zip(raw_vals).collect();

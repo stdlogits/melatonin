@@ -1,7 +1,7 @@
 /**
  * `@stdlogits/melatonin` — WebGPU interpretability engine for browser & native.
  */
-import { WasmGpuContext, WasmLensMatrix, WasmModel, WasmPreparedHookProgram, WasmSae, WasmSession } from "./wasm/melatonin_wasm.js";
+import { WasmCpuSession, WasmGpuContext, WasmLensMatrix, WasmModel, WasmPreparedHookProgram, WasmSae, WasmSession } from "./wasm/melatonin_wasm.js";
 import { HttpRangeWeightSource, InMemoryWeightSource, LoadProgress, WeightSource, streamMlcWeightsToBuilder, streamWeightsToBuilder } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamMlcWeightsToBuilder, streamWeightsToBuilder, };
@@ -20,6 +20,27 @@ export type { LoadProgress, WeightSource };
  * - `"q4f32"`: auto-selected for MLC `q4f32_1` checkpoints (4-bit matrices with `f32` scales and `f32` norms).
  */
 export type WeightDtype = "f16" | "f32" | "q4f32";
+/** Execution backend selection (`"auto"` tries WebGPU first and falls back to WASM SIMD128 CPU). */
+export type MelatoninBackend = "auto" | "webgpu" | "cpu";
+export interface InitMelatoninOptions {
+    wasmModuleOrUrl?: URL | string | BufferSource;
+    /** Execution backend preference (`"auto"` default: uses WebGPU when available, else WASM SIMD128 CPU). */
+    backend?: MelatoninBackend;
+}
+export interface FastGenerateOptions {
+    maxNewTokens: number;
+    /** `<= 0` (default `0`) uses GPU-autonomous multi-step greedy batching. */
+    temperature?: number;
+    topK?: number;
+    topP?: number;
+    seed?: number;
+    /** Stop immediately once any token ID in this list is generated. */
+    eosTokenIds?: number[] | Uint32Array;
+    /** Optional persistent KV/recurrent session (for multi-turn chat or prompt caching). */
+    session?: MelatoninSession;
+    /** Optional streaming token callback; return `false` to stop generation early. */
+    onToken?: (tokenId: number) => boolean | void;
+}
 /** Current supported `HookProgram` wire format version (matches `melatonin_core::HOOK_PROGRAM_WIRE_VERSION`). */
 export declare const HOOK_PROGRAM_WIRE_VERSION = 1;
 /** Bitmask flag in `HookContext::flags` indicating a cold sequence start (`pos_offset == 0 && phase == prefill`). */
@@ -89,6 +110,16 @@ export interface LoadModelOptions {
     context?: MelatoninContext;
     /** Optional progress callback during streaming weight upload. */
     onProgress?: (progress: LoadProgress) => void;
+    /**
+     * Enable the zero-interpretability fast path (`false` default: full interpretability).
+     *
+     * When `true`, `forward`, `sampleNext`, `generateGreedy`, and `generateFast` strip all
+     * interpretability hooks/sites/caches and run fused single-ComputePass FlashAttention prefill +
+     * pre-compiled zero-allocation `FastDecodePlan` decode with GPU-autonomous greedy batching.
+     */
+    fastPath?: boolean;
+    /** Execution backend preference (`"auto"` default: WebGPU with seamless WASM SIMD128 CPU fallback). */
+    backend?: MelatoninBackend;
 }
 export type LogitsMode = "all" | "last" | "none" | {
     positions: number[];
@@ -313,11 +344,16 @@ export interface SampleResult {
     topProbs: Float32Array;
     reads: Record<string, TensorRead>;
 }
-/** Initialize the wasm module and request a WebGPU adapter & device. */
-export declare function initMelatonin(wasmModuleOrUrl?: URL | string | BufferSource): Promise<MelatoninContext>;
+/**
+ * Initialize the wasm module and request a WebGPU adapter & device (or fall back to the
+ * pure-Rust WASM SIMD128 CPU engine when `backend: "cpu"` or when WebGPU is unavailable
+ * under `backend: "auto"`).
+ */
+export declare function initMelatonin(wasmModuleOrUrlOrOptions?: URL | string | BufferSource | InitMelatoninOptions): Promise<MelatoninContext>;
 export declare class MelatoninContext {
     /** @internal */
-    readonly _inner: WasmGpuContext;
+    readonly _inner: WasmGpuContext | null;
+    readonly backend: "webgpu" | "cpu";
     readonly adapterInfo: AdapterInfo;
     /** Resolves once with `{ reason, message }` when the underlying WebGPU device is lost. */
     readonly deviceLost: Promise<DeviceLostInfo>;
@@ -325,8 +361,14 @@ export declare class MelatoninContext {
     private readonly _lostListeners;
     private readonly _oomListeners;
     private _oomPumpActive;
-    constructor(inner: WasmGpuContext, adapterInfo?: AdapterInfo);
+    constructor(inner: WasmGpuContext | null, adapterInfo?: AdapterInfo);
+    /** @internal */
+    static _createCpu(): MelatoninContext;
+    private _requireGpu;
     get adapterName(): string;
+    get hasSubgroups(): boolean;
+    get hasShaderF16(): boolean;
+    get runtimeSubgroupSize(): number;
     get maxStorageBufferBindingSize(): number;
     get maxBufferSize(): number;
     get isDeviceLost(): boolean;
@@ -485,8 +527,12 @@ export declare class MelatoninSae {
 }
 export declare class MelatoninSession {
     /** @internal */
-    readonly _inner: WasmSession;
-    constructor(inner: WasmSession);
+    readonly _inner: WasmSession | null;
+    /** @internal */
+    readonly _cpuInner: WasmCpuSession | null;
+    readonly backend: "webgpu" | "cpu";
+    constructor(inner: WasmSession | WasmCpuSession, backend?: "webgpu" | "cpu");
+    private _requireGpu;
     get pos(): number;
     get step(): number;
     reset(): void;
@@ -504,12 +550,20 @@ export declare class MelatoninSession {
 }
 export declare class MelatoninModel {
     private readonly inner;
+    private readonly cpuInner;
     private readonly ctx;
+    readonly backend: "webgpu" | "cpu";
     readonly info: ModelInfo;
     private constructor();
+    private _requireGpu;
+    /** Whether the zero-interpretability fast path is currently enabled (`true` always on CPU backend). */
+    get fastPath(): boolean;
+    /** Toggle the zero-interpretability fast path at runtime (WebGPU backend). */
+    setFastPath(enabled: boolean): void;
     /**
      * Load a model by streaming tensors from any `WeightSource` (HTTP range, OPFS, or in-memory)
-     * directly into WebGPU buffers.
+     * directly into WebGPU buffers (or pure-Rust WASM SIMD128 CPU RAM when `backend: "cpu"` or
+     * WebGPU is unavailable under `backend: "auto"`).
      *
      * Automatically detects published MLC `q4f32_1` repositories (`tensor-cache.json` +
      * `mlc-chat-config.json` + `params_shard_*.bin`) vs Hugging Face safetensors checkpoints
@@ -534,6 +588,14 @@ export declare class MelatoninModel {
     prepareHooksFromWire(json: string, buffers?: ArrayLike<Float32Array | number[]>): PreparedHookProgram;
     forward(tokens: number[] | Uint32Array, options?: ForwardOptions): Promise<ForwardOutput>;
     generateGreedy(prompt: number[] | Uint32Array, maxNewTokens: number, hooks?: HookProgram): Promise<Uint32Array>;
+    /**
+     * High-throughput zero-interpretability generation (works on both WebGPU and WASM SIMD128 CPU).
+     *
+     * On WebGPU, always executes the fused single-ComputePass fast path with GPU-autonomous
+     * multi-step greedy batching when `temperature <= 0`, streaming tokens via `onToken` and
+     * optionally persisting KV/recurrent state across turns in `session`.
+     */
+    generateFast(prompt: number[] | Uint32Array, options: FastGenerateOptions): Promise<Uint32Array>;
     /**
      * Upload a `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens projection matrix
      * once onto WebGPU for zero-upload reuse in `lensRead` and `sLensFootprint`.

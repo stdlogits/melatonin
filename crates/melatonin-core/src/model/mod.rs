@@ -7,12 +7,21 @@ pub mod qwen3_5;
 pub mod qwen3_moe;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a process-unique monotonic identifier for a loaded model instance.
+pub(crate) fn next_model_id() -> u64 {
+    NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use serde::{Deserialize, Serialize};
 
 use crate::cache::Session;
 use crate::device::GpuContext;
 use crate::error::{MelatoninError, Result};
+use crate::fast::FastGenerateOptions;
 use crate::hooks::{
     ForwardOutput, HookProgram, HostForwardOutput, LogitsMode, PreparedHookProgram,
 };
@@ -288,6 +297,38 @@ impl LoadedModel {
         Self::load(ctx, &source)
     }
 
+    /// Load a model with `fast_path` enabled (strips all interpretability overhead).
+    pub fn load_fast(ctx: Arc<GpuContext>, source: &dyn WeightSource) -> Result<Self> {
+        Ok(Self::load(ctx, source)?.with_fast_path(true))
+    }
+
+    /// Enable or disable the zero-interpretability fast path on this model.
+    ///
+    /// When `true`, `forward_*`, `sample_next_*`, `generate_greedy_*`, and `generate_fast_*`
+    /// bypass all interpretability sites/hooks/caches and execute fused single-`ComputePass`
+    /// FlashAttention prefill + pre-compiled zero-allocation `FastDecodePlan` decode.
+    /// Passing non-empty hooks while `fast_path` is enabled returns `MelatoninError::InvalidHook`.
+    pub fn set_fast_path(&self, enabled: bool) {
+        match self {
+            LoadedModel::Qwen3(m) => m.fast_path.store(enabled, Ordering::Relaxed),
+            LoadedModel::Decoder(m) => m.fast_path.store(enabled, Ordering::Relaxed),
+        }
+    }
+
+    /// Builder-style helper to enable or disable `fast_path`.
+    pub fn with_fast_path(self, enabled: bool) -> Self {
+        self.set_fast_path(enabled);
+        self
+    }
+
+    /// Returns `true` if the zero-interpretability fast path is enabled.
+    pub fn is_fast_path(&self) -> bool {
+        match self {
+            LoadedModel::Qwen3(m) => m.fast_path.load(Ordering::Relaxed),
+            LoadedModel::Decoder(m) => m.fast_path.load(Ordering::Relaxed),
+        }
+    }
+
     pub fn ops(&self) -> &Arc<Ops> {
         match self {
             LoadedModel::Qwen3(m) => &m.ops,
@@ -380,6 +421,17 @@ impl LoadedModel {
         logits_mode: &LogitsMode,
     ) -> Result<ForwardOutput> {
         self.ctx().check_not_lost()?;
+        if self.is_fast_path() {
+            return crate::fast::fast_forward_with_logits_async(
+                self,
+                input_ids,
+                batch_size,
+                session,
+                hooks,
+                logits_mode,
+            )
+            .await;
+        }
         match self {
             LoadedModel::Qwen3(m) => {
                 m.forward_with_logits_async(input_ids, batch_size, session, hooks, logits_mode)
@@ -428,6 +480,15 @@ impl LoadedModel {
         max_new_tokens: usize,
         hooks: &HookProgram,
     ) -> Result<Vec<u32>> {
+        if self.is_fast_path() {
+            return crate::fast::fast_generate_greedy_async(
+                self,
+                prompt_ids,
+                max_new_tokens,
+                hooks,
+            )
+            .await;
+        }
         match self {
             LoadedModel::Qwen3(m) => {
                 m.generate_greedy_async(prompt_ids, max_new_tokens, hooks)
@@ -438,6 +499,28 @@ impl LoadedModel {
                     .await
             }
         }
+    }
+
+    /// High-throughput zero-interpretability generation (works regardless of `is_fast_path()`,
+    /// always bypassing hooks and interpretability caches for maximum speed).
+    pub async fn generate_fast_async(
+        &self,
+        prompt_ids: &[u32],
+        session: Option<&mut Session>,
+        opts: FastGenerateOptions,
+        on_token: Option<&mut dyn FnMut(u32) -> bool>,
+    ) -> Result<Vec<u32>> {
+        crate::fast::fast_generate_async(self, prompt_ids, session, opts, on_token).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn generate_fast_blocking(
+        &self,
+        prompt_ids: &[u32],
+        session: Option<&mut Session>,
+        opts: FastGenerateOptions,
+    ) -> Result<Vec<u32>> {
+        pollster::block_on(self.generate_fast_async(prompt_ids, session, opts, None))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -587,6 +670,18 @@ impl LoadedModel {
         read_logits: bool,
     ) -> Result<HostForwardOutput> {
         self.ctx().check_not_lost()?;
+        if self.is_fast_path() {
+            return crate::fast::fast_forward_to_host_async(
+                self,
+                input_ids,
+                batch_size,
+                session,
+                hooks,
+                logits_mode,
+                read_logits,
+            )
+            .await;
+        }
         match self {
             LoadedModel::Qwen3(m) => {
                 m.forward_to_host_async(
@@ -708,11 +803,12 @@ impl LoadedModel {
     ) -> Result<LensReadResult> {
         let ops = self.ops();
         let mut uniforms = ops.new_uniform_arena();
+        uniforms.enable_pass_batching();
         let mut enc = ops
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("lens-pre-unembed"),
+                label: Some("lens-read-fused"),
             });
         let mapped = if let Some(mat) = lens_matrix {
             ops.linear(&mut enc, &mut uniforms, vectors, mat, None)?
@@ -720,10 +816,11 @@ impl LoadedModel {
             vectors.clone()
         };
         let normed = self.apply_final_norm(&mut enc, &mut uniforms, &mapped)?;
-        uniforms.upload();
-        ops.ctx.queue.submit([enc.finish()]);
+        drop(mapped);
 
-        ops.vocab_lens_read_async(
+        ops.finish_vocab_lens_read_async(
+            enc,
+            uniforms,
             &normed,
             self.lm_head(),
             self.final_logit_softcapping(),
@@ -860,6 +957,7 @@ impl LoadedModel {
             Tensor::from_f32_slice(self.ctx(), "lens-layers-vecs", vec![n_layers, d], vectors)?;
         let ops = self.ops();
         let mut uniforms = ops.new_uniform_arena();
+        uniforms.enable_pass_batching();
         let mut encoder = ops
             .ctx
             .device
@@ -1402,9 +1500,16 @@ impl LoadedModel {
         match self {
             LoadedModel::Qwen3(m) => {
                 let (gate_m, up_m, down_m) = m.layer_mlp_matrices(layer)?;
-                let gate = ops.gather_matrix_rows_async(gate_m, neuron_ids).await?;
-                let up = ops.gather_matrix_rows_async(up_m, neuron_ids).await?;
-                let down = ops.gather_matrix_cols_async(down_m, neuron_ids).await?;
+                let mut res = ops
+                    .gather_matrix_batch_async(&[
+                        crate::ops::interp::GatherJob::Rows(gate_m, neuron_ids),
+                        crate::ops::interp::GatherJob::Rows(up_m, neuron_ids),
+                        crate::ops::interp::GatherJob::Cols(down_m, neuron_ids),
+                    ])
+                    .await?;
+                let down = res.pop().unwrap_or_default();
+                let up = res.pop().unwrap_or_default();
+                let gate = res.pop().unwrap_or_default();
                 Ok(NeuronWeights {
                     d_model,
                     gate: Some(gate),
@@ -1426,9 +1531,16 @@ impl LoadedModel {
                         down_proj,
                         ..
                     } => {
-                        let gate = ops.gather_matrix_rows_async(gate_proj, neuron_ids).await?;
-                        let up = ops.gather_matrix_rows_async(up_proj, neuron_ids).await?;
-                        let down = ops.gather_matrix_cols_async(down_proj, neuron_ids).await?;
+                        let mut res = ops
+                            .gather_matrix_batch_async(&[
+                                crate::ops::interp::GatherJob::Rows(gate_proj, neuron_ids),
+                                crate::ops::interp::GatherJob::Rows(up_proj, neuron_ids),
+                                crate::ops::interp::GatherJob::Cols(down_proj, neuron_ids),
+                            ])
+                            .await?;
+                        let down = res.pop().unwrap_or_default();
+                        let up = res.pop().unwrap_or_default();
+                        let gate = res.pop().unwrap_or_default();
                         Ok(NeuronWeights {
                             d_model,
                             gate: Some(gate),
@@ -1439,8 +1551,14 @@ impl LoadedModel {
                     decoder::MlpLayer::DenseUngated {
                         fc_proj, out_proj, ..
                     } => {
-                        let up = ops.gather_matrix_rows_async(fc_proj, neuron_ids).await?;
-                        let down = ops.gather_matrix_cols_async(out_proj, neuron_ids).await?;
+                        let mut res = ops
+                            .gather_matrix_batch_async(&[
+                                crate::ops::interp::GatherJob::Rows(fc_proj, neuron_ids),
+                                crate::ops::interp::GatherJob::Cols(out_proj, neuron_ids),
+                            ])
+                            .await?;
+                        let down = res.pop().unwrap_or_default();
+                        let up = res.pop().unwrap_or_default();
                         Ok(NeuronWeights {
                             d_model,
                             gate: None,
@@ -1594,9 +1712,7 @@ impl LoadedModel {
                 })?;
                 match &blk.mixer {
                     decoder::MixerLayer::SoftmaxAttn(a) => (&a.o_proj, a.n_heads, a.head_dim),
-                    decoder::MixerLayer::GatedDeltaNet(dn) => {
-                        (&dn.out_proj, dn.n_v_heads, dn.d_v)
-                    }
+                    decoder::MixerLayer::GatedDeltaNet(dn) => (&dn.out_proj, dn.n_v_heads, dn.d_v),
                 }
             }
         };
@@ -1637,7 +1753,10 @@ impl LoadedModel {
             decoder::MixerLayer::SoftmaxAttn(a) => {
                 let q_has_gate = matches!(
                     &a.qkv,
-                    decoder::QkvProjection::Separate { q_has_gate: true, .. }
+                    decoder::QkvProjection::Separate {
+                        q_has_gate: true,
+                        ..
+                    }
                 );
                 if !q_has_gate && a.attn_gate.is_none() {
                     return Err(MelatoninError::Unsupported(format!(
@@ -1734,10 +1853,18 @@ impl LoadedModel {
                         o_cols.push(h * (hd as u32) + c as u32);
                     }
                 }
-                let q = ops.gather_matrix_rows_async(q_m, &q_rows).await?;
-                let k = ops.gather_matrix_rows_async(k_m, &kv_rows).await?;
-                let v = ops.gather_matrix_rows_async(v_m, &kv_rows).await?;
-                let o = ops.gather_matrix_cols_async(o_m, &o_cols).await?;
+                let mut res = ops
+                    .gather_matrix_batch_async(&[
+                        crate::ops::interp::GatherJob::Rows(q_m, &q_rows),
+                        crate::ops::interp::GatherJob::Rows(k_m, &kv_rows),
+                        crate::ops::interp::GatherJob::Rows(v_m, &kv_rows),
+                        crate::ops::interp::GatherJob::Cols(o_m, &o_cols),
+                    ])
+                    .await?;
+                let o = res.pop().unwrap_or_default();
+                let v = res.pop().unwrap_or_default();
+                let k = res.pop().unwrap_or_default();
+                let q = res.pop().unwrap_or_default();
                 Ok(HeadWeights {
                     head_dim: hd,
                     key_dim: hd,
@@ -1787,37 +1914,65 @@ impl LoadedModel {
                             for c in 0..d_v {
                                 let vc = hu * d_v + c;
                                 o_cols.push(vc as u32);
-                                v_rows.push(if fused { (2 * key_width + vc) as u32 } else { vc as u32 });
+                                v_rows.push(if fused {
+                                    (2 * key_width + vc) as u32
+                                } else {
+                                    vc as u32
+                                });
                                 v_tap_idx.push(2 * key_width + vc);
                             }
                             for c in 0..d_k {
                                 let kc = kh * d_k + c;
                                 q_rows.push(kc as u32);
-                                k_rows.push(if fused { (key_width + kc) as u32 } else { kc as u32 });
+                                k_rows.push(if fused {
+                                    (key_width + kc) as u32
+                                } else {
+                                    kc as u32
+                                });
                                 q_tap_idx.push(kc);
                                 k_tap_idx.push(key_width + kc);
                             }
                         }
-                        let o = ops.gather_matrix_cols_async(&dn.out_proj, &o_cols).await?;
-                        let (mut q, mut k, mut v) = match &dn.qkv {
+                        let (mut q, mut k, mut v, o, conv_raw) = match &dn.qkv {
                             decoder::DeltaNetQkv::Fused(m) => {
-                                let q = ops.gather_matrix_rows_async(m, &q_rows).await?;
-                                let k = ops.gather_matrix_rows_async(m, &k_rows).await?;
-                                let v = ops.gather_matrix_rows_async(m, &v_rows).await?;
-                                (q, k, v)
+                                let mut res = ops
+                                    .gather_matrix_batch_async(&[
+                                        crate::ops::interp::GatherJob::Rows(m, &q_rows),
+                                        crate::ops::interp::GatherJob::Rows(m, &k_rows),
+                                        crate::ops::interp::GatherJob::Rows(m, &v_rows),
+                                        crate::ops::interp::GatherJob::Cols(&dn.out_proj, &o_cols),
+                                        crate::ops::interp::GatherJob::Tensor(&dn.conv_weight),
+                                    ])
+                                    .await?;
+                                let conv = res.pop().unwrap_or_default();
+                                let o = res.pop().unwrap_or_default();
+                                let v = res.pop().unwrap_or_default();
+                                let k = res.pop().unwrap_or_default();
+                                let q = res.pop().unwrap_or_default();
+                                (q, k, v, o, conv)
                             }
                             decoder::DeltaNetQkv::Separate {
                                 q_proj,
                                 k_proj,
                                 v_proj,
                             } => {
-                                let q = ops.gather_matrix_rows_async(q_proj, &q_rows).await?;
-                                let k = ops.gather_matrix_rows_async(k_proj, &k_rows).await?;
-                                let v = ops.gather_matrix_rows_async(v_proj, &v_rows).await?;
-                                (q, k, v)
+                                let mut res = ops
+                                    .gather_matrix_batch_async(&[
+                                        crate::ops::interp::GatherJob::Rows(q_proj, &q_rows),
+                                        crate::ops::interp::GatherJob::Rows(k_proj, &k_rows),
+                                        crate::ops::interp::GatherJob::Rows(v_proj, &v_rows),
+                                        crate::ops::interp::GatherJob::Cols(&dn.out_proj, &o_cols),
+                                        crate::ops::interp::GatherJob::Tensor(&dn.conv_weight),
+                                    ])
+                                    .await?;
+                                let conv = res.pop().unwrap_or_default();
+                                let o = res.pop().unwrap_or_default();
+                                let v = res.pop().unwrap_or_default();
+                                let k = res.pop().unwrap_or_default();
+                                let q = res.pop().unwrap_or_default();
+                                (q, k, v, o, conv)
                             }
                         };
-                        let conv_raw = dn.conv_weight.to_vec_f32_async(&ops.ctx).await?;
                         let ks = dn.conv_kernel_size;
                         let n_ch = conv_raw.len() / ks.max(1);
                         let mut taps = vec![1.0f32; n_ch];
@@ -1879,9 +2034,7 @@ impl LoadedModel {
                         o_cols.push(h * (hd as u32) + c as u32);
                     }
                 }
-                let o = ops.gather_matrix_cols_async(&a.o_proj, &o_cols).await?;
-
-                let (q, k, v) = match &a.qkv {
+                let (q, k, v, o) = match &a.qkv {
                     decoder::QkvProjection::Separate {
                         q_proj,
                         k_proj,
@@ -1900,7 +2053,6 @@ impl LoadedModel {
                                 kv_rows.push((kv_h * hd + c) as u32);
                             }
                         }
-                        let q = ops.gather_matrix_rows_async(q_proj, &q_rows).await?;
                         // Resolve KV matrices (following kv_shared_source for Gemma 4 E2B if needed)
                         let (k_mat, v_mat): (&Matrix, &Matrix) = if let Some(kp) = k_proj {
                             let vp = if *k_eq_v {
@@ -1935,9 +2087,19 @@ impl LoadedModel {
                                 "layer {layer} has no k_proj"
                             )));
                         };
-                        let k = ops.gather_matrix_rows_async(k_mat, &kv_rows).await?;
-                        let v = ops.gather_matrix_rows_async(v_mat, &kv_rows).await?;
-                        (q, k, v)
+                        let mut res = ops
+                            .gather_matrix_batch_async(&[
+                                crate::ops::interp::GatherJob::Rows(q_proj, &q_rows),
+                                crate::ops::interp::GatherJob::Rows(k_mat, &kv_rows),
+                                crate::ops::interp::GatherJob::Rows(v_mat, &kv_rows),
+                                crate::ops::interp::GatherJob::Cols(&a.o_proj, &o_cols),
+                            ])
+                            .await?;
+                        let o = res.pop().unwrap_or_default();
+                        let v = res.pop().unwrap_or_default();
+                        let k = res.pop().unwrap_or_default();
+                        let q = res.pop().unwrap_or_default();
+                        (q, k, v, o)
                     }
                     decoder::QkvProjection::Fused {
                         qkv_proj,
@@ -1966,10 +2128,19 @@ impl LoadedModel {
                                 }
                             }
                         }
-                        let q = ops.gather_matrix_rows_async(qkv_proj, &q_rows).await?;
-                        let k = ops.gather_matrix_rows_async(qkv_proj, &k_rows).await?;
-                        let v = ops.gather_matrix_rows_async(qkv_proj, &v_rows).await?;
-                        (q, k, v)
+                        let mut res = ops
+                            .gather_matrix_batch_async(&[
+                                crate::ops::interp::GatherJob::Rows(qkv_proj, &q_rows),
+                                crate::ops::interp::GatherJob::Rows(qkv_proj, &k_rows),
+                                crate::ops::interp::GatherJob::Rows(qkv_proj, &v_rows),
+                                crate::ops::interp::GatherJob::Cols(&a.o_proj, &o_cols),
+                            ])
+                            .await?;
+                        let o = res.pop().unwrap_or_default();
+                        let v = res.pop().unwrap_or_default();
+                        let k = res.pop().unwrap_or_default();
+                        let q = res.pop().unwrap_or_default();
+                        (q, k, v, o)
                     }
                 };
                 Ok(HeadWeights {
@@ -2014,11 +2185,15 @@ impl LoadedModel {
                     }
                 }
                 let o = ops.gather_matrix_cols_async(&dn.out_proj, unit_ids).await?;
-                let gate = ops.gather_matrix_rows_async(&dn.in_proj_z, unit_ids).await?;
+                let gate = ops
+                    .gather_matrix_rows_async(&dn.in_proj_z, unit_ids)
+                    .await?;
                 let mut value = match &dn.qkv {
                     decoder::DeltaNetQkv::Fused(mat) => {
-                        let v_rows: Vec<u32> =
-                            unit_ids.iter().map(|&u| (2 * key_width) as u32 + u).collect();
+                        let v_rows: Vec<u32> = unit_ids
+                            .iter()
+                            .map(|&u| (2 * key_width) as u32 + u)
+                            .collect();
                         ops.gather_matrix_rows_async(mat, &v_rows).await?
                     }
                     decoder::DeltaNetQkv::Separate { v_proj, .. } => {
@@ -2513,16 +2688,78 @@ impl LoadedModel {
         prepared: Option<&PreparedHookProgram>,
         params: SampleParams,
     ) -> Result<(SampleResult, ForwardOutput)> {
-        let out = if let Some(prep) = prepared {
-            self.forward_prepared_with_logits_async(input_ids, 1, session, prep, &LogitsMode::Last)
-                .await?
-                .0
-        } else {
-            self.forward_with_logits_async(input_ids, 1, session, hooks, &LogitsMode::Last)
-                .await?
+        if self.is_fast_path() {
+            if let Some(prep) = prepared
+                && !prep.program().is_empty()
+            {
+                return Err(MelatoninError::InvalidHook(
+                    "cannot run prepared hooks while fast_path is enabled; call set_fast_path(false) for interpretability"
+                        .to_owned(),
+                ));
+            }
+            return crate::fast::fast_sample_next_async(self, input_ids, session, hooks, params)
+                .await;
+        }
+        let ops = self.ops();
+        let mut uniforms = ops.new_uniform_arena();
+        uniforms.enable_pass_batching();
+        let mut encoder = ops
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sample-next-fused"),
+            });
+        let active_hooks = prepared.map(|p| p.program()).unwrap_or(hooks);
+        let (logits, mut runner) = match self {
+            LoadedModel::Qwen3(m) => {
+                let (l, r, _) = m.encode_forward(
+                    input_ids,
+                    1,
+                    session,
+                    active_hooks,
+                    prepared,
+                    &LogitsMode::Last,
+                    64 * 1024,
+                    &mut encoder,
+                    &mut uniforms,
+                    false,
+                )?;
+                (l, r)
+            }
+            LoadedModel::Decoder(m) => m.encode_forward(
+                input_ids,
+                1,
+                session,
+                active_hooks,
+                prepared,
+                &LogitsMode::Last,
+                64 * 1024,
+                &mut encoder,
+                &mut uniforms,
+                false,
+            )?,
         };
-        let sample = self.ops().sample_next_async(&out.logits, params).await?;
-        Ok((sample, out))
+        let pending_sample = ops.encode_sample_next_with_runner(
+            &mut encoder,
+            &mut uniforms,
+            &logits,
+            params,
+            &mut runner,
+        )?;
+        uniforms.upload();
+        ops.ctx.queue.submit([encoder.finish()]);
+
+        let (sample, reads, gpu_cache) = runner
+            .finish_reads_with_extra_async(move |chunks| pending_sample.finalize(chunks))
+            .await?;
+        Ok((
+            sample,
+            ForwardOutput {
+                logits,
+                reads,
+                gpu_cache,
+            },
+        ))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

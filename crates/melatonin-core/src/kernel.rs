@@ -25,6 +25,7 @@ struct PipelineKey {
 }
 
 pub struct CachedPipeline {
+    pub label: String,
     pub pipeline: wgpu::ComputePipeline,
     pub bind_group_layout: wgpu::BindGroupLayout,
 }
@@ -176,6 +177,7 @@ impl KernelCache {
         };
 
         let cached = Arc::new(CachedPipeline {
+            label: label.to_owned(),
             pipeline,
             bind_group_layout,
         });
@@ -240,6 +242,7 @@ impl KernelCache {
             });
 
         let cached = Arc::new(CachedPipeline {
+            label: label.to_owned(),
             pipeline,
             bind_group_layout: bgl,
         });

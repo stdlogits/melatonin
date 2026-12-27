@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -158,6 +158,18 @@ pub struct PendingRead {
     pub tag: String,
     pub shape: Vec<usize>,
     pub slice: StagingSlice,
+    pub numel: usize,
+    pub dtype: DType,
+}
+
+/// Readback deferred until the end of the batched `ComputePass` so read-only hooks never force
+/// mid-forward compute-pass breaks.
+pub(crate) struct DeferredStageCopy {
+    pub tensor: Tensor,
+    pub src_off: u64,
+    pub byte_len: u64,
+    pub tag: String,
+    pub shape: Vec<usize>,
     pub numel: usize,
     pub dtype: DType,
 }
@@ -414,6 +426,10 @@ pub struct HookRunner<'a> {
     pub payload_uploads: usize,
     /// Unpooled transient buffers kept alive through `queue.submit()` and destroyed after readback.
     pub(crate) deferred_destroy: Vec<Tensor>,
+    /// Readbacks deferred to post-pass batch copy so read-only hooks keep a single `ComputePass`.
+    pub(crate) deferred_stage_copies: Vec<DeferredStageCopy>,
+    /// Raw buffer addresses of tensors referenced by `deferred_stage_copies` (must not be mutated in-place).
+    pinned_buf_ptrs: HashSet<usize>,
 }
 
 impl<'a> HookRunner<'a> {
@@ -445,6 +461,8 @@ impl<'a> HookRunner<'a> {
             gpu_cache: HashMap::new(),
             payload_uploads: 0,
             deferred_destroy: Vec::new(),
+            deferred_stage_copies: Vec::new(),
+            pinned_buf_ptrs: HashSet::new(),
         }
     }
 
@@ -476,6 +494,106 @@ impl<'a> HookRunner<'a> {
             gpu_cache: HashMap::new(),
             payload_uploads: 0,
             deferred_destroy: Vec::new(),
+            deferred_stage_copies: Vec::new(),
+            pinned_buf_ptrs: HashSet::new(),
+        }
+    }
+
+    /// Move all collected reads, caches, deferred staging copies, and lifetime pins from a
+    /// block-scoped `local_runner` into `self` before dropping the state-bank borrow.
+    pub(crate) fn absorb_local(&mut self, local: HookRunner<'_>) {
+        self.staging = local.staging;
+        self.pending_reads = local.pending_reads;
+        self.gpu_cache = local.gpu_cache;
+        self.payload_uploads = local.payload_uploads;
+        self.deferred_destroy.extend(local.deferred_destroy);
+        self.deferred_stage_copies
+            .extend(local.deferred_stage_copies);
+        self.pinned_buf_ptrs.extend(local.pinned_buf_ptrs);
+    }
+
+    /// Returns `true` if `tensor`'s underlying GPU buffer is pinned by a deferred readback and
+    /// therefore must not be mutated in-place before `flush_deferred_reads`.
+    #[inline]
+    pub(crate) fn is_buffer_pinned(&self, tensor: &Tensor) -> bool {
+        !self.pinned_buf_ptrs.is_empty()
+            && self
+                .pinned_buf_ptrs
+                .contains(&(tensor.buffer() as *const wgpu::Buffer as usize))
+    }
+
+    /// Flush any batched compute dispatches and record all deferred staging copies in one trailing
+    /// copy block at the end of the forward pass.
+    pub(crate) fn flush_deferred_reads(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+    ) {
+        uniforms.flush_compute_pass(encoder);
+        if self.deferred_stage_copies.is_empty() {
+            return;
+        }
+        for d in self.deferred_stage_copies.drain(..) {
+            let slice = self
+                .staging
+                .stage_copy(encoder, d.tensor.buffer(), d.src_off, d.byte_len);
+            self.pending_reads.push(PendingRead {
+                tag: d.tag,
+                shape: d.shape,
+                slice,
+                numel: d.numel,
+                dtype: d.dtype,
+            });
+            self.deferred_destroy.push(d.tensor);
+        }
+        self.pinned_buf_ptrs.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_or_defer_read(
+        &mut self,
+        tensor: &Tensor,
+        src_off: u64,
+        byte_len: u64,
+        tag: &str,
+        shape: Vec<usize>,
+        numel: usize,
+        dtype: DType,
+        allow_defer: bool,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+    ) {
+        // Defer copies <= 4 MiB while batching so read-only hooks keep a single ComputePass
+        // without inflating peak pool memory on giant prefill tensors.
+        const MAX_DEFER_BYTES: u64 = 4 * 1024 * 1024;
+        if allow_defer
+            && uniforms.is_batching()
+            && byte_len > 0
+            && tensor.byte_size() <= MAX_DEFER_BYTES
+        {
+            self.pinned_buf_ptrs
+                .insert(tensor.buffer() as *const wgpu::Buffer as usize);
+            self.deferred_stage_copies.push(DeferredStageCopy {
+                tensor: tensor.clone(),
+                src_off,
+                byte_len,
+                tag: tag.to_owned(),
+                shape,
+                numel,
+                dtype,
+            });
+        } else {
+            uniforms.flush_compute_pass(encoder);
+            let slice = self
+                .staging
+                .stage_copy(encoder, tensor.buffer(), src_off, byte_len);
+            self.pending_reads.push(PendingRead {
+                tag: tag.to_owned(),
+                shape,
+                slice,
+                numel,
+                dtype,
+            });
         }
     }
 
@@ -600,6 +718,24 @@ impl<'a> HookRunner<'a> {
         })
     }
 
+    /// Fast O(1)-empty check for whether `blocks.{layer}.{suffix}` has any active hook action.
+    #[inline]
+    pub fn has_layer_site(&self, layer: usize, suffix: &str) -> bool {
+        if self.program.is_empty() {
+            return false;
+        }
+        self.has_site(&format!("blocks.{layer}.{suffix}"))
+    }
+
+    /// Fast O(1)-empty check for whether `blocks.{layer}.{suffix}` has any active write hook.
+    #[inline]
+    pub fn has_layer_write(&self, layer: usize, suffix: &str) -> bool {
+        if self.program.is_empty() {
+            return false;
+        }
+        self.has_write(&format!("blocks.{layer}.{suffix}"))
+    }
+
     /// If `site` has active read/cache actions, NO active write actions, and the union of their
     /// selected positions is a strict subset of `0..seq_len`, return those sorted deduplicated
     /// relative positions so derived sites (such as MoE `mlp.act`) can materialize only those rows.
@@ -649,6 +785,9 @@ impl<'a> HookRunner<'a> {
         let Some(actions) = self.program.actions(site) else {
             return Ok(());
         };
+        let has_any_write = actions
+            .iter()
+            .any(|sa| matches!(sa.action, HookAction::Write { .. }) && self.action_is_enabled(sa));
         let has_pre = actions
             .iter()
             .any(|sa| sa.action.is_before_writes() && self.action_is_enabled(sa));
@@ -657,24 +796,48 @@ impl<'a> HookRunner<'a> {
                 if !sa.action.is_before_writes() || !self.action_is_enabled(sa) {
                     continue;
                 }
-                self.exec_action(site, action_idx, sa, tensor, encoder, uniforms)?;
+                self.exec_action(
+                    site,
+                    action_idx,
+                    sa,
+                    tensor,
+                    !has_any_write,
+                    encoder,
+                    uniforms,
+                )?;
             }
         }
         for (action_idx, sa) in actions.iter().enumerate() {
             if sa.action.is_before_writes() || !self.action_is_enabled(sa) {
                 continue;
             }
-            self.exec_action(site, action_idx, sa, tensor, encoder, uniforms)?;
+            let later_write = has_any_write
+                && actions[action_idx + 1..].iter().any(|later| {
+                    !later.action.is_before_writes()
+                        && matches!(later.action, HookAction::Write { .. })
+                        && self.action_is_enabled(later)
+                });
+            self.exec_action(
+                site,
+                action_idx,
+                sa,
+                tensor,
+                !later_write,
+                encoder,
+                uniforms,
+            )?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_action(
         &mut self,
         site: &str,
         action_idx: usize,
         sa: &SiteAction,
         tensor: &Tensor,
+        allow_defer: bool,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformArena,
     ) -> Result<()> {
@@ -685,12 +848,23 @@ impl<'a> HookRunner<'a> {
                 positions,
                 ..
             } => self.exec_read(
-                site, action_idx, tag, tensor, spec, positions, encoder, uniforms,
+                site,
+                action_idx,
+                tag,
+                tensor,
+                spec,
+                positions,
+                allow_defer,
+                encoder,
+                uniforms,
             ),
             HookAction::CacheToGpu {
                 slot, positions, ..
             } => self.exec_cache_to_gpu(site, slot, tensor, positions, encoder, uniforms),
             HookAction::Write { op, positions, .. } => {
+                if self.is_buffer_pinned(tensor) {
+                    self.flush_deferred_reads(encoder, uniforms);
+                }
                 self.exec_write(site, action_idx, tensor, op, positions, encoder, uniforms)
             }
         }
@@ -747,16 +921,18 @@ impl<'a> HookRunner<'a> {
                     ReadSpec::Full => {
                         if is_identity {
                             let byte_len = tensor.byte_size();
-                            let slice =
-                                self.staging
-                                    .stage_copy(encoder, tensor.buffer(), 0, byte_len);
-                            self.pending_reads.push(PendingRead {
-                                tag: tag.to_owned(),
-                                shape: tensor.shape().to_vec(),
-                                slice,
-                                numel: tensor.numel(),
-                                dtype: tensor.dtype(),
-                            });
+                            self.stage_or_defer_read(
+                                tensor,
+                                0,
+                                byte_len,
+                                tag,
+                                tensor.shape().to_vec(),
+                                tensor.numel(),
+                                tensor.dtype(),
+                                true,
+                                encoder,
+                                uniforms,
+                            );
                         } else {
                             let mut out_shape = vec![batch, local_pos.len()];
                             out_shape.extend_from_slice(&trailing);
@@ -776,19 +952,18 @@ impl<'a> HookRunner<'a> {
                                 &local_pos,
                                 tensor.dtype().byte_size(),
                             ) {
-                                let slice = self.staging.stage_copy(
-                                    encoder,
-                                    tensor.buffer(),
+                                self.stage_or_defer_read(
+                                    tensor,
                                     src_off,
                                     byte_len,
-                                );
-                                self.pending_reads.push(PendingRead {
-                                    tag: tag.to_owned(),
-                                    shape: out_shape,
-                                    slice,
+                                    tag,
+                                    out_shape,
                                     numel,
-                                    dtype: tensor.dtype(),
-                                });
+                                    tensor.dtype(),
+                                    true,
+                                    encoder,
+                                    uniforms,
+                                );
                             } else {
                                 let gathered = self.gather_rows(
                                     tensor,
@@ -799,19 +974,19 @@ impl<'a> HookRunner<'a> {
                                     encoder,
                                     uniforms,
                                 )?;
-                                let slice = self.staging.stage_copy(
-                                    encoder,
-                                    gathered.buffer(),
+                                let g_bytes = gathered.byte_size();
+                                self.stage_or_defer_read(
+                                    &gathered,
                                     0,
-                                    gathered.byte_size(),
-                                );
-                                self.pending_reads.push(PendingRead {
-                                    tag: tag.to_owned(),
-                                    shape: out_shape,
-                                    slice,
+                                    g_bytes,
+                                    tag,
+                                    out_shape,
                                     numel,
-                                    dtype: DType::F32,
-                                });
+                                    DType::F32,
+                                    true,
+                                    encoder,
+                                    uniforms,
+                                );
                             }
                         }
                     }
@@ -830,6 +1005,7 @@ impl<'a> HookRunner<'a> {
                             &local_pos,
                             indices,
                             *unit_width,
+                            true,
                             encoder,
                             uniforms,
                         )?;
@@ -845,6 +1021,7 @@ impl<'a> HookRunner<'a> {
                         );
                         let byte_len = tensor.byte_size();
                         if byte_len > 0 {
+                            uniforms.flush_compute_pass(encoder);
                             encoder.copy_buffer_to_buffer(
                                 tensor.buffer(),
                                 0,
@@ -881,6 +1058,7 @@ impl<'a> HookRunner<'a> {
                                 out_shape,
                                 DType::F32,
                             );
+                            uniforms.flush_compute_pass(encoder);
                             encoder.copy_buffer_to_buffer(
                                 gathered.buffer(),
                                 0,
@@ -929,6 +1107,7 @@ impl<'a> HookRunner<'a> {
         tensor: &Tensor,
         spec: &ReadSpec,
         positions: &PositionSpec,
+        allow_defer: bool,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformArena,
     ) -> Result<()> {
@@ -936,16 +1115,18 @@ impl<'a> HookRunner<'a> {
             ReadSpec::Full => {
                 if matches!(positions, PositionSpec::All) {
                     let byte_len = tensor.byte_size();
-                    let slice = self
-                        .staging
-                        .stage_copy(encoder, tensor.buffer(), 0, byte_len);
-                    self.pending_reads.push(PendingRead {
-                        tag: tag.to_owned(),
-                        shape: tensor.shape().to_vec(),
-                        slice,
-                        numel: tensor.numel(),
-                        dtype: tensor.dtype(),
-                    });
+                    self.stage_or_defer_read(
+                        tensor,
+                        0,
+                        byte_len,
+                        tag,
+                        tensor.shape().to_vec(),
+                        tensor.numel(),
+                        tensor.dtype(),
+                        allow_defer,
+                        encoder,
+                        uniforms,
+                    );
                     return Ok(());
                 }
 
@@ -972,6 +1153,7 @@ impl<'a> HookRunner<'a> {
                         });
                         return Ok(());
                     }
+                    uniforms.flush_compute_pass(encoder);
                     let elem_bytes = tensor.dtype().byte_size() as u64;
                     let row_bytes = (t_k as u64) * elem_bytes;
                     let head_stride = (t_q as u64) * row_bytes;
@@ -1045,31 +1227,36 @@ impl<'a> HookRunner<'a> {
                 if let Some((src_off, byte_len)) =
                     contiguous_slice_bytes(batch, seq_len, dim, &pos, tensor.dtype().byte_size())
                 {
-                    let slice =
-                        self.staging
-                            .stage_copy(encoder, tensor.buffer(), src_off, byte_len);
-                    self.pending_reads.push(PendingRead {
-                        tag: tag.to_owned(),
-                        shape: out_shape,
-                        slice,
+                    self.stage_or_defer_read(
+                        tensor,
+                        src_off,
+                        byte_len,
+                        tag,
+                        out_shape,
                         numel,
-                        dtype: tensor.dtype(),
-                    });
+                        tensor.dtype(),
+                        allow_defer,
+                        encoder,
+                        uniforms,
+                    );
                     return Ok(());
                 }
 
                 let gathered =
                     self.gather_rows(tensor, batch, seq_len, dim, &pos, encoder, uniforms)?;
-                let slice =
-                    self.staging
-                        .stage_copy(encoder, gathered.buffer(), 0, gathered.byte_size());
-                self.pending_reads.push(PendingRead {
-                    tag: tag.to_owned(),
-                    shape: out_shape,
-                    slice,
+                let g_bytes = gathered.byte_size();
+                self.stage_or_defer_read(
+                    &gathered,
+                    0,
+                    g_bytes,
+                    tag,
+                    out_shape,
                     numel,
-                    dtype: DType::F32,
-                });
+                    DType::F32,
+                    true,
+                    encoder,
+                    uniforms,
+                );
                 Ok(())
             }
             ReadSpec::Units {
@@ -1089,6 +1276,7 @@ impl<'a> HookRunner<'a> {
                     &pos,
                     indices,
                     *unit_width,
+                    true,
                     encoder,
                     uniforms,
                 )
@@ -1109,6 +1297,7 @@ impl<'a> HookRunner<'a> {
         pos: &[u32],
         indices: &[u32],
         unit_width: u32,
+        allow_defer: bool,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformArena,
     ) -> Result<()> {
@@ -1205,23 +1394,30 @@ impl<'a> HookRunner<'a> {
                 ],
             });
         let (wg_x, wg_y) = dispatch_2d(numel, 256);
-        {
-            let mut pass = self.ops.begin_pass(encoder, "hook-gather-units");
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, &bg, &[u_off]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
+        self.ops.dispatch_1(
+            encoder,
+            uniforms,
+            "hook-gather-units",
+            &cached,
+            bg,
+            u_off,
+            wg_x,
+            wg_y,
+        );
 
-        let slice = self
-            .staging
-            .stage_copy(encoder, gathered.buffer(), 0, gathered.byte_size());
-        self.pending_reads.push(PendingRead {
-            tag: tag.to_owned(),
-            shape: out_shape,
-            slice,
+        let g_bytes = gathered.byte_size();
+        self.stage_or_defer_read(
+            &gathered,
+            0,
+            g_bytes,
+            tag,
+            out_shape,
             numel,
-            dtype: DType::F32,
-        });
+            DType::F32,
+            allow_defer,
+            encoder,
+            uniforms,
+        );
         Ok(())
     }
 
@@ -1243,6 +1439,7 @@ impl<'a> HookRunner<'a> {
             );
             let byte_len = tensor.byte_size();
             if byte_len > 0 {
+                uniforms.flush_compute_pass(encoder);
                 encoder.copy_buffer_to_buffer(tensor.buffer(), 0, copy.buffer(), 0, byte_len);
             }
             self.gpu_cache.insert(slot.to_owned(), copy);
@@ -1272,6 +1469,7 @@ impl<'a> HookRunner<'a> {
                 tensor.dtype(),
             );
             if byte_len > 0 {
+                uniforms.flush_compute_pass(encoder);
                 encoder.copy_buffer_to_buffer(tensor.buffer(), src_off, copy.buffer(), 0, byte_len);
             }
             self.gpu_cache.insert(slot.to_owned(), copy);
@@ -1284,6 +1482,7 @@ impl<'a> HookRunner<'a> {
             out_shape,
             DType::F32,
         );
+        uniforms.flush_compute_pass(encoder);
         encoder.copy_buffer_to_buffer(gathered.buffer(), 0, copy.buffer(), 0, gathered.byte_size());
         self.gpu_cache.insert(slot.to_owned(), copy);
         Ok(())
@@ -1350,10 +1549,16 @@ impl<'a> HookRunner<'a> {
                 ],
             });
         let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
-        let mut pass = self.ops.begin_pass(encoder, "hook-gather-rows");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        self.ops.dispatch_1(
+            encoder,
+            uniforms,
+            "hook-gather-rows",
+            &cached,
+            bg,
+            u_off,
+            wg_x,
+            wg_y,
+        );
         Ok(out)
     }
 
@@ -1449,10 +1654,9 @@ impl<'a> HookRunner<'a> {
                         ],
                     });
                 let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
-                let mut pass = self.ops.begin_pass(encoder, "hook-add");
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bg, &[u_off]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                self.ops.dispatch_1(
+                    encoder, uniforms, "hook-add", &cached, bg, u_off, wg_x, wg_y,
+                );
                 Ok(())
             }
             WriteOp::ProjectOut {
@@ -1557,10 +1761,16 @@ impl<'a> HookRunner<'a> {
                                 },
                             ],
                         });
-                    let mut pass = self.ops.begin_pass(encoder, "hook-project-dots");
-                    pass.set_pipeline(&cached.pipeline);
-                    pass.set_bind_group(0, &bg, &[u_off]);
-                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    self.ops.dispatch_1(
+                        encoder,
+                        uniforms,
+                        "hook-project-dots",
+                        &cached,
+                        bg,
+                        u_off,
+                        wg_x,
+                        wg_y,
+                    );
                 }
 
                 // Pass 2: X_sel -= scale * (coeffs @ W)
@@ -1620,10 +1830,16 @@ impl<'a> HookRunner<'a> {
                             ],
                         });
                     let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
-                    let mut pass = self.ops.begin_pass(encoder, "hook-project-apply");
-                    pass.set_pipeline(&cached.pipeline);
-                    pass.set_bind_group(0, &bg, &[u_off]);
-                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    self.ops.dispatch_1(
+                        encoder,
+                        uniforms,
+                        "hook-project-apply",
+                        &cached,
+                        bg,
+                        u_off,
+                        wg_x,
+                        wg_y,
+                    );
                 }
                 Ok(())
             }
@@ -1826,10 +2042,16 @@ impl<'a> HookRunner<'a> {
                         ],
                     });
                 let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * indices.len() * uw, 256);
-                let mut pass = self.ops.begin_pass(encoder, "hook-scale-shift-units");
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bg, &[u_off]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                self.ops.dispatch_1(
+                    encoder,
+                    uniforms,
+                    "hook-scale-shift-units",
+                    &cached,
+                    bg,
+                    u_off,
+                    wg_x,
+                    wg_y,
+                );
                 Ok(())
             }
             WriteOp::MeanAblateUnits {
@@ -1915,10 +2137,16 @@ impl<'a> HookRunner<'a> {
                             ],
                         });
                     let (wg_x, wg_y) = dispatch_2d(indices.len() * uw, 256);
-                    let mut pass = self.ops.begin_pass(encoder, "hook-unit-means");
-                    pass.set_pipeline(&cached.pipeline);
-                    pass.set_bind_group(0, &bg, &[u_off]);
-                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    self.ops.dispatch_1(
+                        encoder,
+                        uniforms,
+                        "hook-unit-means",
+                        &cached,
+                        bg,
+                        u_off,
+                        wg_x,
+                        wg_y,
+                    );
                 }
 
                 // Pass 2: write means back into selected positions
@@ -2021,10 +2249,16 @@ impl<'a> HookRunner<'a> {
                         ],
                     });
                 let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
-                let mut pass = self.ops.begin_pass(encoder, "hook-patch");
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bg, &[u_off]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                self.ops.dispatch_1(
+                    encoder,
+                    uniforms,
+                    "hook-patch",
+                    &cached,
+                    bg,
+                    u_off,
+                    wg_x,
+                    wg_y,
+                );
                 Ok(())
             }
             WriteOp::CustomWgsl {
@@ -2154,6 +2388,7 @@ impl<'a> HookRunner<'a> {
                     });
 
                 if wg[0] > 0 && wg[1] > 0 && wg[2] > 0 {
+                    uniforms.flush_compute_pass(encoder);
                     let mut pass = self.ops.begin_pass(encoder, "custom-hook");
                     pass.set_pipeline(&cached.pipeline);
                     pass.set_bind_group(0, &bg, &[u_off]);
@@ -2236,10 +2471,16 @@ impl<'a> HookRunner<'a> {
                 ],
             });
         let (wg_x, wg_y) = dispatch_2d(batch * n_pos * n_units * unit_width, 256);
-        let mut pass = self.ops.begin_pass(encoder, "hook-set-units");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        self.ops.dispatch_1(
+            encoder,
+            uniforms,
+            "hook-set-units",
+            &cached,
+            bg,
+            u_off,
+            wg_x,
+            wg_y,
+        );
         Ok(())
     }
 
@@ -2262,20 +2503,37 @@ impl<'a> HookRunner<'a> {
         HashMap<String, ReadResult>,
         HashMap<String, Tensor>,
     )> {
+        self.finish_reads_with_extra_async(move |chunks| match logits_slice {
+            Some(sl) if sl.byte_len > 0 => {
+                bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl)).to_vec()
+            }
+            _ => Vec::new(),
+        })
+        .await
+    }
+
+    /// Asynchronously map the shared `StagingArena` once, running `read_extra` alongside all
+    /// scheduled hook reads, then releasing transient/pinned tensors.
+    pub(crate) async fn finish_reads_with_extra_async<T, F>(
+        self,
+        read_extra: F,
+    ) -> Result<(T, HashMap<String, ReadResult>, HashMap<String, Tensor>)>
+    where
+        F: FnOnce(&[&[u8]]) -> T,
+    {
+        debug_assert!(
+            self.deferred_stage_copies.is_empty(),
+            "finish_reads called with {} unflushed deferred staging copies",
+            self.deferred_stage_copies.len()
+        );
         let pending = self.pending_reads;
         let gpu_cache = self.gpu_cache;
         let deferred_destroy = self.deferred_destroy;
         let ops = self.ops;
-        let (logits_vec, reads) = self
+        let (extra_val, reads) = self
             .staging
             .map_and_read_async(|chunks| {
-                let logits_vec = match logits_slice {
-                    Some(sl) if sl.byte_len > 0 => {
-                        bytemuck::cast_slice::<u8, f32>(StagingArena::slice_bytes(chunks, sl))
-                            .to_vec()
-                    }
-                    _ => Vec::new(),
-                };
+                let extra_val = read_extra(chunks);
                 let mut reads = HashMap::with_capacity(pending.len());
                 for p in pending {
                     let data = if p.numel == 0 || p.slice.byte_len == 0 {
@@ -2298,14 +2556,14 @@ impl<'a> HookRunner<'a> {
                         },
                     );
                 }
-                (logits_vec, reads)
+                (extra_val, reads)
             })
             .await?;
         for t in deferred_destroy {
             t.destroy_transient();
         }
         ops.pool.flush_evicted();
-        Ok((logits_vec, reads, gpu_cache))
+        Ok((extra_val, reads, gpu_cache))
     }
 }
 
@@ -2375,6 +2633,7 @@ impl Ops {
             let row_bytes = (dim * std::mem::size_of::<f32>()) as u64;
             let src_offset = (pos[0] as u64) * row_bytes;
             if row_bytes > 0 {
+                uniforms.flush_compute_pass(encoder);
                 encoder.copy_buffer_to_buffer(
                     tensor.buffer(),
                     src_offset,
@@ -2431,10 +2690,16 @@ impl Ops {
                 ],
             });
         let (wg_x, wg_y) = dispatch_2d(batch * pos.len() * dim, 256);
-        let mut pass = self.begin_pass(encoder, "gather-token-rows");
-        pass.set_pipeline(&cached.pipeline);
-        pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        self.dispatch_1(
+            encoder,
+            uniforms,
+            "gather-token-rows",
+            &cached,
+            bg,
+            u_off,
+            wg_x,
+            wg_y,
+        );
         Ok(out)
     }
 

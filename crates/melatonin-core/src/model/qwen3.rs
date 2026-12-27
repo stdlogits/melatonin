@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde::Deserialize;
 
@@ -89,22 +90,22 @@ impl Qwen3Config {
     }
 }
 
-struct Qwen3LayerWeights {
-    input_layernorm: Tensor,
-    q_proj: Matrix,
-    q_bias: Option<Tensor>,
-    k_proj: Matrix,
-    k_bias: Option<Tensor>,
-    v_proj: Matrix,
-    v_bias: Option<Tensor>,
-    o_proj: Matrix,
-    o_bias: Option<Tensor>,
-    q_norm: Tensor,
-    k_norm: Tensor,
-    post_attention_layernorm: Tensor,
-    gate_proj: Matrix,
-    up_proj: Matrix,
-    down_proj: Matrix,
+pub(crate) struct Qwen3LayerWeights {
+    pub(crate) input_layernorm: Tensor,
+    pub(crate) q_proj: Matrix,
+    pub(crate) q_bias: Option<Tensor>,
+    pub(crate) k_proj: Matrix,
+    pub(crate) k_bias: Option<Tensor>,
+    pub(crate) v_proj: Matrix,
+    pub(crate) v_bias: Option<Tensor>,
+    pub(crate) o_proj: Matrix,
+    pub(crate) o_bias: Option<Tensor>,
+    pub(crate) q_norm: Tensor,
+    pub(crate) k_norm: Tensor,
+    pub(crate) post_attention_layernorm: Tensor,
+    pub(crate) gate_proj: Matrix,
+    pub(crate) up_proj: Matrix,
+    pub(crate) down_proj: Matrix,
 }
 
 pub struct Qwen3Model {
@@ -112,11 +113,13 @@ pub struct Qwen3Model {
     pub config: Qwen3Config,
     info: ModelInfo,
     sites: Vec<SiteDescriptor>,
-    embed_tokens: Matrix,
-    layers: Vec<Qwen3LayerWeights>,
-    norm: Tensor,
-    lm_head: Matrix,
-    inv_freq: Tensor,
+    pub(crate) embed_tokens: Matrix,
+    pub(crate) layers: Vec<Qwen3LayerWeights>,
+    pub(crate) norm: Tensor,
+    pub(crate) lm_head: Matrix,
+    pub(crate) inv_freq: Tensor,
+    pub(crate) fast_path: AtomicBool,
+    pub(crate) unique_id: u64,
 }
 
 fn load_matrix(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> Result<Matrix> {
@@ -260,6 +263,8 @@ impl Qwen3Model {
             norm,
             lm_head,
             inv_freq,
+            fast_path: AtomicBool::new(false),
+            unique_id: crate::model::next_model_id(),
         })
     }
 
@@ -397,7 +402,7 @@ impl Qwen3Model {
 
     /// Encode the full Qwen3 forward pass into `encoder`, returning `(logits_tensor, hook_runner)`.
     #[allow(clippy::too_many_arguments)]
-    fn encode_forward<'a>(
+    pub(crate) fn encode_forward<'a>(
         &'a self,
         input_ids: &[u32],
         batch_size: usize,
@@ -408,6 +413,7 @@ impl Qwen3Model {
         staging_hint: u64,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut crate::device::UniformArena,
+        finish_batch: bool,
     ) -> Result<(Tensor, HookRunner<'a>, usize)> {
         if batch_size == 0 || !input_ids.len().is_multiple_of(batch_size) {
             return Err(MelatoninError::ShapeMismatch(format!(
@@ -475,9 +481,10 @@ impl Qwen3Model {
 
         // Wait: if a hook references `state_slot`, bind from `active_session.state_bank`!
         // We can run the loop with a local runner that borrows `&active_session.state_bank`,
-        // then extract `pending_reads` and `gpu_cache` into a detached runner before mutating
+        // then transfer its collected reads/staging/deferred pins into `runner` before mutating
         // `active_session.pos` / `step`.
-        let (logits, staging, pending_reads, gpu_cache, payload_uploads) = {
+        uniforms.enable_pass_batching();
+        let logits = {
             let mut local_runner = if let Some(prep) = prepared {
                 HookRunner::with_prepared_staging_hint(
                     &self.ops,
@@ -511,167 +518,244 @@ impl Qwen3Model {
             let n_kv_heads = self.info.num_key_value_heads;
             let head_dim = self.info.head_dim;
             let scale = (head_dim as f32).powf(-0.5);
+            let n_layers = self.layers.len();
+            let mut prefetched_ln1: Option<Tensor> = None;
 
             for (l, layer) in self.layers.iter().enumerate() {
                 local_runner.visit_layer(l, "resid_pre", &x, encoder, uniforms)?;
 
-                let ln1 = self.ops.rms_norm(
-                    encoder,
-                    uniforms,
-                    &x,
-                    Some(&layer.input_layernorm),
-                    eps,
-                    RmsNormMode::Standard,
-                )?;
+                let ln1 = if let Some(h) = prefetched_ln1.take() {
+                    h
+                } else {
+                    self.ops.rms_norm(
+                        encoder,
+                        uniforms,
+                        &x,
+                        Some(&layer.input_layernorm),
+                        eps,
+                        RmsNormMode::Standard,
+                    )?
+                };
                 local_runner.visit_layer(l, "ln1.out", &ln1, encoder, uniforms)?;
 
-                let q_proj = self
-                    .ops
-                    .linear(
+                let (q_proj_raw, k_proj_raw, v_proj_raw) = if layer.q_bias.is_none()
+                    && layer.k_bias.is_none()
+                    && layer.v_bias.is_none()
+                    && let Some((yq, yk, yv)) = self.ops.try_fast_qkv_m1(
+                        encoder,
+                        uniforms,
+                        &ln1,
+                        &layer.q_proj,
+                        &layer.k_proj,
+                        &layer.v_proj,
+                    )? {
+                    (yq, yk, yv)
+                } else {
+                    let qp = self.ops.linear(
                         encoder,
                         uniforms,
                         &ln1,
                         &layer.q_proj,
                         layer.q_bias.as_ref(),
-                    )?
-                    .reshape(vec![batch_size, seq_len, n_heads, head_dim])?;
-                let q = self.ops.rms_norm(
-                    encoder,
-                    uniforms,
-                    &q_proj,
-                    Some(&layer.q_norm),
-                    eps,
-                    RmsNormMode::Standard,
-                )?;
-                drop(q_proj);
-                local_runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
-
-                let k_proj = self
-                    .ops
-                    .linear(
+                    )?;
+                    let kp = self.ops.linear(
                         encoder,
                         uniforms,
                         &ln1,
                         &layer.k_proj,
                         layer.k_bias.as_ref(),
-                    )?
-                    .reshape(vec![batch_size, seq_len, n_kv_heads, head_dim])?;
-                let k = self.ops.rms_norm(
-                    encoder,
-                    uniforms,
-                    &k_proj,
-                    Some(&layer.k_norm),
-                    eps,
-                    RmsNormMode::Standard,
-                )?;
-                drop(k_proj);
-                local_runner.visit_layer(l, "attn.k", &k, encoder, uniforms)?;
-
-                let v = self
-                    .ops
-                    .linear(
+                    )?;
+                    let vp = self.ops.linear(
                         encoder,
                         uniforms,
                         &ln1,
                         &layer.v_proj,
                         layer.v_bias.as_ref(),
-                    )?
-                    .reshape(vec![batch_size, seq_len, n_kv_heads, head_dim])?;
+                    )?;
+                    (qp, kp, vp)
+                };
                 drop(ln1);
-                local_runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
 
-                let q_rot = self.ops.rope(
-                    encoder,
-                    uniforms,
-                    &q,
-                    &self.inv_freq,
-                    head_dim,
-                    pos_offset,
-                    1.0,
-                )?;
-                drop(q);
-                local_runner.visit_layer(l, "attn.q_rot", &q_rot, encoder, uniforms)?;
-
-                let k_rot = self.ops.rope(
-                    encoder,
-                    uniforms,
-                    &k,
-                    &self.inv_freq,
-                    head_dim,
-                    pos_offset,
-                    1.0,
-                )?;
-                drop(k);
-                local_runner.visit_layer(l, "attn.k_rot", &k_rot, encoder, uniforms)?;
+                let q_proj = q_proj_raw.reshape(vec![batch_size, seq_len, n_heads, head_dim])?;
+                let k_proj = k_proj_raw.reshape(vec![batch_size, seq_len, n_kv_heads, head_dim])?;
+                let v_proj = v_proj_raw.reshape(vec![batch_size, seq_len, n_kv_heads, head_dim])?;
 
                 let kv = active_session.kv_layer(l).ok_or_else(|| {
                     MelatoninError::Config(format!("missing KV cache for layer {l}"))
                 })?;
-                self.ops
-                    .kv_cache_update(encoder, uniforms, &k_rot, &v, kv, pos_offset)?;
-                drop(k_rot);
-                drop(v);
 
-                let pattern = self.ops.attn_scores_softmax(
-                    encoder, uniforms, &q_rot, kv, total_kv, pos_offset, scale, None,
-                )?;
-                drop(q_rot);
-                local_runner.visit_layer(l, "attn.pattern",
-                    &pattern,
-                    encoder,
-                    uniforms,
-                )?;
+                let can_fuse_qk_rope = head_dim <= 256
+                    && !local_runner.has_layer_site(l, "attn.q")
+                    && !local_runner.has_layer_site(l, "attn.k")
+                    && !local_runner.has_layer_site(l, "attn.v")
+                    && !local_runner.has_layer_site(l, "attn.k_rot");
 
-                let z = self
-                    .ops
-                    .attn_weighted_v(encoder, uniforms, &pattern, kv)?
-                    .reshape(vec![batch_size, seq_len, n_heads * head_dim])?;
-                drop(pattern);
+                let q_rot = if can_fuse_qk_rope {
+                    self.ops.fast_qk_norm_rope_kv(
+                        encoder,
+                        uniforms,
+                        &q_proj,
+                        &k_proj,
+                        &v_proj,
+                        Some(&layer.q_norm),
+                        Some(&layer.k_norm),
+                        false,
+                        eps,
+                        RmsNormMode::Standard,
+                        Some(&self.inv_freq),
+                        head_dim,
+                        1.0,
+                        kv,
+                        pos_offset,
+                    )?;
+                    drop(k_proj);
+                    drop(v_proj);
+                    local_runner.visit_layer(l, "attn.q_rot", &q_proj, encoder, uniforms)?;
+                    q_proj
+                } else {
+                    let q = self.ops.rms_norm(
+                        encoder,
+                        uniforms,
+                        &q_proj,
+                        Some(&layer.q_norm),
+                        eps,
+                        RmsNormMode::Standard,
+                    )?;
+                    drop(q_proj);
+                    local_runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
+
+                    let k = self.ops.rms_norm(
+                        encoder,
+                        uniforms,
+                        &k_proj,
+                        Some(&layer.k_norm),
+                        eps,
+                        RmsNormMode::Standard,
+                    )?;
+                    drop(k_proj);
+                    local_runner.visit_layer(l, "attn.k", &k, encoder, uniforms)?;
+
+                    local_runner.visit_layer(l, "attn.v", &v_proj, encoder, uniforms)?;
+
+                    let q_rot = self.ops.rope(
+                        encoder,
+                        uniforms,
+                        &q,
+                        &self.inv_freq,
+                        head_dim,
+                        pos_offset,
+                        1.0,
+                    )?;
+                    drop(q);
+                    local_runner.visit_layer(l, "attn.q_rot", &q_rot, encoder, uniforms)?;
+
+                    let k_rot = self.ops.rope(
+                        encoder,
+                        uniforms,
+                        &k,
+                        &self.inv_freq,
+                        head_dim,
+                        pos_offset,
+                        1.0,
+                    )?;
+                    drop(k);
+                    local_runner.visit_layer(l, "attn.k_rot", &k_rot, encoder, uniforms)?;
+
+                    self.ops
+                        .kv_cache_update(encoder, uniforms, &k_rot, &v_proj, kv, pos_offset)?;
+                    drop(k_rot);
+                    drop(v_proj);
+                    q_rot
+                };
+
+                let z = if !local_runner.has_layer_site(l, "attn.pattern")
+                    && let Some(zf) = self.ops.try_flash_attn(
+                        encoder, uniforms, &q_rot, kv, total_kv, pos_offset, scale, None, None,
+                    )? {
+                    drop(q_rot);
+                    zf
+                } else {
+                    let pattern = self.ops.attn_scores_softmax(
+                        encoder, uniforms, &q_rot, kv, total_kv, pos_offset, scale, None,
+                    )?;
+                    drop(q_rot);
+                    local_runner.visit_layer(l, "attn.pattern", &pattern, encoder, uniforms)?;
+
+                    let z = self
+                        .ops
+                        .attn_weighted_v(encoder, uniforms, &pattern, kv)?
+                        .reshape(vec![batch_size, seq_len, n_heads * head_dim])?;
+                    drop(pattern);
+                    z
+                };
                 local_runner.visit_layer(l, "attn.z", &z, encoder, uniforms)?;
 
                 let attn_out =
                     self.ops
                         .linear(encoder, uniforms, &z, &layer.o_proj, layer.o_bias.as_ref())?;
                 drop(z);
-                local_runner.visit_layer(l, "attn.out",
-                    &attn_out,
-                    encoder,
-                    uniforms,
-                )?;
+                local_runner.visit_layer(l, "attn.out", &attn_out, encoder, uniforms)?;
 
-                let resid_mid = self.ops.add(encoder, uniforms, &x, &attn_out)?;
-                drop(x);
-                drop(attn_out);
-                local_runner.visit_layer(l, "resid_mid",
-                    &resid_mid,
-                    encoder,
-                    uniforms,
-                )?;
-
-                let ln2 = self.ops.rms_norm(
-                    encoder,
-                    uniforms,
-                    &resid_mid,
-                    Some(&layer.post_attention_layernorm),
-                    eps,
-                    RmsNormMode::Standard,
-                )?;
+                let (resid_mid, ln2) = if !local_runner.has_layer_write(l, "resid_mid")
+                    && let Some((rm, n2)) = self.ops.try_fast_add_rms_norm_oop(
+                        encoder,
+                        uniforms,
+                        &x,
+                        &attn_out,
+                        Some(&layer.post_attention_layernorm),
+                        eps,
+                        RmsNormMode::Standard,
+                    )? {
+                    drop(x);
+                    drop(attn_out);
+                    local_runner.visit_layer(l, "resid_mid", &rm, encoder, uniforms)?;
+                    (rm, n2)
+                } else {
+                    let rm = self.ops.add(encoder, uniforms, &x, &attn_out)?;
+                    drop(x);
+                    drop(attn_out);
+                    local_runner.visit_layer(l, "resid_mid", &rm, encoder, uniforms)?;
+                    let n2 = self.ops.rms_norm(
+                        encoder,
+                        uniforms,
+                        &rm,
+                        Some(&layer.post_attention_layernorm),
+                        eps,
+                        RmsNormMode::Standard,
+                    )?;
+                    (rm, n2)
+                };
                 local_runner.visit_layer(l, "ln2.out", &ln2, encoder, uniforms)?;
 
-                let gate = self
-                    .ops
-                    .linear(encoder, uniforms, &ln2, &layer.gate_proj, None)?;
-                local_runner.visit_layer(l, "mlp.gate", &gate, encoder, uniforms)?;
+                let act = if !local_runner.has_layer_site(l, "mlp.gate")
+                    && !local_runner.has_layer_site(l, "mlp.up")
+                    && let Some(a) = self.ops.try_fast_gate_up_act_m1(
+                        encoder,
+                        uniforms,
+                        &ln2,
+                        &layer.gate_proj,
+                        &layer.up_proj,
+                        0,
+                    )? {
+                    drop(ln2);
+                    a
+                } else {
+                    let gate = self
+                        .ops
+                        .linear(encoder, uniforms, &ln2, &layer.gate_proj, None)?;
+                    local_runner.visit_layer(l, "mlp.gate", &gate, encoder, uniforms)?;
 
-                let up = self
-                    .ops
-                    .linear(encoder, uniforms, &ln2, &layer.up_proj, None)?;
-                drop(ln2);
-                local_runner.visit_layer(l, "mlp.up", &up, encoder, uniforms)?;
+                    let up = self
+                        .ops
+                        .linear(encoder, uniforms, &ln2, &layer.up_proj, None)?;
+                    drop(ln2);
+                    local_runner.visit_layer(l, "mlp.up", &up, encoder, uniforms)?;
 
-                let act = self.ops.silu_mul(encoder, uniforms, &gate, &up)?;
-                drop(gate);
-                drop(up);
+                    let a = self.ops.silu_mul(encoder, uniforms, &gate, &up)?;
+                    drop(gate);
+                    drop(up);
+                    a
+                };
                 local_runner.visit_layer(l, "mlp.act", &act, encoder, uniforms)?;
 
                 let mlp_out = self
@@ -680,7 +764,24 @@ impl Qwen3Model {
                 drop(act);
                 local_runner.visit_layer(l, "mlp.out", &mlp_out, encoder, uniforms)?;
 
-                x = self.ops.add(encoder, uniforms, &resid_mid, &mlp_out)?;
+                if l + 1 < n_layers
+                    && !local_runner.has_layer_write(l, "resid_post")
+                    && !local_runner.has_layer_write(l + 1, "resid_pre")
+                    && let Some((rp, next_ln1)) = self.ops.try_fast_add_rms_norm_oop(
+                        encoder,
+                        uniforms,
+                        &resid_mid,
+                        &mlp_out,
+                        Some(&self.layers[l + 1].input_layernorm),
+                        eps,
+                        RmsNormMode::Standard,
+                    )?
+                {
+                    x = rp;
+                    prefetched_ln1 = Some(next_ln1);
+                } else {
+                    x = self.ops.add(encoder, uniforms, &resid_mid, &mlp_out)?;
+                }
                 drop(resid_mid);
                 drop(mlp_out);
                 local_runner.visit_layer(l, "resid_post", &x, encoder, uniforms)?;
@@ -881,13 +982,12 @@ impl Qwen3Model {
                 }
             };
 
-            (
-                logits,
-                local_runner.staging,
-                local_runner.pending_reads,
-                local_runner.gpu_cache,
-                local_runner.payload_uploads,
-            )
+            if finish_batch {
+                local_runner.flush_deferred_reads(encoder, uniforms);
+                uniforms.finish_pass_batching(encoder);
+            }
+            runner.absorb_local(local_runner);
+            logits
         };
 
         active_session.pos = total_kv;
@@ -895,10 +995,6 @@ impl Qwen3Model {
             active_session.step += 1;
         }
 
-        runner.staging = staging;
-        runner.pending_reads = pending_reads;
-        runner.gpu_cache = gpu_cache;
-        runner.payload_uploads = payload_uploads;
         runner.deferred_destroy.push(token_tensor);
         if let Some(ephem) = ephemeral_session {
             runner.deferred_destroy.extend(ephem.into_tensors());
@@ -944,6 +1040,7 @@ impl Qwen3Model {
             0,
             &mut encoder,
             &mut uniforms,
+            true,
         )?;
 
         uniforms.upload();
@@ -1009,6 +1106,7 @@ impl Qwen3Model {
             hint,
             &mut encoder,
             &mut uniforms,
+            true,
         )?;
         let logits_shape = logits.shape().to_vec();
         let logits_slice = if read_logits && logits.numel() > 0 {
@@ -1075,6 +1173,7 @@ impl Qwen3Model {
             0,
             &mut encoder,
             &mut uniforms,
+            true,
         )?;
         let uploads = runner.payload_uploads;
 
@@ -1122,6 +1221,7 @@ impl Qwen3Model {
             hint,
             &mut encoder,
             &mut uniforms,
+            true,
         )?;
         let uploads = runner.payload_uploads;
         let logits_shape = logits.shape().to_vec();
@@ -1180,7 +1280,7 @@ impl Qwen3Model {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("qwen3-greedy-step"),
                     });
-            let (logits, runner, _) = self.encode_forward(
+            let (logits, mut runner, _) = self.encode_forward(
                 &next_input,
                 1,
                 Some(&mut session),
@@ -1190,20 +1290,26 @@ impl Qwen3Model {
                 0,
                 &mut encoder,
                 &mut uniforms,
+                false,
             )?;
             let argmax_t = self.ops.argmax_last(&mut encoder, &mut uniforms, &logits)?;
-            let staging = self
-                .ops
-                .ctx
-                .create_staging_read_buffer("argmax-readback", 4);
-            encoder.copy_buffer_to_buffer(argmax_t.buffer(), 0, &staging, 0, 4);
+            runner.flush_deferred_reads(&mut encoder, &mut uniforms);
+            uniforms.finish_pass_batching(&mut encoder);
+            let sl_argmax = runner
+                .staging
+                .stage_copy(&mut encoder, argmax_t.buffer(), 0, 4);
+            runner.deferred_destroy.push(argmax_t);
 
             uniforms.upload();
             self.ops.ctx.queue.submit([encoder.finish()]);
 
-            let _ = runner.finish_reads_async().await?;
-            let ids = self.ops.ctx.read_staging_u32_async(&staging, 1).await?;
-            let next_tok = ids[0];
+            let (next_tok, _, _) = runner
+                .finish_reads_with_extra_async(move |chunks| {
+                    bytemuck::cast_slice::<u8, u32>(crate::tensor::StagingArena::slice_bytes(
+                        chunks, sl_argmax,
+                    ))[0]
+                })
+                .await?;
             generated.push(next_tok);
             next_input.clear();
             next_input.push(next_tok);

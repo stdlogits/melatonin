@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array, Uint32Array};
 use melatonin_core::{
-    CustomWgslCall, CustomWorkgroups, GpuContext, HOOK_PROGRAM_WIRE_VERSION, HookProgram,
-    InMemorySafetensors, LensMatrix, LoadedModel, LogitPenalties, LogitsMode, Matrix,
-    MelatoninError, MlcModelMeta, Ops, Phase, PositionSpec, PreloadedWeightSource,
-    PreparedHookProgram, SaeWeights, SampleParams, Session, Tensor, TopKLogitsOptions,
-    TopKLogitsResult, WeightDtype, WirePositionSpec, WireWorkgroups, decode_hook_program_wire,
-    decode_mlc_f32_bytes, decode_raw_f16_packed, decode_raw_f32, normalize_mlc_config,
-    upload_mlc_q4_pair,
+    CpuModel, CpuPreloadedWeightSource, CpuSession, CustomWgslCall, CustomWorkgroups,
+    FastGenerateOptions, GpuContext, HOOK_PROGRAM_WIRE_VERSION, HookProgram, InMemorySafetensors,
+    LensMatrix, LoadedModel, LogitPenalties, LogitsMode, Matrix, MelatoninError, MlcModelMeta, Ops,
+    Phase, PositionSpec, PreloadedWeightSource, PreparedHookProgram, SaeWeights, SampleParams,
+    Session, Tensor, TopKLogitsOptions, TopKLogitsResult, WeightDtype, WirePositionSpec,
+    WireWorkgroups, decode_hook_program_wire, decode_mlc_f32_bytes, decode_mlc_q4_pair_cpu,
+    decode_raw_f16_packed, decode_raw_f32, normalize_mlc_config, upload_mlc_q4_pair,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -209,6 +209,18 @@ impl WasmGpuContext {
 
     pub fn max_buffer_size(&self) -> f64 {
         self.inner.limits.max_buffer_size as f64
+    }
+
+    pub fn has_subgroups(&self) -> bool {
+        self.inner.has_subgroups
+    }
+
+    pub fn has_shader_f16(&self) -> bool {
+        self.inner.has_shader_f16
+    }
+
+    pub fn runtime_subgroup_size(&self) -> u32 {
+        self.inner.runtime_subgroup_size
     }
 
     pub fn is_device_lost(&self) -> bool {
@@ -982,6 +994,16 @@ impl WasmModel {
         self.model.reset_pool_peak();
     }
 
+    /// Enable or disable the zero-interpretability fast path on this model.
+    pub fn set_fast_path(&self, enabled: bool) {
+        self.model.set_fast_path(enabled);
+    }
+
+    /// Whether the zero-interpretability fast path is currently enabled.
+    pub fn is_fast_path(&self) -> bool {
+        self.model.is_fast_path()
+    }
+
     fn build_host_forward_js(out: melatonin_core::HostForwardOutput) -> Result<JsValue, JsValue> {
         let logits_arr = if out.logits.is_empty() {
             Float32Array::new_with_length(0)
@@ -1074,6 +1096,92 @@ impl WasmModel {
         let generated = self
             .model
             .generate_greedy_async(prompt, max_new_tokens, &prog)
+            .await
+            .map_err(core_err)?;
+        Ok(Uint32Array::from(generated.as_slice()))
+    }
+
+    /// High-throughput zero-interpretability generation (always uses fused fast path and
+    /// GPU-autonomous multi-step greedy batching when `temperature <= 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_fast(
+        &self,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: f64,
+        eos_token_ids: Option<Uint32Array>,
+        on_token: Option<js_sys::Function>,
+    ) -> Result<Uint32Array, JsValue> {
+        let opts = FastGenerateOptions {
+            max_new_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed: seed as u64,
+            eos_token_ids: eos_token_ids.map(|a| a.to_vec()).unwrap_or_default(),
+        };
+        let mut cb = on_token.map(|f| {
+            move |tok: u32| -> bool {
+                match f.call1(&JsValue::NULL, &JsValue::from_f64(tok as f64)) {
+                    Ok(v) => !matches!(v.as_bool(), Some(false)),
+                    Err(_) => false,
+                }
+            }
+        });
+        let generated = self
+            .model
+            .generate_fast_async(
+                prompt,
+                None,
+                opts,
+                cb.as_mut().map(|f| f as &mut dyn FnMut(u32) -> bool),
+            )
+            .await
+            .map_err(core_err)?;
+        Ok(Uint32Array::from(generated.as_slice()))
+    }
+
+    /// High-throughput zero-interpretability generation using a persistent `WasmSession`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_fast_with_session(
+        &self,
+        prompt: &[u32],
+        session: &mut WasmSession,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: f64,
+        eos_token_ids: Option<Uint32Array>,
+        on_token: Option<js_sys::Function>,
+    ) -> Result<Uint32Array, JsValue> {
+        let opts = FastGenerateOptions {
+            max_new_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed: seed as u64,
+            eos_token_ids: eos_token_ids.map(|a| a.to_vec()).unwrap_or_default(),
+        };
+        let mut cb = on_token.map(|f| {
+            move |tok: u32| -> bool {
+                match f.call1(&JsValue::NULL, &JsValue::from_f64(tok as f64)) {
+                    Ok(v) => !matches!(v.as_bool(), Some(false)),
+                    Err(_) => false,
+                }
+            }
+        });
+        let generated = self
+            .model
+            .generate_fast_async(
+                prompt,
+                Some(&mut session.inner),
+                opts,
+                cb.as_mut().map(|f| f as &mut dyn FnMut(u32) -> bool),
+            )
             .await
             .map_err(core_err)?;
         Ok(Uint32Array::from(generated.as_slice()))
@@ -2153,5 +2261,450 @@ impl WasmModel {
             session.gpu_cache.insert(slot.clone(), tensor.clone());
         }
         self.build_forward_top_k_js(topk, out).await
+    }
+}
+
+// =============================================================================
+// Pure-Rust WASM SIMD128 CPU Fallback Bindings (works without WebGPU!)
+// =============================================================================
+
+/// Streaming CPU weight builder for browsers/devices without WebGPU (`backend: "cpu"` or `"auto"`).
+#[wasm_bindgen]
+pub struct WasmCpuWeightBuilder {
+    source: Option<CpuPreloadedWeightSource>,
+    mlc_meta: Option<MlcModelMeta>,
+}
+
+#[wasm_bindgen]
+impl WasmCpuWeightBuilder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        config_json: String,
+        weight_dtype: Option<String>,
+    ) -> Result<WasmCpuWeightBuilder, JsValue> {
+        let dtype = parse_weight_dtype(weight_dtype.as_deref())?;
+        Ok(Self {
+            source: Some(CpuPreloadedWeightSource::new(config_json, dtype)),
+            mlc_meta: None,
+        })
+    }
+
+    /// Construct a streaming CPU weight builder from an MLC `mlc-chat-config.json` (`q4f32_1`).
+    pub fn from_mlc(mlc_chat_config_json: String) -> Result<WasmCpuWeightBuilder, JsValue> {
+        let (config_json, meta) = normalize_mlc_config(&mlc_chat_config_json).map_err(js_err)?;
+        Ok(Self {
+            source: Some(CpuPreloadedWeightSource::new(
+                config_json,
+                WeightDtype::Q4F32,
+            )),
+            mlc_meta: Some(meta),
+        })
+    }
+
+    pub fn add_mlc_tensor_bytes(
+        &mut self,
+        mlc_name: &str,
+        dtype: &str,
+        format: &str,
+        shape: &[usize],
+        raw: &[u8],
+    ) -> Result<(), JsValue> {
+        let meta = self
+            .mlc_meta
+            .as_ref()
+            .ok_or_else(|| js_err("add_mlc_tensor_bytes requires WasmCpuWeightBuilder.from_mlc"))?;
+        let source = self
+            .source
+            .as_mut()
+            .ok_or_else(|| js_err("WasmCpuWeightBuilder already consumed"))?;
+        let canonical = meta.map_direct_name(mlc_name);
+        let data = decode_mlc_f32_bytes(mlc_name, dtype, format, raw).map_err(js_err)?;
+        source.add_f32(canonical, shape.to_vec(), data);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_mlc_q4_pair(
+        &mut self,
+        mlc_base: &str,
+        total_rows: usize,
+        cols: usize,
+        q_weight_raw: &[u8],
+        q_scale_raw: &[u8],
+        scale_dtype: &str,
+        scale_format: &str,
+    ) -> Result<(), JsValue> {
+        let meta = self
+            .mlc_meta
+            .as_ref()
+            .ok_or_else(|| js_err("add_mlc_q4_pair requires WasmCpuWeightBuilder.from_mlc"))?;
+        let source = self
+            .source
+            .as_mut()
+            .ok_or_else(|| js_err("WasmCpuWeightBuilder already consumed"))?;
+        let splits = decode_mlc_q4_pair_cpu(
+            meta,
+            mlc_base,
+            total_rows,
+            cols,
+            q_weight_raw,
+            q_scale_raw,
+            scale_dtype,
+            scale_format,
+        )
+        .map_err(js_err)?;
+        for (name, shape, words, scales) in splits {
+            source.add_q4_f32(name, shape, words, scales);
+        }
+        Ok(())
+    }
+
+    pub fn add_tensor_bytes(
+        &mut self,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+        raw: &[u8],
+    ) -> Result<(), JsValue> {
+        let source = self
+            .source
+            .as_mut()
+            .ok_or_else(|| js_err("WasmCpuWeightBuilder already consumed"))?;
+        source
+            .add_raw_safetensor(name.to_owned(), dtype, shape.to_vec(), raw)
+            .map_err(js_err)
+    }
+
+    pub fn build(&mut self) -> Result<WasmCpuModel, JsValue> {
+        let source = self
+            .source
+            .take()
+            .ok_or_else(|| js_err("WasmCpuWeightBuilder already consumed"))?;
+        let model = CpuModel::load(&source).map_err(js_err)?;
+        Ok(WasmCpuModel { model })
+    }
+}
+
+/// Persistent KV/recurrent cache for `WasmCpuModel`.
+#[wasm_bindgen]
+pub struct WasmCpuSession {
+    inner: CpuSession,
+}
+
+#[wasm_bindgen]
+impl WasmCpuSession {
+    pub fn pos(&self) -> usize {
+        self.inner.pos
+    }
+
+    pub fn step(&self) -> usize {
+        self.inner.step
+    }
+
+    pub fn reset(&mut self) {
+        self.inner.reset();
+    }
+
+    pub fn truncate(&mut self, new_len: usize) -> Result<(), JsValue> {
+        self.inner.truncate(new_len).map_err(js_err)
+    }
+}
+
+/// Pure-Rust WASM SIMD128 CPU fast-path model (works on any browser/OS/mobile without WebGPU).
+#[wasm_bindgen]
+pub struct WasmCpuModel {
+    model: CpuModel,
+}
+
+#[wasm_bindgen]
+impl WasmCpuModel {
+    pub fn from_safetensors(
+        config_json: String,
+        shards: Array,
+        weight_dtype: Option<String>,
+    ) -> Result<WasmCpuModel, JsValue> {
+        let dtype = parse_weight_dtype(weight_dtype.as_deref())?;
+        let mut shard_vecs = Vec::with_capacity(shards.length() as usize);
+        for i in 0..shards.length() {
+            let arr = Uint8Array::new(&shards.get(i));
+            shard_vecs.push(arr.to_vec());
+        }
+        let source = InMemorySafetensors::new(config_json, shard_vecs)
+            .map_err(js_err)?
+            .with_weight_dtype(dtype);
+        let model = CpuModel::load(&source).map_err(js_err)?;
+        Ok(Self { model })
+    }
+
+    pub fn info(&self) -> Result<JsValue, JsValue> {
+        let i = self.model.info();
+        let val = serde_json::json!({
+            "model_type": i.model_type,
+            "num_layers": i.num_layers,
+            "hidden_size": i.hidden_size,
+            "vocab_size": i.vocab_size,
+            "max_position_embeddings": i.max_position_embeddings,
+            "weight_dtype": match self.model.weight_dtype() {
+                WeightDtype::F16 => "f16",
+                WeightDtype::F32 => "f32",
+                WeightDtype::Q4F32 => "q4f32",
+            },
+        });
+        val.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_err)
+    }
+
+    pub fn new_session(&self, max_seq: usize) -> WasmCpuSession {
+        WasmCpuSession {
+            inner: self.model.new_session(max_seq),
+        }
+    }
+
+    fn encode_cpu_memory_stats(&self, cache_bytes: u64) -> Result<JsValue, JsValue> {
+        let weight_bytes = self.model.weight_bytes();
+        let val = serde_json::json!({
+            "weight_bytes": weight_bytes as f64,
+            "session_cache_bytes": cache_bytes as f64,
+            "pool_allocated_bytes": 0.0,
+            "pool_in_use_bytes": 0.0,
+            "pool_peak_allocated_bytes": 0.0,
+            "pool_peak_in_use_bytes": 0.0,
+            "total_peak_gpu_bytes": 0.0,
+        });
+        val.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_err)
+    }
+
+    pub fn memory_stats(&self) -> Result<JsValue, JsValue> {
+        self.encode_cpu_memory_stats(0)
+    }
+
+    pub fn memory_stats_with_session(&self, session: &WasmCpuSession) -> Result<JsValue, JsValue> {
+        self.encode_cpu_memory_stats(session.inner.cache_bytes())
+    }
+
+    fn build_cpu_forward_js(logits: Vec<f32>, shape: Vec<usize>) -> Result<JsValue, JsValue> {
+        let logits_arr = if logits.is_empty() {
+            Float32Array::new_with_length(0)
+        } else {
+            Float32Array::from(logits.as_slice())
+        };
+        let result = Object::new();
+        let logits_shape = Array::new();
+        for d in shape {
+            logits_shape.push(&JsValue::from_f64(d as f64));
+        }
+        Reflect::set(&result, &JsValue::from_str("logits"), &logits_arr)?;
+        Reflect::set(&result, &JsValue::from_str("logitsShape"), &logits_shape)?;
+        Reflect::set(&result, &JsValue::from_str("reads"), &Object::new())?;
+        Ok(result.into())
+    }
+
+    pub fn forward(
+        &self,
+        tokens: &[u32],
+        batch_size: usize,
+        logits_mode: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        if batch_size != 1 {
+            return Err(js_err("CPU backend currently expects batchSize == 1"));
+        }
+        let mode = parse_logits_mode(logits_mode)?;
+        let (logits, shape) = self
+            .model
+            .forward_logits(tokens, None, &mode)
+            .map_err(js_err)?;
+        Self::build_cpu_forward_js(logits, shape)
+    }
+
+    pub fn forward_with_session(
+        &self,
+        tokens: &[u32],
+        batch_size: usize,
+        session: &mut WasmCpuSession,
+        logits_mode: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        if batch_size != 1 {
+            return Err(js_err("CPU backend currently expects batchSize == 1"));
+        }
+        let mode = parse_logits_mode(logits_mode)?;
+        let (logits, shape) = self
+            .model
+            .forward_logits(tokens, Some(&mut session.inner), &mode)
+            .map_err(js_err)?;
+        Self::build_cpu_forward_js(logits, shape)
+    }
+
+    fn build_cpu_sample_js(sample: melatonin_core::SampleResult) -> Result<JsValue, JsValue> {
+        let obj = Object::new();
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("tokenId"),
+            &JsValue::from_f64(sample.token_id as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("logprob"),
+            &JsValue::from_f64(sample.logprob as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("entropy"),
+            &JsValue::from_f64(sample.entropy as f64),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topIds"),
+            &Uint32Array::from(sample.top_ids.as_slice()),
+        )?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("topProbs"),
+            &Float32Array::from(sample.top_probs.as_slice()),
+        )?;
+        Reflect::set(&obj, &JsValue::from_str("reads"), &Object::new())?;
+        Ok(obj.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_next(
+        &self,
+        tokens: &[u32],
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: f64,
+        return_top_k: usize,
+    ) -> Result<JsValue, JsValue> {
+        let params = SampleParams {
+            temperature,
+            top_k,
+            top_p,
+            seed: seed as u64,
+            return_top_k,
+        };
+        let sample = self
+            .model
+            .sample_next(tokens, None, params)
+            .map_err(js_err)?;
+        Self::build_cpu_sample_js(sample)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_next_with_session(
+        &self,
+        tokens: &[u32],
+        session: &mut WasmCpuSession,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: f64,
+        return_top_k: usize,
+    ) -> Result<JsValue, JsValue> {
+        let params = SampleParams {
+            temperature,
+            top_k,
+            top_p,
+            seed: seed as u64,
+            return_top_k,
+        };
+        let sample = self
+            .model
+            .sample_next(tokens, Some(&mut session.inner), params)
+            .map_err(js_err)?;
+        Self::build_cpu_sample_js(sample)
+    }
+
+    pub fn generate_greedy(
+        &self,
+        prompt: &[u32],
+        max_new_tokens: usize,
+    ) -> Result<Uint32Array, JsValue> {
+        let generated = self
+            .model
+            .generate_greedy(prompt, max_new_tokens)
+            .map_err(js_err)?;
+        Ok(Uint32Array::from(generated.as_slice()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_fast(
+        &self,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: f64,
+        eos_token_ids: Option<Uint32Array>,
+        on_token: Option<js_sys::Function>,
+    ) -> Result<Uint32Array, JsValue> {
+        let opts = FastGenerateOptions {
+            max_new_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed: seed as u64,
+            eos_token_ids: eos_token_ids.map(|a| a.to_vec()).unwrap_or_default(),
+        };
+        let mut cb = on_token.map(|f| {
+            move |tok: u32| -> bool {
+                match f.call1(&JsValue::NULL, &JsValue::from_f64(tok as f64)) {
+                    Ok(v) => !matches!(v.as_bool(), Some(false)),
+                    Err(_) => false,
+                }
+            }
+        });
+        let generated = self
+            .model
+            .generate_fast(
+                prompt,
+                None,
+                opts,
+                cb.as_mut().map(|f| f as &mut dyn FnMut(u32) -> bool),
+            )
+            .map_err(js_err)?;
+        Ok(Uint32Array::from(generated.as_slice()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_fast_with_session(
+        &self,
+        prompt: &[u32],
+        session: &mut WasmCpuSession,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: f64,
+        eos_token_ids: Option<Uint32Array>,
+        on_token: Option<js_sys::Function>,
+    ) -> Result<Uint32Array, JsValue> {
+        let opts = FastGenerateOptions {
+            max_new_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed: seed as u64,
+            eos_token_ids: eos_token_ids.map(|a| a.to_vec()).unwrap_or_default(),
+        };
+        let mut cb = on_token.map(|f| {
+            move |tok: u32| -> bool {
+                match f.call1(&JsValue::NULL, &JsValue::from_f64(tok as f64)) {
+                    Ok(v) => !matches!(v.as_bool(), Some(false)),
+                    Err(_) => false,
+                }
+            }
+        });
+        let generated = self
+            .model
+            .generate_fast(
+                prompt,
+                Some(&mut session.inner),
+                opts,
+                cb.as_mut().map(|f| f as &mut dyn FnMut(u32) -> bool),
+            )
+            .map_err(js_err)?;
+        Ok(Uint32Array::from(generated.as_slice()))
     }
 }
