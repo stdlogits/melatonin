@@ -2,6 +2,12 @@
 
 All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin-wasm`, and `@stdlogits/melatonin`) are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Lens bundles (`LensBundle` in Rust, Python and JS).** Reads `stdlogits.lens.v1` safetensors bundles and applies rslens' Canonical Readout Law in f64 on the CPU: `r_write`, `r_read`, `s_read` and `s_write` matrices per (point, layer), the two vocabulary Grams, and each matrix as a resident `LensMatrix` for `lens_read_layers` or `s_lens_footprint`. BAR and `basis` bundles are refused.
+  - `tests/test_lens_bundle_parity.py` compares against `rslens` 1.1.0. With the same Grams the largest relative Frobenius differences are 1.5e-11 (`r_write`), 4.3e-7 (`r_read`), 6e-17 (`s_read`) and 3.9e-6 (`s_write`, from `rslens`' f32 product).
+
 ## [0.5.5] - 2026-12-26
 
 ### Added

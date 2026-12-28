@@ -13,6 +13,8 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
+mod lens_bundle;
+
 fn to_py_err(e: melatonin_core::MelatoninError) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
@@ -2282,6 +2284,7 @@ fn melatonin_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPreparedHookProgram>()?;
     m.add_class::<PySae>()?;
     m.add_class::<PyLensMatrix>()?;
+    m.add_class::<lens_bundle::PyLensBundle>()?;
     m.add_class::<PyForwardOutput>()?;
     m.add_class::<PyGpuTensor>()?;
     Ok(())

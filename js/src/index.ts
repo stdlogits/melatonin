@@ -25,6 +25,8 @@ import {
 } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
 
+export * from "./lens_bundle.js";
+
 export {
   HttpRangeWeightSource,
   InMemoryWeightSource,
