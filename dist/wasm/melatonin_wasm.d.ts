@@ -96,6 +96,22 @@ export class WasmGpuContext {
     wait_next_oom(): Promise<string | undefined>;
 }
 
+export class WasmLensBundle {
+    free(): void;
+    [Symbol.dispose](): void;
+    d_model(): number;
+    embed_gram_builder(): WasmVocabGram;
+    /**
+     * [`Self::matrix`] in `LensMatrix` orientation.
+     */
+    lens_matrix_data(kind: string, point: string, layer: number, gram?: Float64Array | number[] | null): Float32Array;
+    matrix(kind: string, point: string, layer: number, gram?: Float64Array | number[] | null): Float32Array;
+    meta_json(): string;
+    n_layers(): number;
+    constructor(bytes: Uint8Array | number[]);
+    readout_gram_builder(): WasmVocabGram;
+}
+
 /**
  * GPU-resident `[d_model, d_model]` or stacked `[num_layers, d_model, d_model]` lens projection matrix.
  */
@@ -278,6 +294,18 @@ export class WasmSession {
 }
 
 /**
+ * A vocabulary Gram fed a block of rows at a time, so the vocabulary matrix is never copied
+ * into wasm memory whole.
+ */
+export class WasmVocabGram {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    finish(): Float64Array;
+    push(rows: Float32Array | number[]): void;
+}
+
+/**
  * Incremental streaming weight builder: uploads tensors one-by-one straight to WebGPU buffers
  * so large checkpoints never hold full safetensors shards in wasm32 linear memory.
  */
@@ -325,12 +353,14 @@ export interface InitOutput {
     readonly __wbg_wasmcpusession_free: (a: number, b: number) => void;
     readonly __wbg_wasmcpuweightbuilder_free: (a: number, b: number) => void;
     readonly __wbg_wasmgpucontext_free: (a: number, b: number) => void;
+    readonly __wbg_wasmlensbundle_free: (a: number, b: number) => void;
     readonly __wbg_wasmlensmatrix_free: (a: number, b: number) => void;
     readonly __wbg_wasmlensmatrixlist_free: (a: number, b: number) => void;
     readonly __wbg_wasmmodel_free: (a: number, b: number) => void;
     readonly __wbg_wasmpreparedhookprogram_free: (a: number, b: number) => void;
     readonly __wbg_wasmsae_free: (a: number, b: number) => void;
     readonly __wbg_wasmsession_free: (a: number, b: number) => void;
+    readonly __wbg_wasmvocabgram_free: (a: number, b: number) => void;
     readonly __wbg_wasmweightbuilder_free: (a: number, b: number) => void;
     readonly hook_program_wire_version: () => number;
     readonly wasmcpumodel_forward: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
@@ -370,6 +400,14 @@ export interface InitOutput {
     readonly wasmgpucontext_top_k_logits: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => any;
     readonly wasmgpucontext_wait_device_lost: (a: number) => any;
     readonly wasmgpucontext_wait_next_oom: (a: number) => any;
+    readonly wasmlensbundle_d_model: (a: number) => number;
+    readonly wasmlensbundle_embed_gram_builder: (a: number) => [number, number, number];
+    readonly wasmlensbundle_lens_matrix_data: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly wasmlensbundle_matrix: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly wasmlensbundle_meta_json: (a: number) => [number, number, number, number];
+    readonly wasmlensbundle_n_layers: (a: number) => number;
+    readonly wasmlensbundle_new: (a: number, b: number) => [number, number, number];
+    readonly wasmlensbundle_readout_gram_builder: (a: number) => [number, number, number];
     readonly wasmlensmatrix_byte_size: (a: number) => number;
     readonly wasmlensmatrix_d_model: (a: number) => number;
     readonly wasmlensmatrix_num_layers: (a: number) => number;
@@ -449,6 +487,8 @@ export interface InitOutput {
     readonly wasmsession_write_state: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly wasmsession_zero_all_state: (a: number) => void;
     readonly wasmsession_zero_state: (a: number, b: number, c: number) => [number, number];
+    readonly wasmvocabgram_finish: (a: number) => [number, number];
+    readonly wasmvocabgram_push: (a: number, b: number, c: number) => [number, number];
     readonly wasmweightbuilder_add_mlc_q4_pair: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number];
     readonly wasmweightbuilder_add_mlc_tensor_bytes: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number];
     readonly wasmweightbuilder_add_tensor_bytes: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
@@ -458,10 +498,10 @@ export interface InitOutput {
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__128: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__129: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__138: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__139: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true__127: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true__137: (a: number, b: number, c: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

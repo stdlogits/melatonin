@@ -4,6 +4,7 @@
 import initWasm, { WasmCpuWeightBuilder, WasmGpuContext, WasmLensMatrixList, WasmWeightBuilder, } from "./wasm/melatonin_wasm.js";
 import { HttpRangeWeightSource, InMemoryWeightSource, streamMlcWeightsToBuilder, streamWeightsToBuilder, } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
+export * from "./lens_bundle.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamMlcWeightsToBuilder, streamWeightsToBuilder, };
 /** Current supported `HookProgram` wire format version (matches `melatonin_core::HOOK_PROGRAM_WIRE_VERSION`). */
 export const HOOK_PROGRAM_WIRE_VERSION = 1;

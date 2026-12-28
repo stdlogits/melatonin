@@ -4,6 +4,7 @@
 import { WasmCpuSession, WasmGpuContext, WasmLensMatrix, WasmModel, WasmPreparedHookProgram, WasmSae, WasmSession } from "./wasm/melatonin_wasm.js";
 import { HttpRangeWeightSource, InMemoryWeightSource, LoadProgress, WeightSource, streamMlcWeightsToBuilder, streamWeightsToBuilder } from "./weights.js";
 import { Tokenizer } from "./tokenizer.js";
+export * from "./lens_bundle.js";
 export { HttpRangeWeightSource, InMemoryWeightSource, Tokenizer, streamMlcWeightsToBuilder, streamWeightsToBuilder, };
 export type { LoadProgress, WeightSource };
 /**
