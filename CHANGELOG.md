@@ -11,6 +11,8 @@ All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin
 - Olmicro on the fast path: its embedding norm, the norms behind its sublayers, its gated attention and a DeltaNet layer whose value heads are wider than its key heads.
 - Olmicro and Sprout load from 4-bit MLC shards. A matrix the shards keep in f16 or f32 stays in f16 on the GPU.
 - `neuron_read_dots` / `model.neuronReadDots`: `vectors [m, d]` dotted with the gate and up rows of selected MLP neurons on the GPU, each row optionally taken as the norm before the MLP reads it (gain, centring) and at unit length. drowse.ai's search for the neurons that fire on a word read both weights of every layer back to do this.
+- **Lens bundles (`LensBundle` in Rust, Python and JS).** Reads `stdlogits.lens.v1` safetensors bundles and applies rslens' Canonical Readout Law in f64 on the CPU: `r_write`, `r_read`, `s_read` and `s_write` matrices per (point, layer), the two vocabulary Grams, and each matrix as a resident `LensMatrix` for `lens_read_layers` or `s_lens_footprint`. BAR and `basis` bundles are refused.
+  - `tests/test_lens_bundle_parity.py` compares against `rslens`, and passes with 1.1.0 and 1.1.1. With the same Grams the largest relative Frobenius differences are 1.5e-11 (`r_write`), 4.3e-7 (`r_read`), 4e-12 (`s_read`) and 3.9e-6 (`s_write`, from `rslens`' f32 product).
 
 ### Changed
 - The packed f16 GEMV and GEMM and the DeltaNet kernels are faster.

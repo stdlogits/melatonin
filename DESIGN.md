@@ -314,6 +314,27 @@ pub enum LayerCache {
   2. Hook parity: identical interventions via PyTorch forward hooks and `melatonin` write hooks produce matching downstream activations and logits.
   3. Greedy decode parity: prefill + 32 KV-cached decode steps produce identical token IDs.
 
+### 2.9 Lens Bundles (`lens_bundle/`)
+
+The lens ops of §2.6 apply whatever matrix they are given. `lens_bundle` turns a `stdlogits.lens.v1` bundle (raw
+lenses, their Hessians, residual covariances) into the matrices `rslens.RSLenses` applies, so the readout law has one
+definition for Python, wasm and JS. `rslens` is the reference; `tests/test_lens_bundle_parity.py` compares against it.
+
+- **CPU, f64.** The law needs symmetric eigendecompositions, which `linalg.rs` provides (Householder
+  tridiagonalisation and implicit-shift QL) without a linear-algebra dependency in the downloaded wasm. A matrix costs
+  seconds at `d = 1152`, so browser callers run it in a Worker and keep the result.
+- **One plane at a time.** A `LensBundle` owns the file's bytes and decodes `[d, d]` planes on demand. In a browser the
+  whole file is in wasm memory, which wasm32 caps at 4 GiB.
+- **Refuse rather than approximate.** `basis` and BAR bundles, disagreeing shapes and non-finite values are errors.
+- **Where we differ from `rslens`.** Matrices are computed in f64 and returned as f32 whatever the bundle's dtype, and
+  the vocabulary Grams accumulate in f64 (`rslens` sums f32 blocks of an f32 vocabulary). Under a LayerNorm final norm
+  the readout Gram has a null mode, and where the Hessians are zero (a penultimate R-lens pads its last layer so) no
+  noise floor covers it. `rslens` 1.1.1 projects the mode out, as f64 leaves it out here. In 1.1.0 an f32 vocabulary's
+  rounding decided whether the pseudoinverse kept it, and `r_read` at that layer could be wrong by its whole size.
+  Applying an R matrix through `lens_read_layers` runs the model's own final norm, which also divides by the RMS (and
+  adds a LayerNorm's bias), where `rslens`' read methods apply only its centring and gain. Under an RMSNorm the token
+  ranking is the same and the probabilities are not `rslens`' logits' softmax.
+
 ---
 
 ## 3. Site Vocabulary Across All Target Architectures

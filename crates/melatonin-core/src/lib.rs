@@ -5,6 +5,7 @@ pub mod error;
 pub mod fast;
 pub mod hooks;
 pub mod kernel;
+pub mod lens_bundle;
 pub mod mlc;
 pub mod model;
 pub mod ops;
@@ -22,6 +23,9 @@ pub use hooks::{
     CustomWorkgroups, ForwardOutput, HOOK_FLAG_COLD, HookAction, HookProgram, HostForwardOutput,
     LogitsMode, PatchSource, Phase, PhaseFilter, PositionSpec, PreparedHookProgram, ReadResult,
     ReadSpec, RunContext, SiteAction, WriteOp,
+};
+pub use lens_bundle::{
+    LENS_BUNDLE_FORMAT, LensBundle, LensBundleMeta, LensKind, LensPoint, VocabGram,
 };
 pub use mlc::{
     MlcModelMeta, decode_mlc_f32_bytes, decode_mlc_q4_pair_cpu, decode_mlc_u32_bytes,

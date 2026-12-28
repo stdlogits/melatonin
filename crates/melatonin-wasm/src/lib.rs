@@ -21,6 +21,9 @@ pub fn hook_program_wire_version() -> u32 {
     HOOK_PROGRAM_WIRE_VERSION
 }
 
+mod lens_bundle;
+pub use lens_bundle::{WasmLensBundle, WasmVocabGram};
+
 fn js_err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
