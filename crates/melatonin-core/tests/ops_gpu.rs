@@ -2836,6 +2836,7 @@ fn test_v054_s_lens_footprint_mask_bits_across_shards() {
         &inv_denom,
         &embed,
         scale_e,
+        None,
         &mask_ids,
         top_k,
         &probes,
@@ -2890,6 +2891,7 @@ fn test_v054_s_lens_footprint_mask_bits_across_shards() {
         &inv_denom,
         &embed,
         scale_e,
+        None,
         &mask_ids,
         top_k,
         &[],
@@ -2922,6 +2924,44 @@ fn test_v054_s_lens_footprint_mask_bits_across_shards() {
             );
         }
         assert_eq!(ranked.row_ranks[r * m], 0);
+    }
+
+    // Embeddings that go through an RMSNorm: every row is read at the size the norm gives it.
+    let eps = 0.05f32;
+    let all: Vec<u32> = (0..9).map(|t| t * 17).collect();
+    let normed = pollster::block_on(ops.s_lens_footprint_async(
+        &u,
+        &u_dot_mean,
+        &inv_denom,
+        &embed,
+        scale_e,
+        Some(eps),
+        &mask_ids,
+        top_k,
+        &probes,
+        &all.repeat(n_rows),
+    ))
+    .unwrap();
+    for r in 0..n_rows {
+        let z = |t: usize| -> f64 {
+            let row = &e_data[t * d..(t + 1) * d];
+            let scaled = row.iter().map(|&e| (e as f64) * scale_e as f64);
+            let mean = scaled.clone().map(|e| e * e).sum::<f64>() / d as f64;
+            let dot: f64 = scaled
+                .zip(&u_data[r * d..])
+                .map(|(e, &u)| e * u as f64)
+                .sum();
+            (dot / (mean + eps as f64).sqrt() - u_dot_mean[r] as f64) * inv_denom[r] as f64
+        };
+        for k in 0..top_k {
+            let id = normed.top_ids[r * top_k + k] as usize;
+            assert!(!dropped(id), "row {r} rank {k}: dropped id {id}");
+            assert!((normed.top_scores[r * top_k + k] as f64 - z(id)).abs() < 1e-5);
+        }
+        for (j, &id) in all.iter().enumerate() {
+            let score = normed.row_scores[r * all.len() + j] as f64;
+            assert!((score - z(id as usize)).abs() < 1e-5, "row {r} id {id}");
+        }
     }
 }
 
@@ -4589,6 +4629,149 @@ fn build_tiny_qwen3_5_source(
     src
 }
 
+/// Fills every named tensor with small numbers of its own.
+fn tiny_source(
+    config: String,
+    dtype: melatonin_core::WeightDtype,
+    tensors: Vec<(String, Vec<usize>)>,
+) -> melatonin_core::PreloadedWeightSource {
+    let mut src = melatonin_core::PreloadedWeightSource::new(config, dtype);
+    for (seed, (name, shape)) in tensors.into_iter().enumerate() {
+        let n = shape.iter().product::<usize>();
+        let norm = name.contains("norm");
+        let data = (0..n)
+            .map(|i| {
+                let x = (((i.wrapping_mul(41) + 7 * seed) % 29) as f32 - 14.0) * 0.012;
+                if norm { 1.0 + x } else { x }
+            })
+            .collect();
+        src.insert_f32(name, shape, data);
+    }
+    src
+}
+
+/// An Olmicro: a norm on the embedding and on both sides of every sublayer, one Gated DeltaNet
+/// layer (value heads twice as wide as key heads) and one gated full-attention layer.
+fn build_tiny_olmicro_source(
+    dtype: melatonin_core::WeightDtype,
+) -> melatonin_core::PreloadedWeightSource {
+    let config = r#"{
+        "model_type": "olmicro", "vocab_size": 96, "hidden_size": 128, "intermediate_size": 256,
+        "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 128,
+        "rms_norm_eps": 1e-6, "embedding_norm_eps": 1e-6, "embed_scale": 8.0,
+        "use_attention_gate": true, "use_head_qk_norm": true, "linear_allow_neg_eigval": true,
+        "linear_conv_kernel_dim": 4, "linear_num_key_heads": 2, "linear_num_value_heads": 2,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 256, "tie_word_embeddings": false,
+        "max_position_embeddings": 256, "layer_types": ["linear_attention", "full_attention"]
+    }"#;
+    let mut all: Vec<(String, Vec<usize>)> = vec![
+        ("model.embed_tokens.weight".into(), vec![96, 128]),
+        ("model.embed_norm.weight".into(), vec![128]),
+        ("model.norm.weight".into(), vec![128]),
+        ("lm_head.weight".into(), vec![96, 128]),
+    ];
+    for l in 0..2 {
+        let mut put = |name: &str, shape: &[usize]| {
+            all.push((format!("model.layers.{l}.{name}"), shape.to_vec()))
+        };
+        for norm in [
+            "input_layernorm",
+            "post_attention_layernorm",
+            "ffn_layernorm",
+            "post_feedforward_layernorm",
+        ] {
+            put(&format!("{norm}.weight"), &[128]);
+        }
+        put("mlp.gate_proj.weight", &[256, 128]);
+        put("mlp.up_proj.weight", &[256, 128]);
+        put("mlp.down_proj.weight", &[128, 256]);
+        if l == 0 {
+            for (name, wide) in [("q", 256), ("k", 256), ("v", 512)] {
+                put(&format!("linear_attn.{name}_proj.weight"), &[wide, 128]);
+                put(&format!("linear_attn.{name}_conv1d.weight"), &[wide, 1, 4]);
+            }
+            put("linear_attn.g_proj.weight", &[512, 128]);
+            put("linear_attn.a_proj.weight", &[2, 128]);
+            put("linear_attn.b_proj.weight", &[2, 128]);
+            put("linear_attn.A_log", &[2]);
+            put("linear_attn.dt_bias", &[2]);
+            put("linear_attn.o_norm.weight", &[256]);
+            put("linear_attn.o_proj.weight", &[128, 512]);
+        } else {
+            for name in ["q", "k", "v"] {
+                put(&format!("self_attn.{name}_proj.weight"), &[256, 128]);
+            }
+            put("self_attn.q_norm.weight", &[128]);
+            put("self_attn.k_norm.weight", &[128]);
+            put("self_attn.attn_gate.weight", &[256, 128]);
+            put("self_attn.o_proj.weight", &[128, 256]);
+        }
+    }
+    tiny_source(config.into(), dtype, all)
+}
+
+/// A Sprout: routers over cells of two layers, and a bilinear map on the queries of both mixers.
+fn build_tiny_sprout_source(
+    dtype: melatonin_core::WeightDtype,
+) -> melatonin_core::PreloadedWeightSource {
+    let config = r#"{
+        "model_type": "sprout", "vocab_size": 96, "hidden_size": 128, "intermediate_size": 256,
+        "num_hidden_layers": 5, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 256,
+        "rms_norm_eps": 1e-6, "linear_conv_kernel_dim": 4, "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4, "linear_key_head_dim": 128, "linear_value_head_dim": 64,
+        "routing_block_size": 2, "tie_word_embeddings": false, "max_position_embeddings": 256,
+        "layer_types": ["linear_attention", "full_attention", "linear_attention",
+                        "full_attention", "linear_attention"]
+    }"#;
+    let mut all: Vec<(String, Vec<usize>)> = vec![
+        ("model.embed_tokens.weight".into(), vec![96, 128]),
+        ("model.norm.weight".into(), vec![128]),
+        ("model.readout_router.query".into(), vec![128]),
+        ("model.readout_router.bias".into(), vec![4]),
+        ("lm_head.weight".into(), vec![96, 128]),
+    ];
+    for l in 0..5 {
+        let mut put = |name: &str, shape: &[usize]| {
+            all.push((format!("model.layers.{l}.{name}"), shape.to_vec()))
+        };
+        put("input_layernorm.weight", &[128]);
+        put("post_attention_layernorm.weight", &[128]);
+        if l > 0 {
+            put("attn_router.query", &[128]);
+            put("attn_router.bias", &[1 + l / 2 + l % 2]);
+        }
+        put("mlp_router.query", &[128]);
+        put("mlp_router.bias", &[2 + l / 2]);
+        put("attn_scale", &[]);
+        put("mlp_scale", &[]);
+        put("mlp.gate_proj.weight", &[256, 128]);
+        put("mlp.up_proj.weight", &[256, 128]);
+        put("mlp.down_proj.weight", &[128, 256]);
+        if l % 2 == 0 {
+            for name in ["q", "k", "v", "g"] {
+                put(&format!("linear_attn.{name}_proj.weight"), &[256, 128]);
+            }
+            put("linear_attn.conv1d.weight", &[768, 1, 4]);
+            put("linear_attn.qk_bilinear", &[2, 128, 128]);
+            put("linear_attn.a_proj.weight", &[4, 128]);
+            put("linear_attn.b_proj.weight", &[4, 128]);
+            put("linear_attn.A_log", &[4]);
+            put("linear_attn.dt_bias", &[4]);
+            put("linear_attn.o_norm.weight", &[64]);
+            put("linear_attn.o_proj.weight", &[128, 256]);
+        } else {
+            put("self_attn.q_proj.weight", &[512, 128]);
+            put("self_attn.k_proj.weight", &[256, 128]);
+            put("self_attn.v_proj.weight", &[256, 128]);
+            put("self_attn.q_norm.weight", &[2, 256]);
+            put("self_attn.qk_bilinear", &[2, 256, 256]);
+            put("self_attn.attn_gate.weight", &[512, 128]);
+            put("self_attn.o_proj.weight", &[128, 512]);
+        }
+    }
+    tiny_source(config.into(), dtype, all)
+}
+
 fn build_tiny_gpt2_source(
     dtype: melatonin_core::WeightDtype,
 ) -> melatonin_core::PreloadedWeightSource {
@@ -4963,6 +5146,18 @@ fn test_fast_path_parity_qwen3_qwen35_gpt2_gemma3() {
     let src_gem = build_tiny_gemma3_source(WeightDtype::F32);
     let m_gem = LoadedModel::load(ctx.clone(), &src_gem).unwrap();
     verify_std_vs_fast_model("gemma3-f32", &m_gem, &prompt);
+
+    for (tag, dt) in [("f32", WeightDtype::F32), ("f16", WeightDtype::F16)] {
+        for (family, src) in [
+            ("olmicro", build_tiny_olmicro_source(dt)),
+            ("sprout", build_tiny_sprout_source(dt)),
+        ] {
+            let model = LoadedModel::load(ctx.clone(), &src).unwrap();
+            let before = model.cached_pipeline_count();
+            verify_std_vs_fast_model(&format!("{family}-{tag}"), &model, &prompt);
+            assert!(model.cached_pipeline_count() > before);
+        }
+    }
 }
 
 #[test]
@@ -4993,6 +5188,14 @@ fn test_fast_path_mobile_portable_fallback_no_subgroups_no_f16() {
         (
             "mobile-qwen3.5-f16",
             build_tiny_qwen3_5_source(WeightDtype::F16),
+        ),
+        (
+            "mobile-olmicro-f16",
+            build_tiny_olmicro_source(WeightDtype::F16),
+        ),
+        (
+            "mobile-sprout-f16",
+            build_tiny_sprout_source(WeightDtype::F16),
         ),
     ] {
         let m_mobile = LoadedModel::load(mobile_ctx.clone(), &src).unwrap();

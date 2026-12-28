@@ -5,6 +5,7 @@ pub mod olmo;
 pub mod qwen3;
 pub mod qwen3_5;
 pub mod qwen3_moe;
+pub mod sprout;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +27,7 @@ use crate::hooks::{
     ForwardOutput, HookProgram, HostForwardOutput, LogitsMode, PreparedHookProgram,
 };
 use crate::ops::Ops;
+use crate::ops::head_map::HeadMap;
 use crate::ops::interp::{
     DOT_SKIP, DotWeight, FootprintReadResult, LensReadResult, MultiLayerLensReadResult,
     ReadRowForm, SaeTopKResult, SaeWeights, SampleParams, SampleResult, TopKLogitsOptions,
@@ -142,6 +144,9 @@ pub struct HeadWeights {
     pub v: Vec<f32>,
     /// `[n_ids, head_dim, d_model]` output write columns `W_O^h` transposed to `[head_dim, d_model]`.
     pub o: Vec<f32>,
+    /// `[n_ids, key_dim, key_dim]` row-major bilinear maps `B_h`, by which a query meets a key as
+    /// `qᵀ B_h k` (empty where queries meet keys channel by channel).
+    pub qk_map: Vec<f32>,
 }
 
 /// Static read/write vectors for a set of OV attention neurons at one gated layer (exact dequantized f32).
@@ -253,6 +258,9 @@ impl LoadedModel {
             "olmo3" => Ok(LoadedModel::Decoder(Box::new(olmo::load_olmo3(
                 ctx, source, &val,
             )?))),
+            "sprout" => Ok(LoadedModel::Decoder(Box::new(sprout::load_sprout(
+                ctx, source, &val,
+            )?))),
             "gemma3" | "gemma3_text" => Ok(LoadedModel::Decoder(Box::new(gemma::load_gemma3(
                 ctx, source, &val,
             )?))),
@@ -344,6 +352,14 @@ impl LoadedModel {
         match self {
             LoadedModel::Qwen3(_) => 1.0,
             LoadedModel::Decoder(m) => m.embed_scale.unwrap_or(1.0),
+        }
+    }
+
+    /// The norm between the scaled embedding and block 0, where the model has one.
+    fn embed_norm(&self) -> Option<&decoder::NormLayer> {
+        match self {
+            LoadedModel::Qwen3(_) => None,
+            LoadedModel::Decoder(m) => m.embed_norm.as_ref(),
         }
     }
 
@@ -1186,6 +1202,18 @@ impl LoadedModel {
             inv_denom[r] = (1.0 / var.max(1e-30).sqrt()) as f32;
         }
 
+        // A model that norms its embeddings adds `gain ⊙ (s·E[v]) / rms(s·E[v])` to the residual:
+        // the gain goes over to `u`, and each row's own scale is read on the GPU.
+        let embed_norm = match self.embed_norm() {
+            Some(norm) => Some(self.read_norm_layer_async(norm, d).await?),
+            None => None,
+        };
+        let mut u_host = u_host;
+        if let Some(norm) = &embed_norm {
+            for (i, x) in u_host.iter_mut().enumerate() {
+                *x *= norm.weight[i % d];
+            }
+        }
         let u_tensor = Tensor::from_f32_slice(self.ctx(), "sl-u", vec![n_rows, d], &u_host)?;
         self.ops()
             .s_lens_footprint_async(
@@ -1194,6 +1222,7 @@ impl LoadedModel {
                 &inv_denom,
                 self.embed_tokens(),
                 self.embed_scale(),
+                embed_norm.map(|norm| norm.eps),
                 mask_ids,
                 top_k,
                 probe_token_ids,
@@ -1244,14 +1273,16 @@ impl LoadedModel {
         Matrix::from_f32(self.ctx(), "sl-k", d, d, k)
     }
 
-    /// S-lens footprint read (`z_L(v) = (s_E*(u·E[v]) - u·mean_E) / sqrt(max(var_u, 1e-30))`).
+    /// S-lens footprint read (`z_L(v) = (u·x[v] - u·mean_E) / sqrt(max(var_u, 1e-30))`), over what
+    /// each token adds to the residual: `x[v] = s_E*E[v]`, through `embed_norm` where the model has
+    /// one. `mean_E` and `cov_e` are those rows' own.
     /// - `vectors`: `[n_rows, d_model]` site activations `h`.
     /// - `neutral_mean`: optional `[d_model]` centering vector subtracted from `h`.
     /// - `k_matrix`: optional `[d_model, d_model]` row-major `[d_embed, d_resid]` projection
     ///   applied as `u = (h - μ) @ k_matrix^T` (row `j` produces embedding coordinate `u[j]`;
     ///   transpose first if your matrix is stored in `[d_resid, d_embed]` layout for `(h - μ) @ K`).
-    /// - `mean_e`: `[d_model]` mean scaled embedding vector (`E[s_E * E[v]]`).
-    /// - `cov_e`: optional `[d_model, d_model]` scaled embedding covariance (used if `var_u` is `None`).
+    /// - `mean_e`: `[d_model]` mean of `x[v]` over the vocabulary.
+    /// - `cov_e`: optional `[d_model, d_model]` covariance of `x[v]` (used if `var_u` is `None`).
     /// - `var_u`: optional `[n_rows]` precomputed denominator variance `u^T Σ_E u`.
     /// - `mask_ids`: token IDs masked to `-inf` (e.g. non-word / special tokens).
     #[allow(clippy::too_many_arguments)]
@@ -1977,6 +2008,7 @@ impl LoadedModel {
                     k,
                     v,
                     o,
+                    qk_map: Vec::new(),
                 })
             }
             LoadedModel::Decoder(m) => {
@@ -2106,6 +2138,10 @@ impl LoadedModel {
                                 *x *= t;
                             }
                         }
+                        let key_heads = head_ids
+                            .iter()
+                            .map(|&h| (h as usize / groups).min(n_k.saturating_sub(1)));
+                        let qk_map = self.read_head_maps(dn.q_map.as_ref(), key_heads).await?;
                         return Ok(HeadWeights {
                             head_dim: d_v,
                             key_dim: d_k,
@@ -2116,6 +2152,7 @@ impl LoadedModel {
                             k,
                             v,
                             o,
+                            qk_map,
                         });
                     }
                 };
@@ -2245,6 +2282,9 @@ impl LoadedModel {
                         (q, k, v, o)
                     }
                 };
+                let qk_map = self
+                    .read_head_maps(a.q_map.as_ref(), head_ids.iter().map(|&h| h as usize))
+                    .await?;
                 Ok(HeadWeights {
                     head_dim: hd,
                     key_dim: hd,
@@ -2255,9 +2295,41 @@ impl LoadedModel {
                     k,
                     v,
                     o,
+                    qk_map,
                 })
             }
         }
+    }
+
+    /// `[heads, dim, dim]` row-major maps `B_h` of the asked heads (nothing without a map).
+    async fn read_head_maps(
+        &self,
+        map: Option<&HeadMap>,
+        heads: impl Iterator<Item = usize>,
+    ) -> Result<Vec<f32>> {
+        let Some(map) = map else {
+            return Ok(Vec::new());
+        };
+        let dim = map.dim;
+        let rows: Vec<u32> = heads
+            .flat_map(|h| (h * dim) as u32..((h + 1) * dim) as u32)
+            .collect();
+        let columns = self
+            .ops()
+            .gather_matrix_rows_async(&map.columns, &rows)
+            .await?;
+        let mut out = vec![0.0f32; columns.len()];
+        for (from, to) in columns
+            .chunks_exact(dim * dim)
+            .zip(out.chunks_exact_mut(dim * dim))
+        {
+            for j in 0..dim {
+                for i in 0..dim {
+                    to[i * dim + j] = from[j * dim + i];
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Read static value/gate/output weight vectors for selected OV attention neurons at a gated `layer`.

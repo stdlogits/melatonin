@@ -112,6 +112,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // 2. Fused Residual Add + RMSNorm / LayerNorm (in-place residual update + norm)
 // =============================================================================
 
+/// In-place `a += b`.
+pub const FAST_ADD_INTO_WGSL: &str = r#"
+struct Uniforms {
+    len: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read_write> a: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * 65535u * 256u;
+    if (idx >= u.len) { return; }
+    a[idx] += b[idx];
+}
+"#;
+
 /// Fused in-place `resid[i] += delta[i]; out[i] = rms_norm(resid[i])` (`dim % 4 == 0`, portable).
 /// Eliminates standalone residual `add` dispatches and one full VRAM roundtrip per sublayer.
 pub const FAST_ADD_RMS_NORM_WGSL: &str = r#"
@@ -1084,6 +1105,8 @@ fn main(
 /// - bit 3 (8): apply weightless `v_norm`
 /// - bit 4 (16): `kv_shared` (skip KV scatter; only transform Q)
 /// - bit 5 (32): `k_eq_v` (read `k` as `v` source)
+/// - bit 6 (64): leave `q` alone (only scatter K/V)
+/// - bit 7 (128): SiLU on `k` before its norm
 pub const FAST_QK_NORM_ROPE_KV_WGSL: &str = r#"
 struct Uniforms {
     batch: u32,
@@ -1123,8 +1146,9 @@ fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let job = wg.y * u.grid_x + wg.x;
-    let q_jobs = u.batch * u.seq_len * u.n_heads;
+    let q_jobs = select(u.batch * u.seq_len * u.n_heads, 0u, (u.flags & 64u) != 0u);
     let kv_jobs = select(u.batch * u.seq_len * u.n_kv_heads, 0u, (u.flags & 16u) != 0u);
+    let silu_k = (u.flags & 128u) != 0u;
     if (job >= q_jobs + kv_jobs) { return; }
 
     let tid = lid.x;
@@ -1206,7 +1230,8 @@ fn main(
         var sum_sq: f32 = 0.0;
         var d = tid;
         while (d < hd) {
-            let val = k_in[src_base + d];
+            var val = k_in[src_base + d];
+            if (silu_k) { val = val / (1.0 + exp(-val)); }
             smem[d] = val;
             sum_sq += val * val;
             d += 64u;
@@ -3669,7 +3694,7 @@ fn main(
     let wg_id = wg.y * u.grid_x + wg.x;
     let job = wg_id * 4u + warp;
 
-    let q_jobs = u.batch * u.seq_len * u.n_heads;
+    let q_jobs = select(u.batch * u.seq_len * u.n_heads, 0u, (u.flags & 64u) != 0u);
     let kv_jobs = select(u.batch * u.seq_len * u.n_kv_heads, 0u, (u.flags & 16u) != 0u);
     let is_active = job < q_jobs + kv_jobs;
     let is_q = job < q_jobs;
@@ -3710,6 +3735,10 @@ fn main(
             dst_base = ((b * u.n_kv_heads + kv_h) * u.max_seq + (u.pos_offset + t)) * hd4;
             if (has_c0) { v0 = k_in[src_base + lane]; }
             if (has_c1) { v1 = k_in[src_base + lane + 32u]; }
+            if ((u.flags & 128u) != 0u) {
+                v0 = v0 / (vec4<f32>(1.0) + exp(-v0));
+                v1 = v1 / (vec4<f32>(1.0) + exp(-v1));
+            }
         }
     }
 

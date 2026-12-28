@@ -317,6 +317,9 @@ export interface HeadWeights {
   k: Float32Array;
   v: Float32Array;
   o: Float32Array;
+  /** `[n, keyDim, keyDim]` row-major bilinear maps `B`, by which a query meets a key as `qᵀ B k`
+   *  (absent where queries meet keys channel by channel). */
+  qkMap?: Float32Array;
 }
 
 export interface OvWeights {

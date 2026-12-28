@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import sys
@@ -129,6 +130,99 @@ def run_melatonin_all_sites(model: melatonin.Model, token_ids: list[int]) -> tup
     out = model.forward(token_ids, hooks=hooks)
     lp_sites = {name: np.asarray(val) for name, val in out.reads.items()}
     return np.asarray(out.logits), lp_sites
+
+
+def check_fast_path_parity(
+    model: melatonin.Model,
+    token_ids: list[int],
+    label: str,
+    max_abs_tol: float = 1e-4,
+) -> None:
+    """The fused path against the hooked one: a whole prompt, single steps after a prompt, greedy text."""
+    split = len(token_ids) // 2
+    seen = {}
+    for fast in (False, True):
+        model.set_fast_path(fast)
+        kernels = model.cached_pipeline_count()
+        prompt = np.asarray(model.forward(token_ids).logits)
+        session = model.new_session(max(64, len(token_ids) + 16))
+        steps = [np.asarray(model.forward(token_ids[:split], session=session).logits)]
+        steps += [np.asarray(model.forward([t], session=session).logits) for t in token_ids[split:]]
+        text = list(model.generate_greedy(token_ids, 20))
+        seen[fast] = prompt, np.concatenate(steps, axis=1), text, model.cached_pipeline_count() - kernels
+    model.set_fast_path(False)
+    (prompt, steps, text, _), (fast_prompt, fast_steps, fast_text, kernels) = seen[False], seen[True]
+    d_prompt = float(np.max(np.abs(prompt - fast_prompt)))
+    d_steps = float(np.max(np.abs(steps - fast_steps)))
+    print(f"[{label}] fast path vs hooked: prompt={d_prompt:.3e}, steps={d_steps:.3e}, kernels of its own={kernels}")
+    assert kernels > 0, f"{label}: the fast path fell back to the hooked one"
+    assert d_prompt < max_abs_tol and d_steps < max_abs_tol
+    assert text == fast_text, f"{label}: greedy text differs: {text} vs {fast_text}"
+
+
+def write_q4_twins(
+    source: pathlib.Path, out: pathlib.Path, keep: tuple[str, ...] = ()
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """`source` in 4 bits as a q4f32_1 folder (bilinear maps and matrices named in `keep` stay
+    f16), and a folder that holds the very same rounded weights in fp32."""
+    from safetensors.torch import load_file, save_file
+
+    config = json.loads((source / "config.json").read_text())
+    state = {k: v.float().numpy() for k, v in load_file(source / "model.safetensors").items()}
+    if config["model_type"] == "sprout":
+        branch = (2.0 / config["num_hidden_layers"]) ** 0.5
+        for name in [k for k in state if k.endswith(("o_proj.weight", "down_proj.weight"))]:
+            layer = name.split(".")[2]
+            scale = "attn_scale" if name.endswith("o_proj.weight") else "mlp_scale"
+            state[name] = state[name] * (branch * float(state[f"model.layers.{layer}.{scale}"]))
+        state = {k: v for k, v in state.items() if not k.endswith(("attn_scale", "mlp_scale"))}
+        config["folded_branch_scales"] = True
+
+    q4, whole = out / "q4", out / "whole"
+    records, blob, rounded = [], bytearray(), {}
+
+    def put(name: str, value: np.ndarray, dtype: str) -> None:
+        raw = value.tobytes()
+        records.append({"name": name, "shape": list(value.shape), "dtype": dtype, "format": "raw",
+                        "nbytes": len(raw), "byteOffset": len(blob)})
+        blob.extend(raw)
+
+    for name, w in state.items():
+        matrix = w.ndim == 2 and name.endswith(("_proj.weight", "attn_gate.weight", "embed_tokens.weight", "lm_head.weight"))
+        if not matrix and not name.endswith("qk_bilinear"):
+            put(name, w.astype("<f4"), "float32")
+            rounded[name] = torch.from_numpy(w.copy())
+        elif not matrix or any(part in name for part in keep):
+            put(name, w.astype("<f2"), "float16")
+            rounded[name] = torch.from_numpy(w.astype(np.float16).astype(np.float32))
+        else:
+            groups = w.reshape(w.shape[0], -1, 32)
+            scale = (np.abs(groups).max(-1) / 7.0).astype("<f2")
+            step = np.where(scale == 0, 1, scale).astype(np.float32)[..., None]
+            level = np.clip(np.rint(groups / step) + 7, 0, 15).astype("<u4")
+            words = (level.reshape(w.shape[0], -1, 8) << (4 * np.arange(8, dtype="<u4"))).sum(-1, dtype="<u4")
+            put(name.removesuffix(".weight") + ".q_weight", words, "uint32")
+            put(name.removesuffix(".weight") + ".q_scale", scale, "float16")
+            rounded[name] = torch.from_numpy(((level.astype(np.float32) - 7) * scale[..., None].astype(np.float32)).reshape(w.shape))
+
+    q4.mkdir(parents=True)
+    whole.mkdir()
+    (q4 / "params_shard_0.bin").write_bytes(blob)
+    shard = {"dataPath": "params_shard_0.bin", "format": "raw-shard", "nbytes": len(blob), "records": records}
+    (q4 / "tensor-cache.json").write_text(json.dumps({"metadata": {"ParamSize": len(records)}, "records": [shard]}))
+    chat = {"model_type": config["model_type"], "quantization": "q4f32_1", "model_config": config}
+    (q4 / "mlc-chat-config.json").write_text(json.dumps(chat))
+    (whole / "config.json").write_text(json.dumps(config))
+    save_file(rounded, str(whole / "model.safetensors"))
+    return q4, whole
+
+
+def check_q4_parity(source: pathlib.Path, out: pathlib.Path, token_ids: list[int], label: str) -> None:
+    """Every site of a 4-bit checkpoint against the same rounded weights in fp32, then its fast path."""
+    q4, whole = (melatonin.Model.load(str(p)) for p in write_q4_twins(source, out, keep=("a_proj", "b_proj")))
+    want, got = run_melatonin_all_sites(whole, token_ids)[1], run_melatonin_all_sites(q4, token_ids)[1]
+    compare_site_dicts(want, got, max_abs_tol=1e-4, min_cos_tol=0.99999, label=f"{label} q4", rel_tol=1e-3)
+    check_fast_path_parity(q4, token_ids, f"{label} q4")
 
 
 def check_kv_or_recurrent_decode_parity(

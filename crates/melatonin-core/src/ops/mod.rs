@@ -1,6 +1,7 @@
 pub mod attn;
 pub mod deltanet;
 pub mod elem;
+pub mod head_map;
 pub mod hook_ops;
 pub mod interp;
 pub mod matmul;
@@ -8,6 +9,7 @@ pub mod moe;
 pub mod norm;
 pub mod profiler;
 pub mod rope;
+pub mod route;
 pub mod shaders;
 pub mod shaders_b;
 pub mod shaders_c;

@@ -17,7 +17,7 @@ use crate::cache::Session;
 use crate::device::{GpuContext, OwnedBuffer};
 use crate::error::{MelatoninError, Result};
 use crate::fast::shaders::{
-    FAST_ADD_LAYER_NORM_WGSL, FAST_ADD_RMS_NORM_WGSL, FAST_ARGMAX_STAGE1_WGSL,
+    FAST_ADD_INTO_WGSL, FAST_ADD_LAYER_NORM_WGSL, FAST_ADD_RMS_NORM_WGSL, FAST_ARGMAX_STAGE1_WGSL,
     FAST_ARGMAX_STAGE2_WGSL, FAST_CONV1D_INPLACE_SILU_SPLIT_WGSL, FAST_DELTANET_AB_F16_WGSL,
     FAST_EMBED_SINGLE_Q4F32_WGSL, FAST_EMBED_SINGLE_WGSL, FAST_FLASH_DECODE_COMBINE_WGSL,
     FAST_FLASH_DECODE_SPLIT_WGSL, FAST_GATE_UP_ACT_F16_PORTABLE_WGSL, FAST_L2_NORM_QK_INPLACE_WGSL,
@@ -38,15 +38,18 @@ use crate::model::decoder::{
     DecoderModel, DeltaNetQkv, GatedAct, MixerLayer, MlpLayer, NormLayer, QkvProjection, UngatedAct,
 };
 use crate::model::qwen3::Qwen3Model;
+use crate::ops::attn::SILU_K_KV_FLAGS;
+use crate::ops::head_map::{HeadMap, HeadMapInput};
 use crate::ops::interp::{SampleParams, SampleResult, finalize_sample_from_blocks};
-use crate::ops::norm::RmsNormMode;
+use crate::ops::norm::{RmsNormMode, rms_norm_gated_kernel};
+use crate::ops::route::{RouteAux, Router};
 use crate::ops::shaders::{
     ADD_WGSL, MATMUL_GEMV_F16_WGSL, MATMUL_GEMV_Q4F32_WGSL, MATMUL_GEMV_WGSL, RMS_NORM_WGSL,
     SILU_MUL_WGSL,
 };
 use crate::ops::shaders_b::{
     CONCAT_3_WGSL, DELTANET_BETA_DECAY_WGSL, DELTANET_RULE_WGSL, GELU_MUL_WGSL, LAYER_NORM_WGSL,
-    RMS_NORM_GATED_WGSL, SOFTCAP_WGSL, SPLIT_Q_GATE_WGSL, SPLIT_QKV_WGSL, UNARY_ACT_WGSL,
+    SOFTCAP_WGSL, SPLIT_Q_GATE_WGSL, SPLIT_QKV_WGSL, UNARY_ACT_WGSL,
 };
 use crate::ops::shaders_c::VOCAB_BLOCK_STATS_TOPK_WGSL;
 use crate::ops::shaders_fast::{
@@ -55,7 +58,7 @@ use crate::ops::shaders_fast::{
     layer_norm_vec4_sg32_wgsl, matmul_gemv_f16_hw_sg32_n4_wgsl, matmul_gemv_f16_hw_sg32_wgsl,
     matmul_gemv_f16_hw_sg64_wgsl, matmul_gemv_f16_sg64_wgsl, matmul_gemv_f32_sg32_wgsl,
     matmul_gemv_f32_sg64_wgsl, matmul_gemv_q4f32_sg32_wgsl, matmul_gemv_q4f32_sg64_wgsl,
-    rms_norm_gated_vec4_sg32_wgsl, rms_norm_vec4_sg32_wgsl, rms_norm_vec4_sg64_wgsl,
+    rms_norm_vec4_sg32_wgsl, rms_norm_vec4_sg64_wgsl,
 };
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{Matrix, WeightDtype};
@@ -667,6 +670,9 @@ impl SampleResources {
 /// Persistent GPU scratch buffers for `B=1, T=1` fast-path decode (all destroyed on drop).
 struct FastWorkspace {
     resid: OwnedBuffer,
+    /// A routed model's streams: the embedding, then one per cell of layers. The sources of a
+    /// router are the first `n_sources` of them.
+    cells: Vec<OwnedBuffer>,
     norm_buf: OwnedBuffer,
     q_buf: OwnedBuffer,
     q_split_buf: OwnedBuffer,
@@ -683,6 +689,7 @@ struct FastWorkspace {
     split_ml: OwnedBuffer,
     dn_qkv: OwnedBuffer,
     dn_q: OwnedBuffer,
+    dn_q_map: OwnedBuffer,
     dn_k: OwnedBuffer,
     dn_v: OwnedBuffer,
     dn_a_raw: OwnedBuffer,
@@ -1930,6 +1937,68 @@ impl<'a> PlanBuilder<'a> {
         self.record(pipe, wx, wy, slot, &[a_buf, b_buf, out_buf]);
     }
 
+    /// `to += x @ w`, by way of `spare` where the kernel for `w` cannot add in place.
+    fn record_linear_add_m1(
+        &mut self,
+        x_buf: &wgpu::Buffer,
+        w: &Matrix,
+        bias: Option<&wgpu::Buffer>,
+        to: &wgpu::Buffer,
+        spare: &wgpu::Buffer,
+    ) -> Result<()> {
+        if self.can_fuse_epilogue_m1(w) {
+            self.record_linear_m1_epilogue(x_buf, w, bias, to, 1)?;
+            return Ok(());
+        }
+        self.record_linear_m1(x_buf, w, bias, spare)?;
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, false),
+            bgl_storage(2, true),
+        ];
+        let pipe = self.ops.kernels.get_or_compile_with_layout(
+            "fast-add-into",
+            FAST_ADD_INTO_WGSL,
+            "main",
+            &entries,
+        );
+        let (wx, wy) = dispatch_2d(w.rows, 256);
+        let slot = self.push_static(&LenUniforms {
+            len: w.rows as u32,
+            a: 0,
+            b: 0,
+            c: 0,
+        });
+        self.record(pipe, wx, wy, slot, &[to, spare]);
+        Ok(())
+    }
+
+    /// What a routed sublayer reads: the router's mixture of the first streams after its norm.
+    fn record_route_m1(&mut self, cells: &[OwnedBuffer], router: &Router, out_buf: &wgpu::Buffer) {
+        let buffers: Vec<&wgpu::Buffer> = cells[..router.n_sources]
+            .iter()
+            .map(|cell| &**cell)
+            .chain([router.packed.buffer(), out_buf])
+            .collect();
+        let slot = self.push_static(&router.uniforms(1, 1));
+        let pipe = router.pipeline(self.ops, RouteAux::Only);
+        self.record(pipe, 1, 1, slot, &buffers);
+    }
+
+    fn record_head_map_m1(
+        &mut self,
+        q_buf: &wgpu::Buffer,
+        map: &HeadMap,
+        input: HeadMapInput<'_>,
+        out_buf: &wgpu::Buffer,
+    ) {
+        let (wx, wy, grid_x) = dispatch_rows(map.n_heads);
+        let slot = self.push_static(&input.uniforms(1, map, grid_x));
+        let weight = input.weight(&self.ops.ctx);
+        let pipe = map.pipeline(self.ops);
+        self.record(pipe, wx, wy, slot, &[q_buf, map.buffer(), weight, out_buf]);
+    }
+
     fn record_embed_single(
         &mut self,
         token_slot: &wgpu::Buffer,
@@ -2103,6 +2172,7 @@ fn alloc_workspace_for_qwen3(ctx: &GpuContext, m: &Qwen3Model) -> FastWorkspace 
     let split_ml_elems = info.num_attention_heads * (FLASH_DECODE_SPLITS as usize) * 2;
     FastWorkspace {
         resid: alloc_owned(ctx, "fast-resid", d),
+        cells: Vec::new(),
         norm_buf: alloc_owned(ctx, "fast-norm", d),
         q_buf: alloc_owned(ctx, "fast-q", q_dim),
         q_split_buf: alloc_owned(ctx, "fast-q-split", 1),
@@ -2119,6 +2189,7 @@ fn alloc_workspace_for_qwen3(ctx: &GpuContext, m: &Qwen3Model) -> FastWorkspace 
         split_ml: alloc_owned(ctx, "fast-split-ml", split_ml_elems),
         dn_qkv: alloc_owned(ctx, "fast-dn-qkv", 1),
         dn_q: alloc_owned(ctx, "fast-dn-q", 1),
+        dn_q_map: alloc_owned(ctx, "fast-dn-q-map", 1),
         dn_k: alloc_owned(ctx, "fast-dn-k", 1),
         dn_v: alloc_owned(ctx, "fast-dn-v", 1),
         dn_a_raw: alloc_owned(ctx, "fast-dn-a", 1),
@@ -2148,6 +2219,7 @@ fn alloc_workspace_for_decoder(ctx: &GpuContext, m: &DecoderModel) -> FastWorksp
     let mut max_inter = info.intermediate_size.max(1);
     let mut max_dn_qkv = 1usize;
     let mut max_dn_qk = 1usize;
+    let mut max_dn_q_map = 1usize;
     let mut max_dn_v = 1usize;
     let mut max_dn_hv = 1usize;
 
@@ -2169,8 +2241,11 @@ fn alloc_workspace_for_decoder(ctx: &GpuContext, m: &DecoderModel) -> FastWorksp
                         max_q_split = max_q_split.max(q_w);
                     }
                 }
-                if a.attn_gate.is_some() {
-                    max_gate = max_gate.max(a.n_heads);
+                if let Some(gate) = &a.attn_gate {
+                    max_gate = max_gate.max(gate.rows);
+                }
+                if a.q_map.is_some() {
+                    max_q_split = max_q_split.max(q_w);
                 }
                 max_kv = max_kv.max(kv_w);
                 max_attn_z = max_attn_z.max(q_w);
@@ -2183,6 +2258,9 @@ fn alloc_workspace_for_decoder(ctx: &GpuContext, m: &DecoderModel) -> FastWorksp
                 let vd = dn.n_v_heads * dn.d_v;
                 max_dn_qkv = max_dn_qkv.max(2 * kd + vd);
                 max_dn_qk = max_dn_qk.max(kd);
+                if dn.q_map.is_some() {
+                    max_dn_q_map = max_dn_q_map.max(kd);
+                }
                 max_dn_v = max_dn_v.max(vd);
                 max_dn_hv = max_dn_hv.max(dn.n_v_heads);
                 max_gate = max_gate.max(vd);
@@ -2199,6 +2277,9 @@ fn alloc_workspace_for_decoder(ctx: &GpuContext, m: &DecoderModel) -> FastWorksp
 
     FastWorkspace {
         resid: alloc_owned(ctx, "fast-resid", d),
+        cells: (0..m.routing.as_ref().map_or(0, |r| r.readout.n_sources))
+            .map(|_| alloc_owned(ctx, "fast-cell", d))
+            .collect(),
         norm_buf: alloc_owned(ctx, "fast-norm", d),
         q_buf: alloc_owned(ctx, "fast-q", max_q),
         q_split_buf: alloc_owned(ctx, "fast-q-split", max_q_split),
@@ -2215,6 +2296,7 @@ fn alloc_workspace_for_decoder(ctx: &GpuContext, m: &DecoderModel) -> FastWorksp
         split_ml: alloc_owned(ctx, "fast-split-ml", max_split_ml),
         dn_qkv: alloc_owned(ctx, "fast-dn-qkv", max_dn_qkv),
         dn_q: alloc_owned(ctx, "fast-dn-q", max_dn_qk),
+        dn_q_map: alloc_owned(ctx, "fast-dn-q-map", max_dn_q_map),
         dn_k: alloc_owned(ctx, "fast-dn-k", max_dn_qk),
         dn_v: alloc_owned(ctx, "fast-dn-v", max_dn_v),
         dn_a_raw: alloc_owned(ctx, "fast-dn-a", max_dn_hv),
@@ -2688,7 +2770,7 @@ impl FastDecodePlan {
         let info = m.info();
         if session.batch_size != 1
             || m.ple.is_some()
-            || m.embed_norm.is_some()
+            || (m.routing.is_some() && !m.routes_plainly())
             || !info.hidden_size.is_multiple_of(4)
         {
             return Ok(None);
@@ -2707,6 +2789,12 @@ impl FastDecodePlan {
                     }
                     if a.kv_shared_source.is_some() {
                         return Ok(None);
+                    }
+                    if a.qk_silu || a.q_map.is_some() {
+                        if a.fused_bilinear().is_none() {
+                            return Ok(None);
+                        }
+                        continue;
                     }
                     if let Some((n, full_w)) = &a.q_norm
                         && (*full_w || !matches!(n, NormLayer::Rms { .. }))
@@ -2769,14 +2857,25 @@ impl FastDecodePlan {
         let mut b = PlanBuilder::new(&m.ops);
         let d = info.hidden_size;
 
-        // 1. Embed (+ optional scale + optional learned pos_embed) -> ws.resid
+        // 1. Embed (+ optional scale + optional learned pos_embed + optional norm) -> ws.resid,
+        //    or the first of a routed model's streams
+        let embed_to: &wgpu::Buffer = if m.routing.is_some() {
+            &ws.cells[0]
+        } else if m.embed_norm.is_some() {
+            &ws.mlp_out
+        } else {
+            &ws.resid
+        };
         b.record_embed_single(
             &ws.token_slot,
             &m.embed_tokens,
             m.pos_embed.as_ref().map(|t| t.buffer()),
             m.embed_scale.unwrap_or(1.0),
-            &ws.resid,
+            embed_to,
         )?;
+        if let Some(norm) = &m.embed_norm {
+            b.record_norm_layer_m1(norm, embed_to, d, &ws.resid);
+        }
 
         // Pipelines reused across layers
         let qk_rope_entries = [
@@ -2970,8 +3069,13 @@ impl FastDecodePlan {
         };
 
         for (l, blk) in m.blocks.iter().enumerate() {
-            let fuse_n1 = !norm_buf_ready && mixer_fuses_n1[l];
-            let fuse_n2 = block_can_fuse_n2(blk);
+            // The stream a routed model's layer adds to, which nothing has written where a cell opens.
+            let cell: Option<(&wgpu::Buffer, bool)> = m.routing.as_ref().map(|r| {
+                let running = &ws.cells[1 + l / r.cell_layers];
+                (&**running, l.is_multiple_of(r.cell_layers))
+            });
+            let fuse_n1 = cell.is_none() && !norm_buf_ready && mixer_fuses_n1[l];
+            let fuse_n2 = cell.is_none() && block_can_fuse_n2(blk);
             let mixer_o_proj: &Matrix = match &blk.mixer {
                 MixerLayer::SoftmaxAttn(a) => &a.o_proj,
                 MixerLayer::GatedDeltaNet(dn) => &dn.out_proj,
@@ -2979,7 +3083,14 @@ impl FastDecodePlan {
             let fuse_mixer_resid_add = fuse_n2 && b.can_fuse_epilogue_m1(mixer_o_proj);
 
             // Prepare mixer input (`ws.norm_buf` if n1 present and not fused into mixer prologue)
-            let mixer_in: &wgpu::Buffer = if fuse_n1 {
+            let mixer_in: &wgpu::Buffer = if let Some(r) = &m.routing {
+                match (&r.attn[l], &blk.n1) {
+                    (Some(router), _) => b.record_route_m1(&ws.cells, router, &ws.norm_buf),
+                    (None, Some(n1)) => b.record_norm_layer_m1(n1, &ws.cells[0], d, &ws.norm_buf),
+                    (None, None) => return Ok(None),
+                }
+                &ws.norm_buf
+            } else if fuse_n1 {
                 &ws.resid
             } else if let Some(n1) = &blk.n1 {
                 if !norm_buf_ready {
@@ -3091,100 +3202,154 @@ impl FastDecodePlan {
                                 &ws.q_buf
                             };
 
-                            // Fused QK-Norm + RoPE + KV-cache scatter
-                            let mut flags = 0u32;
-                            let mut norm_eps = 1e-6f32;
-                            let mut norm_mode = 0u32;
-                            let q_nw = match &a.q_norm {
-                                Some((NormLayer::Rms { weight, eps, mode }, _)) => {
-                                    flags |= 1;
-                                    norm_eps = *eps;
-                                    norm_mode = *mode as u32;
-                                    weight
-                                        .as_ref()
-                                        .map(|t| t.buffer())
-                                        .unwrap_or(&m.ops.ctx.dummy_storage)
-                                }
-                                _ => &m.ops.ctx.dummy_storage,
-                            };
-                            let k_nw = match &a.k_norm {
-                                Some((NormLayer::Rms { weight, eps, mode }, _)) => {
-                                    flags |= 2;
-                                    norm_eps = *eps;
-                                    norm_mode = *mode as u32;
-                                    weight
-                                        .as_ref()
-                                        .map(|t| t.buffer())
-                                        .unwrap_or(&m.ops.ctx.dummy_storage)
-                                }
-                                _ => &m.ops.ctx.dummy_storage,
-                            };
-                            if a.v_norm.is_some() {
-                                flags |= 8;
-                            }
-                            if *k_eq_v {
-                                flags |= 32;
-                            }
-                            let (inv_freq_buf, rotary_dim, attn_scaling) = match &a.rope {
-                                Some(rc) => {
-                                    flags |= 4;
-                                    (rc.inv_freq.buffer(), rc.rotary_dim as u32, rc.attn_scaling)
-                                }
-                                None => (&m.ops.ctx.dummy_storage, 0u32, 1.0f32),
-                            };
-                            let use_qk_sg32 = qk_rope_sg32_pipe.is_some()
-                                && can_use_qk_rope_sg32(
-                                    &m.ops.ctx,
-                                    a.head_dim,
-                                    rotary_dim as usize,
+                            if let Some((map, q_input, k_eps)) = a.fused_bilinear() {
+                                // SiLU + weightless norm of K, scattered with V; then the queries' map
+                                let use_sg32 = qk_rope_sg32_pipe.is_some()
+                                    && can_use_qk_rope_sg32(&m.ops.ctx, a.head_dim, 0);
+                                let (wx, wy, grid_x) = dispatch_rows(if use_sg32 {
+                                    a.n_kv_heads.div_ceil(4)
+                                } else {
+                                    a.n_kv_heads
+                                });
+                                let slot = b.push_dynamic(DynTemplate::QkNormRopeKv(
+                                    QkNormRopeKvUniforms {
+                                        batch: 1,
+                                        seq_len: 1,
+                                        n_heads: a.n_kv_heads as u32,
+                                        n_kv_heads: a.n_kv_heads as u32,
+                                        head_dim: a.head_dim as u32,
+                                        max_seq: kv.max_seq as u32,
+                                        eps: k_eps,
+                                        attn_scaling: 1.0,
+                                        norm_mode: RmsNormMode::Weightless as u32,
+                                        flags: SILU_K_KV_FLAGS,
+                                        grid_x,
+                                        ..Zeroable::zeroed()
+                                    },
+                                ));
+                                let dummy = &m.ops.ctx.dummy_storage;
+                                b.record(
+                                    Arc::clone(match &qk_rope_sg32_pipe {
+                                        Some(pipe) if use_sg32 => pipe,
+                                        _ => &qk_rope_pipe,
+                                    }),
+                                    wx,
+                                    wy,
+                                    slot,
+                                    &[
+                                        &m.ops.ctx.dummy_storage_rw,
+                                        &ws.k_buf,
+                                        &ws.v_buf,
+                                        dummy,
+                                        dummy,
+                                        dummy,
+                                        kv.k.buffer(),
+                                        kv.v.buffer(),
+                                    ],
                                 );
-                            let qkr_wgs = if use_qk_sg32 {
-                                (a.n_heads + a.n_kv_heads).div_ceil(4)
+                                b.record_head_map_m1(q_active, map, q_input, &ws.q_split_buf);
+                                &ws.q_split_buf
                             } else {
-                                a.n_heads + a.n_kv_heads
-                            };
-                            let (qkr_wx, qkr_wy, qkr_gx) = dispatch_rows(qkr_wgs);
-                            let qkr_slot =
-                                b.push_dynamic(DynTemplate::QkNormRopeKv(QkNormRopeKvUniforms {
-                                    batch: 1,
-                                    seq_len: 1,
-                                    n_heads: a.n_heads as u32,
-                                    n_kv_heads: a.n_kv_heads as u32,
-                                    head_dim: a.head_dim as u32,
-                                    rotary_dim,
-                                    max_seq: kv.max_seq as u32,
-                                    pos_offset: 0,
-                                    eps: norm_eps,
-                                    attn_scaling,
-                                    norm_mode,
-                                    flags,
-                                    grid_x: qkr_gx,
-                                    _pad0: 0,
-                                    _pad1: 0,
-                                    _pad2: 0,
-                                }));
-                            let qkr_p = if use_qk_sg32 {
-                                Arc::clone(qk_rope_sg32_pipe.as_ref().unwrap())
-                            } else {
-                                Arc::clone(&qk_rope_pipe)
-                            };
-                            b.record(
-                                qkr_p,
-                                qkr_wx,
-                                qkr_wy,
-                                qkr_slot,
-                                &[
-                                    q_active,
-                                    &ws.k_buf,
-                                    &ws.v_buf,
-                                    q_nw,
-                                    k_nw,
-                                    inv_freq_buf,
-                                    kv.k.buffer(),
-                                    kv.v.buffer(),
-                                ],
-                            );
-                            q_active
+                                // Fused QK-Norm + RoPE + KV-cache scatter
+                                let mut flags = 0u32;
+                                let mut norm_eps = 1e-6f32;
+                                let mut norm_mode = 0u32;
+                                let q_nw = match &a.q_norm {
+                                    Some((NormLayer::Rms { weight, eps, mode }, _)) => {
+                                        flags |= 1;
+                                        norm_eps = *eps;
+                                        norm_mode = *mode as u32;
+                                        weight
+                                            .as_ref()
+                                            .map(|t| t.buffer())
+                                            .unwrap_or(&m.ops.ctx.dummy_storage)
+                                    }
+                                    _ => &m.ops.ctx.dummy_storage,
+                                };
+                                let k_nw = match &a.k_norm {
+                                    Some((NormLayer::Rms { weight, eps, mode }, _)) => {
+                                        flags |= 2;
+                                        norm_eps = *eps;
+                                        norm_mode = *mode as u32;
+                                        weight
+                                            .as_ref()
+                                            .map(|t| t.buffer())
+                                            .unwrap_or(&m.ops.ctx.dummy_storage)
+                                    }
+                                    _ => &m.ops.ctx.dummy_storage,
+                                };
+                                if a.v_norm.is_some() {
+                                    flags |= 8;
+                                }
+                                if *k_eq_v {
+                                    flags |= 32;
+                                }
+                                let (inv_freq_buf, rotary_dim, attn_scaling) = match &a.rope {
+                                    Some(rc) => {
+                                        flags |= 4;
+                                        (
+                                            rc.inv_freq.buffer(),
+                                            rc.rotary_dim as u32,
+                                            rc.attn_scaling,
+                                        )
+                                    }
+                                    None => (&m.ops.ctx.dummy_storage, 0u32, 1.0f32),
+                                };
+                                let use_qk_sg32 = qk_rope_sg32_pipe.is_some()
+                                    && can_use_qk_rope_sg32(
+                                        &m.ops.ctx,
+                                        a.head_dim,
+                                        rotary_dim as usize,
+                                    );
+                                let qkr_wgs = if use_qk_sg32 {
+                                    (a.n_heads + a.n_kv_heads).div_ceil(4)
+                                } else {
+                                    a.n_heads + a.n_kv_heads
+                                };
+                                let (qkr_wx, qkr_wy, qkr_gx) = dispatch_rows(qkr_wgs);
+                                let qkr_slot = b.push_dynamic(DynTemplate::QkNormRopeKv(
+                                    QkNormRopeKvUniforms {
+                                        batch: 1,
+                                        seq_len: 1,
+                                        n_heads: a.n_heads as u32,
+                                        n_kv_heads: a.n_kv_heads as u32,
+                                        head_dim: a.head_dim as u32,
+                                        rotary_dim,
+                                        max_seq: kv.max_seq as u32,
+                                        pos_offset: 0,
+                                        eps: norm_eps,
+                                        attn_scaling,
+                                        norm_mode,
+                                        flags,
+                                        grid_x: qkr_gx,
+                                        _pad0: 0,
+                                        _pad1: 0,
+                                        _pad2: 0,
+                                    },
+                                ));
+                                let qkr_p = if use_qk_sg32 {
+                                    Arc::clone(qk_rope_sg32_pipe.as_ref().unwrap())
+                                } else {
+                                    Arc::clone(&qk_rope_pipe)
+                                };
+                                b.record(
+                                    qkr_p,
+                                    qkr_wx,
+                                    qkr_wy,
+                                    qkr_slot,
+                                    &[
+                                        q_active,
+                                        &ws.k_buf,
+                                        &ws.v_buf,
+                                        q_nw,
+                                        k_nw,
+                                        inv_freq_buf,
+                                        kv.k.buffer(),
+                                        kv.v.buffer(),
+                                    ],
+                                );
+                                q_active
+                            }
                         }
                         QkvProjection::Fused {
                             qkv_proj,
@@ -3439,7 +3604,14 @@ impl FastDecodePlan {
                     );
 
                     // o_proj -> ws.resid (+=) when MLP fuses n2, else ws.attn_out
-                    if fuse_mixer_resid_add {
+                    if let Some((to, opens)) = cell {
+                        let bias = a.o_bias.as_ref().map(|t| t.buffer());
+                        if opens {
+                            b.record_linear_m1(&ws.attn_z, &a.o_proj, bias, to)?;
+                        } else {
+                            b.record_linear_add_m1(&ws.attn_z, &a.o_proj, bias, to, &ws.attn_out)?;
+                        }
+                    } else if fuse_mixer_resid_add {
                         let _ = b.record_linear_m1_epilogue(
                             &ws.attn_z,
                             &a.o_proj,
@@ -3616,6 +3788,14 @@ impl FastDecodePlan {
                         });
                         b.record(l2_pipe, l2_wx, l2_wy, l2_slot, &[&ws.dn_q, &ws.dn_k]);
                     }
+                    let q_for_rule: &wgpu::Buffer = match &dn.q_map {
+                        Some(map) => {
+                            let input = dn.map_input(fuse_l2_in_rule);
+                            b.record_head_map_m1(&ws.dn_q, map, input, &ws.dn_q_map);
+                            &ws.dn_q_map
+                        }
+                        None => &ws.dn_q,
+                    };
 
                     // 3. Fused [RMSNorm +] in_proj_a + in_proj_b + beta_decay
                     if fuse_n1 {
@@ -3760,7 +3940,7 @@ impl FastDecodePlan {
                             "deltanet-rule-dk128-sg32",
                             deltanet_rule_dk128_sg32_wgsl(),
                             dn.n_v_heads * nvb,
-                            nvb | 65536, // bit 16 = fuse L2 norm of Q & K in-register!
+                            nvb | dn.rule_norm_flag(),
                         )
                     } else if dn.d_k == 128 {
                         (
@@ -3802,7 +3982,7 @@ impl FastDecodePlan {
                         dr_wy,
                         dr_slot,
                         &[
-                            &ws.dn_q,
+                            q_for_rule,
                             &ws.dn_k,
                             &ws.dn_v,
                             &ws.dn_beta,
@@ -3822,14 +4002,11 @@ impl FastDecodePlan {
                     ];
                     let use_rng_sg32 =
                         dn.d_v.is_multiple_of(4) && m.ops.ctx.can_use_subgroup_32_exact();
-                    let (rng_label, rng_wgsl, rng_wgs) = if use_rng_sg32 {
-                        (
-                            "rms-norm-gated-sg32",
-                            rms_norm_gated_vec4_sg32_wgsl(),
-                            dn.n_v_heads.div_ceil(4),
-                        )
+                    let (rng_label, rng_wgsl) = rms_norm_gated_kernel(dn.gate_act, use_rng_sg32);
+                    let rng_wgs = if use_rng_sg32 {
+                        dn.n_v_heads.div_ceil(4)
                     } else {
-                        ("rms-norm-gated", RMS_NORM_GATED_WGSL, dn.n_v_heads)
+                        dn.n_v_heads
                     };
                     let rng_pipe = m.ops.kernels.get_or_compile_with_layout(
                         rng_label,
@@ -3858,7 +4035,19 @@ impl FastDecodePlan {
                     );
 
                     // 7. out_proj -> ws.resid (+=) when MLP fuses n2, else ws.attn_out
-                    if fuse_mixer_resid_add {
+                    if let Some((to, opens)) = cell {
+                        if opens {
+                            b.record_linear_m1(&ws.attn_z, &dn.out_proj, None, to)?;
+                        } else {
+                            b.record_linear_add_m1(
+                                &ws.attn_z,
+                                &dn.out_proj,
+                                None,
+                                to,
+                                &ws.attn_out,
+                            )?;
+                        }
+                    } else if fuse_mixer_resid_add {
                         let _ = b.record_linear_m1_epilogue(
                             &ws.attn_z,
                             &dn.out_proj,
@@ -3870,6 +4059,12 @@ impl FastDecodePlan {
                         b.record_linear_m1(&ws.attn_z, &dn.out_proj, None, &ws.attn_out)?;
                     }
                 }
+            }
+
+            if let (Some((to, _)), Some(r)) = (cell, &m.routing) {
+                b.record_route_m1(&ws.cells, &r.mlp[l], &ws.norm_buf);
+                Self::record_mlp_m1(&mut b, &ws, &blk.mlp, &ws.norm_buf, to, Some(&ws.mlp_out))?;
+                continue;
             }
 
             if fuse_mixer_resid_add {
@@ -4022,7 +4217,7 @@ impl FastDecodePlan {
             if blk.parallel_residual {
                 // Save sum_attn = resid + attn_delta in ws.mlp_out while running MLP on mlp_in
                 b.record_add_out(&ws.resid, attn_delta, &ws.mlp_out, d);
-                Self::record_mlp_m1(&mut b, &ws, &blk.mlp, mlp_in, &ws.attn_out)?;
+                Self::record_mlp_m1(&mut b, &ws, &blk.mlp, mlp_in, &ws.attn_out, None)?;
                 let mlp_delta: &wgpu::Buffer = if let Some(post2) = &blk.post2 {
                     b.record_norm_layer_m1(post2, &ws.attn_out, d, &ws.norm_buf);
                     &ws.norm_buf
@@ -4033,7 +4228,7 @@ impl FastDecodePlan {
             } else {
                 // Standard sequential residual
                 let base_resid_is_norm_buf = blk.n2.is_none();
-                Self::record_mlp_m1(&mut b, &ws, &blk.mlp, mlp_in, &ws.mlp_out)?;
+                Self::record_mlp_m1(&mut b, &ws, &blk.mlp, mlp_in, &ws.mlp_out, None)?;
                 let mlp_delta: &wgpu::Buffer = if let Some(post2) = &blk.post2 {
                     b.record_norm_layer_m1(post2, &ws.mlp_out, d, &ws.attn_out);
                     &ws.attn_out
@@ -4065,7 +4260,9 @@ impl FastDecodePlan {
         }
 
         // Final norm (if not already fused with last block's residual add)
-        if !norm_buf_ready {
+        if let Some(r) = &m.routing {
+            b.record_route_m1(&ws.cells, &r.readout, &ws.norm_buf);
+        } else if !norm_buf_ready {
             b.record_norm_layer_m1(&m.norm_final, &ws.resid, d, &ws.norm_buf);
         }
 
@@ -4105,13 +4302,19 @@ impl FastDecodePlan {
         }))
     }
 
+    /// With `spare`, what the MLP computes is added to `out_buf`; without, it is written there.
     fn record_mlp_m1(
         b: &mut PlanBuilder<'_>,
         ws: &FastWorkspace,
         mlp: &MlpLayer,
         mlp_in: &wgpu::Buffer,
         out_buf: &wgpu::Buffer,
+        spare: Option<&wgpu::Buffer>,
     ) -> Result<()> {
+        let project = |b: &mut PlanBuilder<'_>, x: &wgpu::Buffer, w: &Matrix, bias| match spare {
+            Some(spare) => b.record_linear_add_m1(x, w, bias, out_buf, spare),
+            None => b.record_linear_m1(x, w, bias, out_buf),
+        };
         match mlp {
             MlpLayer::DenseGated {
                 gate_proj,
@@ -4129,7 +4332,7 @@ impl FastDecodePlan {
                     &ws.mlp_b,
                     &ws.mlp_act,
                 )?;
-                b.record_linear_m1(&ws.mlp_act, down_proj, None, out_buf)
+                project(b, &ws.mlp_act, down_proj, None)
             }
             MlpLayer::DenseUngated {
                 fc_proj,
@@ -4175,19 +4378,11 @@ impl FastDecodePlan {
                         c: 0,
                     });
                     b.record(act_pipe, wx, wy, slot, &[&ws.mlp_act, &ws.mlp_a]);
-                    return b.record_linear_m1(
-                        &ws.mlp_a,
-                        out_proj,
-                        out_bias.as_ref().map(|t| t.buffer()),
-                        out_buf,
-                    );
+                    let bias = out_bias.as_ref().map(|t| t.buffer());
+                    return project(b, &ws.mlp_a, out_proj, bias);
                 }
-                b.record_linear_m1(
-                    &ws.mlp_act,
-                    out_proj,
-                    out_bias.as_ref().map(|t| t.buffer()),
-                    out_buf,
-                )
+                let bias = out_bias.as_ref().map(|t| t.buffer());
+                project(b, &ws.mlp_act, out_proj, bias)
             }
             MlpLayer::SparseMoe(_) => Err(MelatoninError::Unsupported(
                 "SparseMoe does not use static FastDecodePlan".into(),

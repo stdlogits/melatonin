@@ -306,9 +306,9 @@ struct Uniforms {
     col_offset: u32,
     has_mask: u32,
     scale_e: f32,
+    has_row_scale: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -316,6 +316,7 @@ struct Uniforms {
 @group(0) @binding(2) var<storage, read> u_dot_mean: array<f32>;
 @group(0) @binding(3) var<storage, read> inv_denom: array<f32>;
 @group(0) @binding(4) var<storage, read> dropped: array<u32>;
+@group(0) @binding(5) var<storage, read> row_scale: array<f32>;
 
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -329,7 +330,66 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         scores[idx] = -3.402823466e+38;
         return;
     }
-    scores[idx] = (u.scale_e * scores[idx] - u_dot_mean[row]) * inv_denom[row];
+    var scale = u.scale_e;
+    if (u.has_row_scale != 0u) { scale = row_scale[c]; }
+    scores[idx] = (scale * scores[idx] - u_dot_mean[row]) * inv_denom[row];
+}
+"#;
+
+/// What RMSNorm multiplies each scaled row of one embedding shard by, its gain aside:
+/// `out[r] = scale / sqrt(mean((scale · E[r])²) + eps)`. One workgroup a row.
+pub const EMBED_ROW_SCALE_WGSL: &str = r#"
+struct Uniforms {
+    rows: u32,
+    cols: u32,
+    dtype: u32,
+    grid_x: u32,
+    scale: f32,
+    eps: f32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> weight_u32: array<u32>;
+@group(0) @binding(2) var<storage, read> scales: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+const SLICES: u32 = 128u;
+var<workgroup> partial: array<f32, 128>;
+
+fn weight_at(r: u32, c: u32) -> f32 {
+    if (u.dtype == 1u) {
+        let pair = unpack2x16float(weight_u32[r * ((u.cols + 1u) / 2u) + (c >> 1u)]);
+        return select(pair.x, pair.y, (c & 1u) != 0u);
+    }
+    if (u.dtype == 2u) {
+        let word = weight_u32[r * (u.cols >> 3u) + (c >> 3u)];
+        let nib = (word >> ((c & 7u) * 4u)) & 15u;
+        return (f32(nib) - 7.0) * scales[r * (u.cols >> 5u) + (c >> 5u)];
+    }
+    return bitcast<f32>(weight_u32[r * u.cols + c]);
+}
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let r = wg.y * u.grid_x + wg.x;
+    if (r >= u.rows) { return; }
+    var square = 0.0;
+    for (var c = lid.x; c < u.cols; c = c + SLICES) {
+        let w = u.scale * weight_at(r, c);
+        square = square + w * w;
+    }
+    partial[lid.x] = square;
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        var s = 0.0;
+        for (var i = 0u; i < SLICES; i = i + 1u) { s = s + partial[i]; }
+        out[r] = u.scale * inverseSqrt(s / f32(u.cols) + u.eps);
+    }
 }
 "#;
 

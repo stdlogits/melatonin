@@ -571,6 +571,7 @@ impl WasmWeightBuilder {
                 || name.ends_with(".q_conv1d.weight")
                 || name.ends_with(".k_conv1d.weight")
                 || name.ends_with(".v_conv1d.weight")
+                || (shape[0] < 32 && name.ends_with(".q_norm.weight"))
                 || name.contains(".experts."));
 
         if is_pos_embed {
@@ -1937,6 +1938,13 @@ impl WasmModel {
             &JsValue::from_str("o"),
             &Float32Array::from(w.o.as_slice()),
         )?;
+        if !w.qk_map.is_empty() {
+            Reflect::set(
+                &obj,
+                &JsValue::from_str("qkMap"),
+                &Float32Array::from(w.qk_map.as_slice()),
+            )?;
+        }
         Ok(obj.into())
     }
 

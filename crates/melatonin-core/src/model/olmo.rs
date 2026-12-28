@@ -11,7 +11,7 @@ use crate::model::decoder::{
     load_concat_conv1d_weights, load_conv1d_weight, load_matrix, load_opt_vec, load_vec,
 };
 use crate::ops::Ops;
-use crate::ops::norm::RmsNormMode;
+use crate::ops::norm::{GateAct, RmsNormMode};
 use crate::ops::rope::{build_default_inv_freq, build_yarn_inv_freq};
 use crate::weights::WeightSource;
 
@@ -253,12 +253,16 @@ pub fn load_olmo_hybrid_or_olmicro(
                 d_v: cfg.linear_value_head_dim,
                 conv_kernel_size: cfg.linear_conv_kernel_dim,
                 beta_scale,
-                qkv: DeltaNetQkv::Separate {
-                    q_proj: load_matrix(&ctx, source, &format!("{mp}.q_proj.weight"))?,
-                    k_proj: load_matrix(&ctx, source, &format!("{mp}.k_proj.weight"))?,
-                    v_proj: load_matrix(&ctx, source, &format!("{mp}.v_proj.weight"))?,
-                },
+                qkv: DeltaNetQkv::joined(
+                    &ctx,
+                    &format!("{mp}.qkv"),
+                    load_matrix(&ctx, source, &format!("{mp}.q_proj.weight"))?,
+                    load_matrix(&ctx, source, &format!("{mp}.k_proj.weight"))?,
+                    load_matrix(&ctx, source, &format!("{mp}.v_proj.weight"))?,
+                ),
                 conv_weight,
+                q_map: None,
+                gate_act: GateAct::Silu,
                 in_proj_z: load_matrix(&ctx, source, &format!("{mp}.g_proj.weight"))?,
                 in_proj_a: load_matrix(&ctx, source, &format!("{mp}.a_proj.weight"))?,
                 in_proj_b: load_matrix(&ctx, source, &format!("{mp}.b_proj.weight"))?,
@@ -329,6 +333,8 @@ pub fn load_olmo_hybrid_or_olmicro(
                     },
                     full_width_qk,
                 )),
+                qk_silu: false,
+                q_map: None,
                 v_norm: None,
                 rope: inv_freq_opt.as_ref().map(|inv| RopeConfig {
                     inv_freq: inv.clone(),
@@ -378,7 +384,7 @@ pub fn load_olmo_hybrid_or_olmicro(
         vocab_size: cfg.vocab_size,
         max_position_embeddings: cfg.max_position_embeddings,
     };
-    let sites = build_decoder_sites(&info, embed_norm.is_some(), &blocks);
+    let sites = build_decoder_sites(&info, embed_norm.is_some(), &blocks, None);
 
     Ok(DecoderModel {
         ops,
@@ -392,6 +398,7 @@ pub fn load_olmo_hybrid_or_olmicro(
         blocks,
         norm_final,
         lm_head,
+        routing: None,
         final_logit_softcapping: None,
         fast_path: std::sync::atomic::AtomicBool::new(false),
         unique_id: crate::model::next_model_id(),
@@ -586,6 +593,8 @@ pub fn load_olmo3(
                 },
                 true,
             )),
+            qk_silu: false,
+            q_map: None,
             v_norm: None,
             rope: Some(RopeConfig {
                 inv_freq: rc.inv_freq.clone(),
@@ -650,7 +659,7 @@ pub fn load_olmo3(
         vocab_size: cfg.vocab_size,
         max_position_embeddings: cfg.max_position_embeddings,
     };
-    let sites = build_decoder_sites(&info, false, &blocks);
+    let sites = build_decoder_sites(&info, false, &blocks, None);
 
     Ok(DecoderModel {
         ops,
@@ -664,6 +673,7 @@ pub fn load_olmo3(
         blocks,
         norm_final,
         lm_head,
+        routing: None,
         final_logit_softcapping: None,
         fast_path: std::sync::atomic::AtomicBool::new(false),
         unique_id: crate::model::next_model_id(),

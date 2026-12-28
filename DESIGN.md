@@ -326,12 +326,14 @@ All site names follow `<scope>` or `blocks.{L}.<sublayer>.<point>`. Every archit
 |---|---|---|
 | `embed` | `[B, T, d_model]` | Residual stream entering block 0. Includes `sqrt(d_model)` scale in Gemma 3/4, `embed_scale` + `embed_norm` in Olmicro, and `wte + wpe` in GPT-2. |
 | `embed.raw` | `[B, T, d_model]` | Pre-`embed_norm` scaled embedding (Olmicro only). |
+| `resid_final` | `[B, T, d_model]` | What `norm_final` reads in a routed model: the readout router's mixture (Sprout only). |
+| `route_final` | `[B, T, S]` | Share of the embedding and of each cell in `resid_final` (Sprout only). |
 | `norm_final` | `[B, T, d_model]` | Output of final norm (`model.norm`, `final_layer_norm`, `ln_f`) entering `lm_head`. |
 | `logits` | `[B, T, vocab_size]` | Output of `lm_head` (after `final_logit_softcapping` in Gemma 3/4 when set). |
 
 ### 3.2 Common Block Backbone (`blocks.{L}.*`)
 
-Three norm layouts cover all target families (matching `neuron-lens/neuron_lens/anatomy.py`):
+Three norm layouts cover the families with one residual stream (matching `neuron-lens/neuron_lens/anatomy.py`):
 
 - **Pre-norm** (`qwen3`, `qwen3_moe`, `qwen3_5`, `qwen3_5_moe`, `olmo_hybrid` DeltaNet layers, `gpt_neox`, `gpt2`):
   `resid_pre` -> `ln1.out` -> mixer -> `attn.out` -> `resid_mid` -> `ln2.out` -> MLP -> `mlp.out` -> `resid_post`.
@@ -341,10 +343,23 @@ Three norm layouts cover all target families (matching `neuron-lens/neuron_lens/
 - **Post-norm only** (`olmo3`, `olmo_hybrid` softmax attention layers):
   `resid_pre` -> mixer -> `attn.proj` -> `attn.out` (after `post_attention_layernorm`) -> `resid_mid` -> MLP -> `mlp.proj` -> `mlp.out` (after `post_feedforward_layernorm`) -> `resid_post`. (`ln1.out` and `ln2.out` are omitted.)
 
+**Routed residual** (`sprout`): there is no single stream. Layers are grouped into cells of `routing_block_size` (four). Before each sublayer a router scores the embedding, the sum each finished cell left and the running cell, and the sublayer reads the softmax-weighted mixture; a last router mixes the embedding and the cells for `norm_final`. A sublayer adds its output to the running cell.
+
+| Site | Shape | Meaning |
+|---|---|---|
+| `blocks.{L}.route_pre` | `[B, T, S]` | Share of each source in what the mixer reads. Absent at layer 0, which reads the embedding. |
+| `blocks.{L}.resid_pre` | `[B, T, d_model]` | That mixture. |
+| `blocks.{L}.cell_mid` | `[B, T, d_model]` | The running cell after the mixer. |
+| `blocks.{L}.route_mid` | `[B, T, S]` | Share of each source in what the MLP reads. |
+| `blocks.{L}.resid_mid` | `[B, T, d_model]` | That mixture. |
+| `blocks.{L}.resid_post` | `[B, T, d_model]` | The running cell after the MLP. |
+
+`S` counts the embedding, the finished cells and, inside a cell, the running one, in that order. With the shares held still, a write of layer `W` reaches a reader multiplied by the share of `W`'s cell. A write to `resid_pre` or `resid_mid` changes what that sublayer reads and nothing else; one to `cell_mid` or `resid_post` changes the cell, so every later reader of the cell gets it. `ops/route.rs` mixes the sources and applies the reader's RMSNorm in one pass; its weights, sources and outputs fill the eight storage buffers of a stage, so a router takes at most five sources.
+
 ### 3.3 Mixer Sites (`blocks.{L}.attn.*`)
 
 #### Softmax Attention
-Used by: `qwen3`, `qwen3_moe`, `qwen3_5` (`full_attention`), `qwen3_5_moe` (`full_attention`), `gemma3_text`, `gemma4`, `olmo3`, `olmo_hybrid` (`full_attention`), `olmicro` (`full_attention`), `gpt_neox`, `gpt2`.
+Used by: `qwen3`, `qwen3_moe`, `qwen3_5` (`full_attention`), `qwen3_5_moe` (`full_attention`), `gemma3_text`, `gemma4`, `olmo3`, `olmo_hybrid` (`full_attention`), `olmicro` (`full_attention`), `sprout` (`full_attention`), `gpt_neox`, `gpt2`.
 
 | Site | Shape | Unit / Meaning |
 |---|---|---|
@@ -353,6 +368,7 @@ Used by: `qwen3`, `qwen3_moe`, `qwen3_5` (`full_attention`), `qwen3_5_moe` (`ful
 | `blocks.{L}.attn.v` | `[B, T, n_kv_heads, head_dim]` | Values after `v_norm` (Gemma 4). (Omitted on Gemma 4 KV-shared layers.) |
 | `blocks.{L}.attn.q_rot` | `[B, T, n_heads, head_dim]` | Queries after RoPE (omitted on `gpt2` and NoPE layers such as Olmicro `full_attention`). |
 | `blocks.{L}.attn.k_rot` | `[B, T, n_kv_heads, head_dim]` | Keys after RoPE, written to KV cache (omitted on `gpt2`, NoPE, and KV-shared layers). |
+| `blocks.{L}.attn.q_map` | `[B, T, n_heads, head_dim]` | Queries after the head's bilinear map, `q B`, as they meet the keys (Sprout only). |
 | `blocks.{L}.attn.pattern` | `[B, n_heads, T_q, T_total]` | Attention probabilities post-softmax. |
 | `blocks.{L}.attn.gate` | `[B, T, n_heads * head_dim]` | Elementwise output gate pre-sigmoid (`qwen3_5` `q_proj` gate half; `olmicro` `attn_gate`). |
 | `blocks.{L}.attn.z_pre_gate` | `[B, T, n_heads, head_dim]` | Ungated head outputs before `sigmoid(gate)` (gated attention layers only). |
@@ -361,7 +377,7 @@ Used by: `qwen3`, `qwen3_moe`, `qwen3_5` (`full_attention`), `qwen3_5_moe` (`ful
 | `blocks.{L}.attn.out` | `[B, T, d_model]` | Mixer contribution added to the residual stream. |
 
 #### Gated DeltaNet (`linear_attention`)
-Used by: `qwen3_5`, `qwen3_5_moe`, `olmo_hybrid`, `olmicro`.
+Used by: `qwen3_5`, `qwen3_5_moe`, `olmo_hybrid`, `olmicro`, `sprout`.
 
 Using the same `blocks.{L}.attn.*` prefix means `attn.z` is always the input to the mixer's output projection (`out_proj` / `o_proj`) and always exposes heads and attention neurons uniformly.
 
@@ -369,6 +385,7 @@ Using the same `blocks.{L}.attn.*` prefix means `attn.z` is always the input to 
 |---|---|---|
 | `blocks.{L}.attn.conv_out` | `[B, T, 2*key_dim + value_dim]` | Causal `conv1d` output before SiLU (stacked `[pre_q, pre_k, pre_v]`; separate `q/k/v_conv1d` in Olmo Hybrid / Olmicro). |
 | `blocks.{L}.attn.q` | `[B, T, n_k_heads, d_k]` | L2-normalized scaled queries `q̂` (`d_k^{-1/2}`). |
+| `blocks.{L}.attn.q_map` | `[B, T, n_k_heads, d_k]` | Queries after the head's bilinear map, `q̂ B`, as they read the state (Sprout only). |
 | `blocks.{L}.attn.k` | `[B, T, n_k_heads, d_k]` | L2-normalized keys `k̂`. |
 | `blocks.{L}.attn.v` | `[B, T, n_v_heads, d_v]` | Post-conv SiLU values `v`. |
 | `blocks.{L}.attn.beta` | `[B, T, n_v_heads]` | Write strength `β` (`sigmoid(b)`, or `2 * sigmoid(b)` when `linear_allow_neg_eigval` is true in Olmo Hybrid / Olmicro). |
@@ -380,6 +397,8 @@ Using the same `blocks.{L}.attn.*` prefix means `attn.z` is always the input to 
 | `blocks.{L}.attn.z` | `[B, T, n_v_heads * d_v]` | **Input to `out_proj`/`o_proj`** (`RMSNorm(o) * silu(gate)`). **Head `h`** is slice `h` of width `d_v`; coordinate `h * d_v + c` is **attention neuron `n`**. |
 | `blocks.{L}.attn.proj` | `[B, T, d_model]` | Output of `o_proj` before `post_attention_layernorm` (Olmicro). |
 | `blocks.{L}.attn.out` | `[B, T, d_model]` | Mixer contribution added to the residual stream. |
+
+**Bilinear attention (Sprout).** Queries and keys go through SiLU before their norms, so each of their channels is a neuron with a sign, and a head compares them through its own map: `q B kᵀ`. `head_weights` returns the maps as `qk_map` (`qkMap` in JS), `[n, d_k, d_k]` by row. `query_key` and `query_read` are not advertised there: a slot of the state belongs to a key channel alone, and the query channels reach it through `B`. The gate of these layers is a sigmoid (`o * sigmoid(gate)`).
 
 In the static weight reads of a DeltaNet layer (`head_weights`, `ov_weights`), a `v` / `value` row is the projection row scaled by the sum of its conv taps: a read direction before the SiLU, so its dot with the mixer input is not `attn.v`.
 
@@ -394,7 +413,7 @@ A query neuron `n = h * d_k + c` owns row `c` of the recurrent state matrix `S_t
 ### 3.4 MLP Sites (`blocks.{L}.mlp.*`)
 
 #### Dense Gated MLP (SwiGLU / GeGLU)
-Used by: `qwen3`, `qwen3_moe` (dense layers), `qwen3_5`, `gemma3_text`, `gemma4` (dense branch), `olmo3`, `olmo_hybrid`, `olmicro`.
+Used by: `qwen3`, `qwen3_moe` (dense layers), `qwen3_5`, `gemma3_text`, `gemma4` (dense branch), `olmo3`, `olmo_hybrid`, `olmicro`, `sprout`.
 
 | Site | Shape | Unit / Meaning |
 |---|---|---|
@@ -440,6 +459,7 @@ Used by: `qwen3_moe`, `qwen3_5_moe`, `gemma4` (when `enable_moe_block = true`).
 | `olmo3` | Post-norm only | `x/rms * w` | Sliding + Full GQA (`q_norm`, `k_norm` across all heads flattened) | Per-layer-type RoPE (YaRN) | SwiGLU | Note full-width `q_norm`/`k_norm`, not per-head |
 | `olmo_hybrid` | Mixed: Post-norm (attn) / Pre-norm (DeltaNet) | `x/rms * w` | Gated DeltaNet (`allow_neg_eigval`) + Full GQA | Full RoPE (attn only) | SwiGLU | Separate `q/k/v_conv1d`, `g_proj`, `o_norm` |
 | `olmicro` | Sandwich (`ffn_layernorm`) | `x/rms * w` | Gated DeltaNet (`allow_neg_eigval`) + Gated Full Attention (`attn_gate`) | NoPE (`rope_theta = null`) | SwiGLU | `embed_scale` + `embed_norm`, per-head `q_norm`/`k_norm` |
+| `sprout` | Pre-norm over a routed residual | `x/rms * w` | 3:1 bilinear Gated DeltaNet + bilinear Gated Full Attention (SiLU before the per-head `q_norm`/`k_norm`) | NoPE | SwiGLU | Block attention residuals (§3.2), a gain per branch, folded into the output projections in converted weights (`folded_branch_scales`) |
 | `gpt_neox` | Pre-norm (parallel or sequential) | `LayerNorm` | MHA (fused `query_key_value`, bias) | Partial RoPE | Ungated GELU (`dense_h_to_4h`, bias) | `use_parallel_residual` |
 | `gpt2` | Pre-norm | `LayerNorm` | MHA (fused `c_attn`, `Conv1D` transposed weights, bias) | Learned `wpe` | Ungated GELU (`c_fc`, bias) | `wte + wpe` at `embed` |
 

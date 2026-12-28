@@ -13,6 +13,7 @@ from safetensors import safe_open
 from transformers import AutoModelForCausalLM
 
 import melatonin
+from _parity_helpers import ensure_fixture, try_import_neuron_lens
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 
@@ -92,9 +93,13 @@ def test_lens_read_logit_and_r_lens_parity():
 
 
 def test_s_lens_footprint_parity():
-    """Verify S-lens footprint read (including Gemma 3 embed_scale & masking) against PyTorch."""
+    """Verify S-lens footprint read (Gemma 3's embed_scale, Olmicro's embed_norm, masking) against PyTorch."""
     rng = np.random.default_rng(202)
-    for name in ["qwen3_tiny", "gemma3_tiny"]:
+    # (neuron_lens registers Olmicro with transformers 5.27.)
+    names = ["qwen3_tiny", "gemma3_tiny"]
+    if try_import_neuron_lens() and ensure_fixture("olmicro_tiny"):
+        names.append("olmicro_tiny")
+    for name in names:
         ckpt = FIXTURES / name
         hf = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
         hf.eval()
@@ -106,6 +111,12 @@ def test_s_lens_footprint_parity():
             E = hf.model.embed_tokens.weight.detach().numpy().astype(np.float64)
             embed_scale = float(np.sqrt(d)) if "gemma3" in name else 1.0
             E_scaled = E * embed_scale
+            if "olmicro" in name:
+                into_block_0 = []
+                handle = hf.model.embed_norm.register_forward_hook(lambda m, i, o: into_block_0.append(o[0]))
+                hf(torch.arange(v)[None])
+                handle.remove()
+                E_scaled = into_block_0[0].numpy().astype(np.float64)
 
         mean_e = E_scaled.mean(axis=0).astype(np.float32)
         E_centered = E_scaled - mean_e.astype(np.float64)

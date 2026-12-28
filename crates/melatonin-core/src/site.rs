@@ -42,10 +42,12 @@ impl fmt::Display for SiteId {
 pub enum SiteKind {
     Embed,
     Residual,
+    ResidualRoute,
     Norm,
     AttentionQ,
     AttentionK,
     AttentionV,
+    AttentionQMap,
     AttentionQRot,
     AttentionKRot,
     AttentionPattern,

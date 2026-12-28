@@ -12,7 +12,7 @@ use crate::model::decoder::{
     load_moe_expert_tensors, load_opt_vec, load_vec,
 };
 use crate::ops::Ops;
-use crate::ops::norm::RmsNormMode;
+use crate::ops::norm::{GateAct, RmsNormMode};
 use crate::ops::rope::build_default_inv_freq;
 use crate::weights::WeightSource;
 
@@ -184,6 +184,8 @@ pub fn load_qwen3_5(
                     &format!("{mp}.in_proj_qkv.weight"),
                 )?),
                 conv_weight: load_conv1d_weight(&ctx, source, &format!("{mp}.conv1d.weight"))?,
+                q_map: None,
+                gate_act: GateAct::Silu,
                 in_proj_z: load_matrix(&ctx, source, &format!("{mp}.in_proj_z.weight"))?,
                 in_proj_a: load_matrix(&ctx, source, &format!("{mp}.in_proj_a.weight"))?,
                 in_proj_b: load_matrix(&ctx, source, &format!("{mp}.in_proj_b.weight"))?,
@@ -240,6 +242,8 @@ pub fn load_qwen3_5(
                     },
                     false,
                 )),
+                qk_silu: false,
+                q_map: None,
                 v_norm: None,
                 rope: Some(RopeConfig {
                     inv_freq: inv_freq.clone(),
@@ -355,7 +359,7 @@ pub fn load_qwen3_5(
         vocab_size: cfg.vocab_size,
         max_position_embeddings: cfg.max_position_embeddings,
     };
-    let sites = build_decoder_sites(&info, false, &blocks);
+    let sites = build_decoder_sites(&info, false, &blocks, None);
 
     Ok(DecoderModel {
         ops,
@@ -369,6 +373,7 @@ pub fn load_qwen3_5(
         blocks,
         norm_final,
         lm_head,
+        routing: None,
         final_logit_softcapping: None,
         fast_path: std::sync::atomic::AtomicBool::new(false),
         unique_id: crate::model::next_model_id(),

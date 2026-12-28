@@ -1,8 +1,9 @@
-"""Live parity tests for Olmicro (tiny + real 275M), Olmo Hybrid (tiny), and OLMo 3 (tiny)."""
+"""Live parity tests for Olmicro (tiny + the five published sizes), Olmo Hybrid (tiny), and OLMo 3 (tiny)."""
 
 from __future__ import annotations
 
 import os
+import pathlib
 from typing import Any
 
 import numpy as np
@@ -20,8 +21,10 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import melatonin  # noqa: E402
 from _parity_helpers import (  # noqa: E402
+    check_fast_path_parity,
     check_greedy_parity,
     check_kv_or_recurrent_decode_parity,
+    check_q4_parity,
     compare_site_dicts,
     cos_sim,
     ensure_fixture,
@@ -235,13 +238,9 @@ def _capture_olmo_family_sites(
     return captured
 
 
-def test_olmicro_tiny_and_real_275m_parity() -> None:
-    nl = try_import_neuron_lens()
-    if nl is None:
+def test_olmicro_tiny_parity(tmp_path: pathlib.Path) -> None:
+    if try_import_neuron_lens() is None:
         pytest.skip("neuron_lens unavailable (needed to register Olmicro on transformers 5.27)")
-    _, qn, _ = nl
-
-    # 1. Tiny Olmicro (fused conv1d path)
     tiny = ensure_fixture("olmicro_tiny")
     tokens = [4, 15, 33, 72, 9, 108, 211, 6]
     hf_tiny = AutoModelForCausalLM.from_pretrained(
@@ -253,6 +252,9 @@ def test_olmicro_tiny_and_real_275m_parity() -> None:
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=1e-4, min_cos_tol=0.99999, label="olmicro_tiny")
     check_kv_or_recurrent_decode_parity(lp_tiny, tokens, label="olmicro_tiny", max_abs_tol=1e-4)
     check_greedy_parity(hf_tiny, lp_tiny, tokens[:4], steps=16, label="olmicro_tiny")
+    for dtype in ("f32", "f16"):
+        check_fast_path_parity(melatonin.Model.load(str(tiny), dtype), tokens, f"olmicro_tiny {dtype}")
+    check_q4_parity(tiny, tmp_path, tokens, "olmicro_tiny")
 
     # Attention-neuron ablation on Olmicro's attn_gate layer (L1) and DeltaNet layer (L0)
     for l_idx, proj in ((1, hf_tiny.model.layers[1].self_attn.o_proj), (0, hf_tiny.model.layers[0].linear_attn.o_proj)):
@@ -271,10 +273,25 @@ def test_olmicro_tiny_and_real_275m_parity() -> None:
         print(f"[olmicro_tiny hook attn-neuron L{l_idx}] max_abs={diff:.3e}")
         assert diff < 1e-4
 
-    # 2. Real allenai/Olmicro-275M-base (separate q/k/v_conv1d path + 32-step greedy + neuron_lens unit parity)
-    snap = find_hf_snapshot("allenai/Olmicro-275M-base")
-    if snap is None or not (snap / "config.json").exists():
-        pytest.skip("allenai/Olmicro-275M-base not cached")
+
+def _olmicro_checkpoint(size: str) -> pathlib.Path:
+    """OLMICRO_DIR names a folder that holds `olmicro-275m-base` and its siblings; else the cache."""
+    root = os.environ.get("OLMICRO_DIR")
+    path = pathlib.Path(root) / f"olmicro-{size}-base" if root else find_hf_snapshot(f"allenai/olmicro-{size}-base")
+    if path is None or not (path / "config.json").exists():
+        pytest.skip(f"allenai/olmicro-{size}-base not at hand")
+    return path
+
+
+@pytest.mark.parametrize("size", ["275m", "450m", "810m", "1.4b", "2.7b"])
+def test_olmicro_real_parity(size: str) -> None:
+    """The published checkpoints (separate q/k/v convolutions), with neuron_lens's units on two layers."""
+    nl = try_import_neuron_lens()
+    if nl is None:
+        pytest.skip("neuron_lens unavailable (needed to register Olmicro on transformers 5.27)")
+    _, qn, _ = nl
+    snap = _olmicro_checkpoint(size)
+    label = f"olmicro-{size}-base"
     hf_real = AutoModelForCausalLM.from_pretrained(
         snap, dtype=torch.float32, attn_implementation="eager", local_files_only=True
     ).eval()
@@ -282,10 +299,11 @@ def test_olmicro_tiny_and_real_275m_parity() -> None:
     real_tokens = [791, 6864, 315, 9822, 374, 12366]
     hf_rs = _capture_olmo_family_sites(hf_real, torch.tensor([real_tokens], dtype=torch.long), "olmicro")
     _, lp_rs = run_melatonin_all_sites(lp_real, real_tokens)
-    compare_site_dicts(hf_rs, lp_rs, max_abs_tol=3e-3, min_cos_tol=0.9999, label="Olmicro-275M-base")
-    check_kv_or_recurrent_decode_parity(lp_real, real_tokens, label="Olmicro-275M-base", max_abs_tol=2e-3)
+    compare_site_dicts(hf_rs, lp_rs, max_abs_tol=3e-3, min_cos_tol=0.9999, label=label)
+    check_kv_or_recurrent_decode_parity(lp_real, real_tokens, label=label, max_abs_tol=2e-3)
+    check_fast_path_parity(lp_real, real_tokens, label, max_abs_tol=2e-3)
 
-    # Direct neuron_lens.qk_neurons.sides + ov_neurons.gate_of parity on real Olmicro-275M-base
+    # Direct neuron_lens.qk_neurons.sides + ov_neurons.gate_of parity
     # (note: HF/melatonin use rsqrt(sum_sq + 1e-6) while neuron_lens uses F.normalize(eps=1e-6),
     # which differs slightly at pos 0 where 1-tap conv1d yields tiny ||k_raw||; pos >= 1 matches < 2e-4)
     from types import SimpleNamespace
@@ -307,12 +325,12 @@ def test_olmicro_tiny_and_real_275m_parity() -> None:
     g0_diff = float(np.max(np.abs(lp_rs["blocks.0.attn.gate"] - g0)))
     g4_diff = float(np.max(np.abs(lp_rs["blocks.4.attn.gate"] - g4)))
     print(
-        f"[Olmicro-275M neuron-lens] L0 query_key cos={qk_cos:.8f} (pos>=1 max_abs={qk_pos1_diff:.3e}), "
+        f"[{label} neuron-lens] L0 query_key cos={qk_cos:.8f} (pos>=1 max_abs={qk_pos1_diff:.3e}), "
         f"query_read cos={qr_cos:.8f} (max_abs={qr_diff:.3e}), L0 gate={g0_diff:.3e}, L4 gate={g4_diff:.3e}"
     )
     assert qk_cos > 0.99999 and qk_pos1_diff < 5e-4 and qr_diff < 5e-4 and g0_diff < 1e-4 and g4_diff < 1e-4
 
-    check_greedy_parity(hf_real, lp_real, real_tokens, steps=32, label="Olmicro-275M-base")
+    check_greedy_parity(hf_real, lp_real, real_tokens, steps=32, label=label)
 
 
 def test_olmo_hybrid_tiny_parity() -> None:
@@ -327,6 +345,7 @@ def test_olmo_hybrid_tiny_parity() -> None:
     compare_site_dicts(hf_sites, lp_sites, max_abs_tol=1e-4, min_cos_tol=0.99999, label="olmo_hybrid_tiny")
     check_kv_or_recurrent_decode_parity(lp_model, tokens, label="olmo_hybrid_tiny", max_abs_tol=1e-4)
     check_greedy_parity(hf_model, lp_model, tokens[:4], steps=16, label="olmo_hybrid_tiny")
+    check_fast_path_parity(lp_model, tokens, "olmo_hybrid_tiny")
 
     # Hook parity: residual add + DeltaNet attention-neuron ablation
     vec = np.linspace(-0.2, 0.2, 64, dtype=np.float32)

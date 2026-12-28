@@ -212,6 +212,8 @@ pub fn load_gemma3(
                 },
                 false,
             )),
+            qk_silu: false,
+            q_map: None,
             v_norm: None,
             rope: Some(RopeConfig {
                 inv_freq: inv.clone(),
@@ -292,7 +294,7 @@ pub fn load_gemma3(
         vocab_size: cfg.vocab_size,
         max_position_embeddings: cfg.max_position_embeddings,
     };
-    let sites = build_decoder_sites(&info, false, &blocks);
+    let sites = build_decoder_sites(&info, false, &blocks, None);
 
     Ok(DecoderModel {
         ops,
@@ -306,6 +308,7 @@ pub fn load_gemma3(
         blocks,
         norm_final,
         lm_head,
+        routing: None,
         final_logit_softcapping: cfg.final_logit_softcapping,
         fast_path: std::sync::atomic::AtomicBool::new(false),
         unique_id: crate::model::next_model_id(),
@@ -569,6 +572,8 @@ pub fn load_gemma4(
                     false,
                 ))
             },
+            qk_silu: false,
+            q_map: None,
             v_norm: if is_kv_shared {
                 None
             } else {
@@ -685,7 +690,7 @@ pub fn load_gemma4(
         vocab_size: cfg.vocab_size,
         max_position_embeddings: cfg.max_position_embeddings,
     };
-    let sites = build_decoder_sites(&info, false, &blocks);
+    let sites = build_decoder_sites(&info, false, &blocks, None);
 
     Ok(DecoderModel {
         ops,
@@ -699,6 +704,7 @@ pub fn load_gemma4(
         blocks,
         norm_final,
         lm_head,
+        routing: None,
         final_logit_softcapping: cfg.final_logit_softcapping,
         fast_path: std::sync::atomic::AtomicBool::new(false),
         unique_id: crate::model::next_model_id(),

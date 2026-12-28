@@ -640,7 +640,7 @@ struct Uniforms {
     eps: f32,
     mode: u32,     // 0 = standard (w), 1 = zero-centered (1 + w), 2 = weightless (1.0)
     grid_x: u32,
-    _pad0: u32,
+    w_rows: u32,   // weight rows the rows take in turn (0 or 1 = one shared weight)
     _pad1: u32,
     _pad2: u32,
 };
@@ -684,14 +684,15 @@ fn main(
     }
 
     let inv_rms = inverseSqrt(smem[0] / f32(u.dim) + u.eps);
+    let w_base = (row % max(u.w_rows, 1u)) * u.dim;
 
     i = tid;
     while (i < u.dim) {
         var scale: f32 = 1.0;
         if (u.mode == 0u) {
-            scale = weight[i];
+            scale = weight[w_base + i];
         } else if (u.mode == 1u) {
-            scale = 1.0 + weight[i];
+            scale = 1.0 + weight[w_base + i];
         }
         out[base + i] = x[base + i] * inv_rms * scale;
         i += 256u;

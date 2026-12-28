@@ -403,8 +403,28 @@ pub fn normalize_mlc_config(mlc_chat_config_json: &str) -> Result<(String, MlcMo
             };
             Ok((serde_json::to_string(&normalized)?, meta))
         }
+        // MLC-LLM has neither: their files keep the Hugging Face config and names as they are.
+        "olmicro" | "sprout" => {
+            let hidden_size = req_usize(raw_cfg, "hidden_size")?;
+            let num_attention_heads = req_usize(raw_cfg, "num_attention_heads")?;
+            let meta = MlcModelMeta {
+                architecture: arch,
+                quantization: quant,
+                source_prefix: String::new(),
+                hidden_size,
+                head_dim: opt_usize(raw_cfg, "head_dim")
+                    .unwrap_or(hidden_size / num_attention_heads),
+                num_attention_heads,
+                num_key_value_heads: opt_usize(raw_cfg, "num_key_value_heads")
+                    .unwrap_or(num_attention_heads),
+                intermediate_size: req_usize(raw_cfg, "intermediate_size")?,
+                num_hidden_layers: req_usize(raw_cfg, "num_hidden_layers")?,
+                full_attention_interval: 0,
+            };
+            Ok((serde_json::to_string(raw_cfg)?, meta))
+        }
         other => Err(MelatoninError::Unsupported(format!(
-            "unsupported MLC architecture '{other}' (expected 'qwen3', 'gemma3_text', or 'qwen3_5')"
+            "unsupported MLC architecture '{other}' (expected 'qwen3', 'gemma3_text', 'qwen3_5', 'olmicro', or 'sprout')"
         ))),
     }
 }
@@ -814,6 +834,13 @@ mod native {
 
         fn preferred_weight_dtype(&self) -> WeightDtype {
             self.weight_dtype
+        }
+
+        fn weight_dtype_of(&self, name: &str) -> WeightDtype {
+            match (self.weight_dtype, self.entries.get(name)) {
+                (WeightDtype::Q4F32, Some(MappedEntry::Direct { .. })) => WeightDtype::F16,
+                (dtype, _) => dtype,
+            }
         }
 
         fn load_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {

@@ -15,8 +15,10 @@ use crate::hooks::{
 };
 use crate::model::ModelInfo;
 use crate::ops::Ops;
+use crate::ops::head_map::{HeadMap, HeadMapInput};
 use crate::ops::hook_ops::HookRunner;
-use crate::ops::norm::RmsNormMode;
+use crate::ops::norm::{GateAct, RmsNormMode};
+use crate::ops::route::Router;
 use crate::site::{SiteDescriptor, SiteKind};
 use crate::tensor::{DType, Matrix, Tensor, WeightDtype};
 use crate::weights::WeightSource;
@@ -118,9 +120,13 @@ pub struct SoftmaxAttnWeights {
     pub sliding_window: Option<usize>,
     pub softcap: Option<f32>,
     pub qkv: QkvProjection,
+    /// SiLU on queries and keys before their norms (Sprout).
+    pub qk_silu: bool,
     pub q_norm: Option<(NormLayer, bool)>, // (norm, full_width_across_heads)
     pub k_norm: Option<(NormLayer, bool)>,
     pub v_norm: Option<NormLayer>,
+    /// Each head's bilinear map of the normalized query (Sprout).
+    pub q_map: Option<HeadMap>,
     pub rope: Option<RopeConfig>,
     /// Separate attention gate projection (Olmicro `attn_gate`).
     pub attn_gate: Option<Matrix>,
@@ -130,6 +136,50 @@ pub struct SoftmaxAttnWeights {
     pub kv_shared_source: Option<usize>,
 }
 
+impl SoftmaxAttnWeights {
+    /// For bilinear attention over SiLU-gated queries and keys: the query's map and what comes
+    /// before it, and the keys' epsilon, where two dispatches do all of it.
+    pub(crate) fn fused_bilinear(&self) -> Option<(&HeadMap, HeadMapInput<'_>, f32)> {
+        match (&self.q_map, &self.q_norm, &self.k_norm) {
+            (
+                Some(map),
+                Some((
+                    NormLayer::Rms {
+                        weight: Some(weight),
+                        eps,
+                        mode: RmsNormMode::Standard,
+                    },
+                    false,
+                )),
+                Some((
+                    NormLayer::Rms {
+                        weight: None,
+                        eps: k_eps,
+                        ..
+                    },
+                    false,
+                )),
+            ) if self.qk_silu
+                && matches!(
+                    self.qkv,
+                    QkvProjection::Separate {
+                        q_has_gate: false,
+                        k_eq_v: false,
+                        ..
+                    }
+                )
+                && self.v_norm.is_none()
+                && self.rope.is_none()
+                && self.kv_shared_source.is_none()
+                && weight.numel() == self.n_heads * self.head_dim =>
+            {
+                Some((map, HeadMapInput::SiluRms { eps: *eps, weight }, *k_eps))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub enum DeltaNetQkv {
     Fused(Matrix),
     Separate {
@@ -137,6 +187,26 @@ pub enum DeltaNetQkv {
         k_proj: Matrix,
         v_proj: Matrix,
     },
+}
+
+impl DeltaNetQkv {
+    /// Three projections as one matrix where they fit one, so that a layer reads its input once.
+    pub(crate) fn joined(
+        ctx: &GpuContext,
+        label: &str,
+        q_proj: Matrix,
+        k_proj: Matrix,
+        v_proj: Matrix,
+    ) -> Self {
+        match Matrix::stacked(ctx, label, &[&q_proj, &k_proj, &v_proj]) {
+            Some(qkv) => Self::Fused(qkv),
+            None => Self::Separate {
+                q_proj,
+                k_proj,
+                v_proj,
+            },
+        }
+    }
 }
 
 pub struct DeltaNetWeights {
@@ -149,7 +219,10 @@ pub struct DeltaNetWeights {
     pub qkv: DeltaNetQkv,
     /// Stacked depthwise conv1d weights `[2*key_dim + value_dim, kernel_size]`.
     pub conv_weight: Tensor,
+    /// Each head's bilinear map of the normalized query (Sprout).
+    pub q_map: Option<HeadMap>,
     pub in_proj_z: Matrix,
+    pub gate_act: GateAct,
     pub in_proj_a: Matrix,
     pub in_proj_b: Matrix,
     pub a_log: Tensor,
@@ -157,6 +230,26 @@ pub struct DeltaNetWeights {
     pub o_norm_weight: Tensor,
     pub o_norm_eps: f32,
     pub out_proj: Matrix,
+}
+
+impl DeltaNetWeights {
+    /// What a query's map is given: the queries as the convolution leaves them where the recurrence
+    /// normalizes the keys itself, and normalized ones otherwise.
+    pub(crate) fn map_input(&self, rule_normalizes: bool) -> HeadMapInput<'static> {
+        if rule_normalizes {
+            HeadMapInput::L2 {
+                eps: 1e-6,
+                scale: (self.d_k as f32).powf(-0.5),
+            }
+        } else {
+            HeadMapInput::Ready
+        }
+    }
+
+    /// The recurrence's flag for normalizing the keys, with the queries unless a map has done it.
+    pub(crate) fn rule_norm_flag(&self) -> usize {
+        if self.q_map.is_some() { 131072 } else { 65536 }
+    }
 }
 
 pub enum MixerLayer {
@@ -246,6 +339,18 @@ pub struct DecoderBlock {
     pub layer_scalar: Option<f32>,
 }
 
+/// Block attention residuals (Sprout): what each sublayer reads is a router's mixture of the
+/// embedding, the sum each closed cell of layers left, and the running cell.
+pub struct ResidualRouting {
+    /// Layers in a cell.
+    pub cell_layers: usize,
+    /// One per layer; `None` for the first, which reads the embedding itself.
+    pub attn: Vec<Option<Router>>,
+    pub mlp: Vec<Router>,
+    /// Mixes the embedding and every cell into what `norm_final` reads.
+    pub readout: Router,
+}
+
 pub struct DecoderModel {
     pub ops: Arc<Ops>,
     pub info: ModelInfo,
@@ -256,6 +361,7 @@ pub struct DecoderModel {
     pub pos_embed: Option<Tensor>,
     pub ple: Option<PleModelWeights>,
     pub blocks: Vec<DecoderBlock>,
+    pub routing: Option<ResidualRouting>,
     pub norm_final: NormLayer,
     pub lm_head: Matrix,
     pub final_logit_softcapping: Option<f32>,
@@ -264,6 +370,21 @@ pub struct DecoderModel {
 }
 
 impl DecoderModel {
+    /// Whether every sublayer of a routed model reads its router through one RMSNorm and adds what
+    /// it computes as it is: the layout the fast path is written for.
+    pub(crate) fn routes_plainly(&self) -> bool {
+        self.embed_norm.is_none()
+            && self.pos_embed.is_none()
+            && matches!(self.norm_final, NormLayer::Rms { .. })
+            && self.blocks.iter().all(|blk| {
+                matches!(blk.n1, Some(NormLayer::Rms { .. }))
+                    && matches!(blk.n2, Some(NormLayer::Rms { .. }))
+                    && blk.post1.is_none()
+                    && blk.post2.is_none()
+                    && !blk.parallel_residual
+            })
+    }
+
     pub fn info(&self) -> &ModelInfo {
         &self.info
     }
@@ -340,6 +461,16 @@ impl DecoderModel {
                 + mat_bytes(&ple.model_projection)
                 + norm_bytes(&ple.projection_norm);
         }
+        if let Some(r) = &self.routing {
+            total += r
+                .attn
+                .iter()
+                .flatten()
+                .chain(&r.mlp)
+                .chain([&r.readout])
+                .map(|router| router.packed.byte_size())
+                .sum::<u64>();
+        }
         for blk in &self.blocks {
             total += blk.n1.as_ref().map_or(0, norm_bytes)
                 + blk.post1.as_ref().map_or(0, norm_bytes)
@@ -385,6 +516,9 @@ impl DecoderModel {
                     if let Some(g) = &a.attn_gate {
                         total += mat_bytes(g);
                     }
+                    if let Some(m) = &a.q_map {
+                        total += mat_bytes(&m.columns);
+                    }
                     total += mat_bytes(&a.o_proj) + opt_t(&a.o_bias);
                 }
                 MixerLayer::GatedDeltaNet(dn) => {
@@ -396,6 +530,9 @@ impl DecoderModel {
                             v_proj,
                         } => mat_bytes(q_proj) + mat_bytes(k_proj) + mat_bytes(v_proj),
                     };
+                    if let Some(m) = &dn.q_map {
+                        total += mat_bytes(&m.columns);
+                    }
                     total += dn.conv_weight.byte_size()
                         + dn.a_log.byte_size()
                         + dn.dt_bias.byte_size()
@@ -602,10 +739,27 @@ impl DecoderModel {
 
             local_runner.visit("embed", &x, encoder, uniforms)?;
 
-            let n_blocks = self.blocks.len();
+            let blocks: &[DecoderBlock] = if let Some(routing) = &self.routing {
+                x = self.run_routed_blocks(
+                    routing,
+                    x,
+                    batch_size,
+                    seq_len,
+                    pos_offset,
+                    total_kv,
+                    active_session,
+                    &mut local_runner,
+                    encoder,
+                    uniforms,
+                )?;
+                &[]
+            } else {
+                &self.blocks
+            };
+            let n_blocks = blocks.len();
             let mut prefetched_ln1: Option<Tensor> = None;
 
-            for (l, blk) in self.blocks.iter().enumerate() {
+            for (l, blk) in blocks.iter().enumerate() {
                 local_runner.visit_layer(l, "resid_pre", &x, encoder, uniforms)?;
 
                 let mixer_in = if let Some(n1) = &blk.n1 {
@@ -937,6 +1091,148 @@ impl DecoderModel {
         Ok((logits, runner))
     }
 
+    /// Every block of a routed model, and the readout: returns what `norm_final` reads.
+    #[allow(clippy::too_many_arguments)]
+    fn run_routed_blocks(
+        &self,
+        routing: &ResidualRouting,
+        embed: Tensor,
+        batch: usize,
+        seq_len: usize,
+        pos_offset: usize,
+        total_kv: usize,
+        session: &Session,
+        runner: &mut HookRunner<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+    ) -> Result<Tensor> {
+        // The embedding and the closed cells. `cell` is the running one: none where a cell opens.
+        let mut bank = vec![embed];
+        let mut cell: Option<Tensor> = None;
+        for (l, blk) in self.blocks.iter().enumerate() {
+            let (Some(n1), Some(n2)) = (&blk.n1, &blk.n2) else {
+                return Err(MelatoninError::Config(format!(
+                    "routed layer {l} has no input norms"
+                )));
+            };
+            let h = if let Some(router) = &routing.attn[l] {
+                let sources: Vec<&Tensor> = bank.iter().chain(&cell).collect();
+                let site = |name: &str| format!("blocks.{l}.{name}");
+                let (route, read) = (site("route_pre"), site("resid_pre"));
+                self.routed_read(
+                    router, &sources, n1, &route, &read, runner, encoder, uniforms,
+                )?
+            } else {
+                // A write here is to what this layer reads: the routers still get the embedding.
+                let x = if runner.has_layer_write(l, "resid_pre") {
+                    self.ops.scale(encoder, uniforms, &bank[0], 1.0)?
+                } else {
+                    bank[0].clone()
+                };
+                runner.visit_layer(l, "resid_pre", &x, encoder, uniforms)?;
+                n1.apply(&self.ops, encoder, uniforms, &x)?
+            };
+            runner.visit_layer(l, "ln1.out", &h, encoder, uniforms)?;
+
+            let attn_out = match &blk.mixer {
+                MixerLayer::SoftmaxAttn(a) => self.run_softmax_attn(
+                    l, a, &h, batch, seq_len, pos_offset, total_kv, session, runner, encoder,
+                    uniforms,
+                )?,
+                MixerLayer::GatedDeltaNet(dn) => self.run_deltanet(
+                    l, dn, &h, batch, seq_len, session, runner, encoder, uniforms,
+                )?,
+            };
+            drop(h);
+            runner.visit_layer(l, "attn.out", &attn_out, encoder, uniforms)?;
+            let mid = match cell.take() {
+                Some(c) => self.ops.add(encoder, uniforms, &c, &attn_out)?,
+                None => attn_out,
+            };
+            runner.visit_layer(l, "cell_mid", &mid, encoder, uniforms)?;
+
+            let sources: Vec<&Tensor> = bank.iter().chain([&mid]).collect();
+            let h = self.routed_read(
+                &routing.mlp[l],
+                &sources,
+                n2,
+                &format!("blocks.{l}.route_mid"),
+                &format!("blocks.{l}.resid_mid"),
+                runner,
+                encoder,
+                uniforms,
+            )?;
+            runner.visit_layer(l, "ln2.out", &h, encoder, uniforms)?;
+            let mlp_out =
+                self.run_mlp(l, &blk.mlp, &h, batch, seq_len, runner, encoder, uniforms)?;
+            drop(h);
+            runner.visit_layer(l, "mlp.out", &mlp_out, encoder, uniforms)?;
+            let after = self.ops.add(encoder, uniforms, &mid, &mlp_out)?;
+            runner.visit_layer(l, "resid_post", &after, encoder, uniforms)?;
+            if (l + 1).is_multiple_of(routing.cell_layers) || l + 1 == self.blocks.len() {
+                bank.push(after);
+            } else {
+                cell = Some(after);
+            }
+        }
+        let sources: Vec<&Tensor> = bank.iter().collect();
+        self.routed_mixture(
+            &routing.readout,
+            &sources,
+            "route_final",
+            "resid_final",
+            runner,
+            encoder,
+            uniforms,
+        )
+    }
+
+    /// A router's mixture of `sources` after `norm`, by way of the weights' and the mixture's sites.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_read(
+        &self,
+        router: &Router,
+        sources: &[&Tensor],
+        norm: &NormLayer,
+        route_site: &str,
+        read_site: &str,
+        runner: &mut HookRunner<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+    ) -> Result<Tensor> {
+        if !runner.has_site(route_site) && !runner.has_write(read_site) {
+            let (x, normed) = self.ops.route_norm(encoder, uniforms, sources, router)?;
+            runner.visit(read_site, &x, encoder, uniforms)?;
+            return Ok(normed);
+        }
+        let x = self.routed_mixture(
+            router, sources, route_site, read_site, runner, encoder, uniforms,
+        )?;
+        norm.apply(&self.ops, encoder, uniforms, &x)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn routed_mixture(
+        &self,
+        router: &Router,
+        sources: &[&Tensor],
+        route_site: &str,
+        read_site: &str,
+        runner: &mut HookRunner<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+    ) -> Result<Tensor> {
+        let (mut x, weights) = self.ops.route_weights(encoder, uniforms, sources, router)?;
+        runner.visit(route_site, &weights, encoder, uniforms)?;
+        if runner.has_write(route_site) {
+            x = self
+                .ops
+                .route_given(encoder, uniforms, sources, router, &weights)?;
+        }
+        runner.visit(read_site, &x, encoder, uniforms)?;
+        Ok(x)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_softmax_attn(
         &self,
@@ -959,6 +1255,7 @@ impl DecoderModel {
         let no_qkv_hooks = !runner.has_layer_site(l, "attn.q")
             && !runner.has_layer_site(l, "attn.k")
             && !runner.has_layer_site(l, "attn.v")
+            && !runner.has_layer_site(l, "attn.q_map")
             && !runner.has_layer_site(l, "attn.k_rot");
 
         let mut gate_opt: Option<Tensor> = None;
@@ -1096,6 +1393,8 @@ impl DecoderModel {
             );
             let fused_norm_cfg = (|| -> Option<FusedNormCfg<'_>> {
                 if !no_qkv_hooks
+                    || a.qk_silu
+                    || a.q_map.is_some()
                     || a.kv_shared_source.is_some()
                     || a.head_dim > 256
                     || !a.head_dim.is_multiple_of(4)
@@ -1160,7 +1459,14 @@ impl DecoderModel {
                 Some((qn_w, kn_w, has_vn, eps, mode))
             })();
 
-            if let (Some((qn_w, kn_w, has_vn, eps, mode)), Some(kr), Some(vr)) =
+            if no_qkv_hooks
+                && let Some((map, q_input, k_eps)) = a.fused_bilinear()
+                && let (Some(kr), Some(vr)) = (k_raw_opt.as_ref(), v_raw_opt.as_ref())
+            {
+                self.ops
+                    .fast_silu_k_kv(encoder, uniforms, kr, vr, k_eps, kv, pos_offset)?;
+                self.ops.head_map(encoder, uniforms, &q_raw, map, q_input)?
+            } else if let (Some((qn_w, kn_w, has_vn, eps, mode)), Some(kr), Some(vr)) =
                 (fused_norm_cfg, k_raw_opt.as_ref(), v_raw_opt.as_ref())
             {
                 let (inv_freq, rot_dim, attn_scaling) = match &a.rope {
@@ -1190,6 +1496,11 @@ impl DecoderModel {
                 q_raw
             } else {
                 // Apply Q/K/V norms
+                let q_raw = if a.qk_silu {
+                    self.ops.unary_act(encoder, uniforms, &q_raw, 0)?
+                } else {
+                    q_raw
+                };
                 let q = if let Some((qn, full_width)) = &a.q_norm {
                     if *full_width {
                         let flat = q_raw.reshape(vec![batch, seq_len, a.n_heads * a.head_dim])?;
@@ -1202,8 +1513,22 @@ impl DecoderModel {
                     q_raw
                 };
                 runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
+                let q = if let Some(map) = &a.q_map {
+                    let mapped =
+                        self.ops
+                            .head_map(encoder, uniforms, &q, map, HeadMapInput::Ready)?;
+                    runner.visit_layer(l, "attn.q_map", &mapped, encoder, uniforms)?;
+                    mapped
+                } else {
+                    q
+                };
 
                 let k_opt = if let Some(kr) = k_raw_opt {
+                    let kr = if a.qk_silu {
+                        self.ops.unary_act(encoder, uniforms, &kr, 0)?
+                    } else {
+                        kr
+                    };
                     let k = if let Some((kn, full_width)) = &a.k_norm {
                         if *full_width {
                             let flat =
@@ -1433,25 +1758,49 @@ impl DecoderModel {
 
         let qk_site = format!("blocks.{l}.attn.query_key");
         let qr_site = format!("blocks.{l}.attn.query_read");
+        let q_scale = (dn.d_k as f32).powf(-0.5);
         let can_fuse_l2_rule = dn.d_k == 128
             && self.ops.ctx.can_use_subgroup_32_exact()
             && !runner.has_layer_site(l, "attn.q")
+            && !runner.has_layer_site(l, "attn.q_map")
             && !runner.has_layer_site(l, "attn.k")
             && !runner.has_site(&qk_site)
             && !runner.has_site(&qr_site);
 
         let (o, query_read_opt) = if can_fuse_l2_rule {
             runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
+            let q = match &dn.q_map {
+                Some(map) => {
+                    let input = HeadMapInput::L2 {
+                        eps: 1e-6,
+                        scale: q_scale,
+                    };
+                    self.ops.head_map(encoder, uniforms, &q_4d, map, input)?
+                }
+                None => q_4d,
+            };
             let o = self.ops.deltanet_rule_dk128_fused_l2(
-                encoder, uniforms, &q_4d, &k_4d, &v, &beta, &decay, rc,
+                encoder,
+                uniforms,
+                &q,
+                dn.q_map.is_some(),
+                &k_4d,
+                &v,
+                &beta,
+                &decay,
+                rc,
             )?;
             (o, None)
         } else {
-            let q = self
-                .ops
-                .l2_norm(encoder, uniforms, &q_4d, 1e-6, (dn.d_k as f32).powf(-0.5))?;
+            let mut q = self.ops.l2_norm(encoder, uniforms, &q_4d, 1e-6, q_scale)?;
             let k = self.ops.l2_norm(encoder, uniforms, &k_4d, 1e-6, 1.0)?;
             runner.visit_layer(l, "attn.q", &q, encoder, uniforms)?;
+            if let Some(map) = &dn.q_map {
+                q = self
+                    .ops
+                    .head_map(encoder, uniforms, &q, map, HeadMapInput::Ready)?;
+                runner.visit_layer(l, "attn.q_map", &q, encoder, uniforms)?;
+            }
             runner.visit_layer(l, "attn.k", &k, encoder, uniforms)?;
             runner.visit_layer(l, "attn.v", &v, encoder, uniforms)?;
 
@@ -1493,6 +1842,7 @@ impl DecoderModel {
                 uniforms,
                 &o,
                 &gate_4d,
+                dn.gate_act,
                 &dn.o_norm_weight,
                 dn.o_norm_eps,
             )?
@@ -2074,6 +2424,7 @@ pub fn build_decoder_sites(
     info: &ModelInfo,
     has_embed_norm: bool,
     blocks: &[DecoderBlock],
+    routing: Option<&ResidualRouting>,
 ) -> Vec<SiteDescriptor> {
     let mut sites = Vec::new();
     let d = info.hidden_size;
@@ -2094,17 +2445,35 @@ pub fn build_decoder_sites(
         SiteKind::Embed,
         vec![d],
         None,
-        "Residual stream entering block 0",
+        if routing.is_some() {
+            "Embedding: what block 0 reads and every router's first source"
+        } else {
+            "Residual stream entering block 0"
+        },
     ));
 
     for (l, blk) in blocks.iter().enumerate() {
+        if let Some(router) = routing.and_then(|r| r.attn[l].as_ref()) {
+            sites.push(SiteDescriptor::new(
+                format!("blocks.{l}.route_pre"),
+                Some(l),
+                SiteKind::ResidualRoute,
+                vec![router.n_sources],
+                Some(1),
+                "Share of each source in what the mixer reads (embedding, closed cells, running cell)",
+            ));
+        }
         sites.push(SiteDescriptor::new(
             format!("blocks.{l}.resid_pre"),
             Some(l),
             SiteKind::Residual,
             vec![d],
             None,
-            "Residual stream entering block",
+            if routing.is_some() {
+                "What the mixer reads: the router's mixture of the sources"
+            } else {
+                "Residual stream entering block"
+            },
         ));
         if blk.n1.is_some() {
             sites.push(SiteDescriptor::new(
@@ -2131,17 +2500,35 @@ pub fn build_decoder_sites(
                     Some(l),
                     SiteKind::AttentionQ,
                     vec![a.n_heads, a.head_dim],
-                    Some(a.head_dim),
-                    "Queries after q_norm (if any), pre-RoPE",
+                    Some(if a.qk_silu { 1 } else { a.head_dim }),
+                    if a.qk_silu {
+                        "Queries after SiLU and q_norm (channels = query neurons)"
+                    } else {
+                        "Queries after q_norm (if any), pre-RoPE"
+                    },
                 ));
+                if a.q_map.is_some() {
+                    sites.push(SiteDescriptor::new(
+                        format!("blocks.{l}.attn.q_map"),
+                        Some(l),
+                        SiteKind::AttentionQMap,
+                        vec![a.n_heads, a.head_dim],
+                        Some(a.head_dim),
+                        "Queries after the bilinear map, as they meet the keys",
+                    ));
+                }
                 if a.kv_shared_source.is_none() {
                     sites.push(SiteDescriptor::new(
                         format!("blocks.{l}.attn.k"),
                         Some(l),
                         SiteKind::AttentionK,
                         vec![a.n_kv_heads, a.head_dim],
-                        Some(a.head_dim),
-                        "Keys after k_norm (if any), pre-RoPE",
+                        Some(if a.qk_silu { 1 } else { a.head_dim }),
+                        if a.qk_silu {
+                            "Keys after SiLU and k_norm (channels = key neurons)"
+                        } else {
+                            "Keys after k_norm (if any), pre-RoPE"
+                        },
                     ));
                     sites.push(SiteDescriptor::new(
                         format!("blocks.{l}.attn.v"),
@@ -2226,6 +2613,16 @@ pub fn build_decoder_sites(
                     Some(1),
                     "L2-normalized scaled DeltaNet queries (query-neuron query channel)",
                 ));
+                if dn.q_map.is_some() {
+                    sites.push(SiteDescriptor::new(
+                        format!("blocks.{l}.attn.q_map"),
+                        Some(l),
+                        SiteKind::AttentionQMap,
+                        vec![dn.n_k_heads, dn.d_k],
+                        Some(dn.d_k),
+                        "Queries after the bilinear map, as they read the state",
+                    ));
+                }
                 sites.push(SiteDescriptor::new(
                     format!("blocks.{l}.attn.k"),
                     Some(l),
@@ -2264,16 +2661,22 @@ pub fn build_decoder_sites(
                     SiteKind::AttentionGate,
                     vec![vd],
                     Some(1),
-                    "DeltaNet output gate pre-SiLU",
+                    match dn.gate_act {
+                        GateAct::Silu => "DeltaNet output gate pre-SiLU",
+                        GateAct::Sigmoid => "DeltaNet output gate pre-sigmoid",
+                    },
                 ));
-                sites.push(SiteDescriptor::new(
-                    format!("blocks.{l}.attn.query_key"),
-                    Some(l),
-                    SiteKind::DeltaNetQueryKey,
-                    vec![kd],
-                    Some(1),
-                    "Query neuron key side (beta_bar * k_hat); writes propagate back to k_hat",
-                ));
+                // (Behind a bilinear map no query channel has a key channel of its own.)
+                if dn.q_map.is_none() {
+                    sites.push(SiteDescriptor::new(
+                        format!("blocks.{l}.attn.query_key"),
+                        Some(l),
+                        SiteKind::DeltaNetQueryKey,
+                        vec![kd],
+                        Some(1),
+                        "Query neuron key side (beta_bar * k_hat); writes propagate back to k_hat",
+                    ));
+                }
                 sites.push(SiteDescriptor::new(
                     format!("blocks.{l}.attn.o"),
                     Some(l),
@@ -2282,14 +2685,16 @@ pub fn build_decoder_sites(
                     Some(dn.d_v),
                     "Raw DeltaNet readout before RMSNormGated",
                 ));
-                sites.push(SiteDescriptor::new(
-                    format!("blocks.{l}.attn.query_read"),
-                    Some(l),
-                    SiteKind::DeltaNetQueryRead,
-                    vec![kd],
-                    Some(1),
-                    "Query neuron query side: sign(q_hat) * ||q_hat * S * gate / rms||",
-                ));
+                if dn.q_map.is_none() {
+                    sites.push(SiteDescriptor::new(
+                        format!("blocks.{l}.attn.query_read"),
+                        Some(l),
+                        SiteKind::DeltaNetQueryRead,
+                        vec![kd],
+                        Some(1),
+                        "Query neuron query side: sign(q_hat) * ||q_hat * S * gate / rms||",
+                    ));
+                }
                 sites.push(SiteDescriptor::new(
                     format!("blocks.{l}.attn.z"),
                     Some(l),
@@ -2318,6 +2723,24 @@ pub fn build_decoder_sites(
             None,
             "Mixer contribution added to residual stream",
         ));
+        if let Some(r) = routing {
+            sites.push(SiteDescriptor::new(
+                format!("blocks.{l}.cell_mid"),
+                Some(l),
+                SiteKind::Residual,
+                vec![d],
+                None,
+                "Running cell after the mixer",
+            ));
+            sites.push(SiteDescriptor::new(
+                format!("blocks.{l}.route_mid"),
+                Some(l),
+                SiteKind::ResidualRoute,
+                vec![r.mlp[l].n_sources],
+                Some(1),
+                "Share of each source in what the MLP reads (embedding, closed cells, running cell)",
+            ));
+        }
         if !blk.parallel_residual {
             sites.push(SiteDescriptor::new(
                 format!("blocks.{l}.resid_mid"),
@@ -2325,7 +2748,11 @@ pub fn build_decoder_sites(
                 SiteKind::Residual,
                 vec![d],
                 None,
-                "Residual stream after mixer, entering MLP",
+                if routing.is_some() {
+                    "What the MLP reads: the router's mixture of the sources"
+                } else {
+                    "Residual stream after mixer, entering MLP"
+                },
             ));
         }
         if blk.n2.is_some() {
@@ -2479,7 +2906,30 @@ pub fn build_decoder_sites(
             SiteKind::Residual,
             vec![d],
             None,
-            "Residual stream leaving block",
+            if routing.is_some() {
+                "Running cell leaving block"
+            } else {
+                "Residual stream leaving block"
+            },
+        ));
+    }
+
+    if let Some(r) = routing {
+        sites.push(SiteDescriptor::new(
+            "route_final",
+            None,
+            SiteKind::ResidualRoute,
+            vec![r.readout.n_sources],
+            Some(1),
+            "Share of the embedding and of each cell in what norm_final reads",
+        ));
+        sites.push(SiteDescriptor::new(
+            "resid_final",
+            None,
+            SiteKind::Residual,
+            vec![d],
+            None,
+            "What norm_final reads: the readout router's mixture of the embedding and the cells",
         ));
     }
 
@@ -2511,7 +2961,7 @@ pub fn load_matrix(ctx: &GpuContext, source: &dyn WeightSource, name: &str) -> R
     if let Some(m) = source.take_preloaded_matrix(name) {
         return Ok(m);
     }
-    match source.preferred_weight_dtype() {
+    match source.weight_dtype_of(name) {
         WeightDtype::F32 => {
             let (shape, data) = source.load_f32(name)?;
             if shape.len() != 2 {

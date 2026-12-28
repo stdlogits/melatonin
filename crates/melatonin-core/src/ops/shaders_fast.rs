@@ -2441,7 +2441,7 @@ struct Uniforms {
     eps: f32,
     mode: u32,     // 0 = standard (w), 1 = zero-centered (1 + w), 2 = weightless (1.0)
     grid_x: u32,
-    _pad0: u32,
+    w_rows: u32,   // weight rows the rows take in turn (0 or 1 = one shared weight)
     _pad1: u32,
     _pad2: u32,
 };
@@ -2486,14 +2486,15 @@ fn main(
     workgroupBarrier();
 
     let inv_rms = inverseSqrt((smem[0] + smem[1]) / f32(u.dim) + u.eps);
+    let w_base = (row % max(u.w_rows, 1u)) * dim4;
 
     i = tid;
     while (i < dim4) {
         var sc = vec4<f32>(1.0);
         if (u.mode == 0u) {
-            sc = weight[i];
+            sc = weight[w_base + i];
         } else if (u.mode == 1u) {
-            sc = vec4<f32>(1.0) + weight[i];
+            sc = vec4<f32>(1.0) + weight[w_base + i];
         }
         out[base + i] = x[base + i] * inv_rms * sc;
         i += 64u;
@@ -2509,7 +2510,7 @@ struct Uniforms {
     eps: f32,
     mode: u32,
     grid_x: u32,
-    _pad0: u32,
+    w_rows: u32,   // weight rows the rows take in turn (0 or 1 = one shared weight)
     _pad1: u32,
     _pad2: u32,
 };
@@ -2553,14 +2554,15 @@ fn main(
         total += smem[s];
     }
     let inv_rms = inverseSqrt(total / f32(u.dim) + u.eps);
+    let w_base = (row % max(u.w_rows, 1u)) * dim4;
 
     i = tid;
     while (i < dim4) {
         var sc = vec4<f32>(1.0);
         if (u.mode == 0u) {
-            sc = weight[i];
+            sc = weight[w_base + i];
         } else if (u.mode == 1u) {
-            sc = vec4<f32>(1.0) + weight[i];
+            sc = vec4<f32>(1.0) + weight[w_base + i];
         }
         out[base + i] = x[base + i] * inv_rms * sc;
         i += 64u;
@@ -2818,7 +2820,7 @@ struct Uniforms {
     eps: f32,
     mode: u32,
     grid_x: u32,
-    _pad0: u32,
+    w_rows: u32,   // weight rows the rows take in turn (0 or 1 = one shared weight)
     _pad1: u32,
     _pad2: u32,
 };
@@ -2844,6 +2846,7 @@ fn main(
     let tid = lid.x;
     let dim4 = u.dim >> 2u;
     let base = row * dim4;
+    let w = (row % max(u.w_rows, 1u)) * dim4;
 
     if (dim4 <= 256u) {
         // Register-cached fast path (dim <= 1024): read x ONCE!
@@ -2862,14 +2865,14 @@ fn main(
         if (tid + 224u < dim4) { r7 = x[base + tid + 224u]; sum_sq += dot(r7, r7); }
         let total = subgroupAdd(sum_sq);
         let inv_rms = inverseSqrt(total / f32(u.dim) + u.eps);
-        if (tid < dim4)        { out[base + tid]        = r0 * inv_rms * load_w(tid); }
-        if (tid + 32u < dim4)  { out[base + tid + 32u]  = r1 * inv_rms * load_w(tid + 32u); }
-        if (tid + 64u < dim4)  { out[base + tid + 64u]  = r2 * inv_rms * load_w(tid + 64u); }
-        if (tid + 96u < dim4)  { out[base + tid + 96u]  = r3 * inv_rms * load_w(tid + 96u); }
-        if (tid + 128u < dim4) { out[base + tid + 128u] = r4 * inv_rms * load_w(tid + 128u); }
-        if (tid + 160u < dim4) { out[base + tid + 160u] = r5 * inv_rms * load_w(tid + 160u); }
-        if (tid + 192u < dim4) { out[base + tid + 192u] = r6 * inv_rms * load_w(tid + 192u); }
-        if (tid + 224u < dim4) { out[base + tid + 224u] = r7 * inv_rms * load_w(tid + 224u); }
+        if (tid < dim4)        { out[base + tid]        = r0 * inv_rms * load_w(w + tid); }
+        if (tid + 32u < dim4)  { out[base + tid + 32u]  = r1 * inv_rms * load_w(w + tid + 32u); }
+        if (tid + 64u < dim4)  { out[base + tid + 64u]  = r2 * inv_rms * load_w(w + tid + 64u); }
+        if (tid + 96u < dim4)  { out[base + tid + 96u]  = r3 * inv_rms * load_w(w + tid + 96u); }
+        if (tid + 128u < dim4) { out[base + tid + 128u] = r4 * inv_rms * load_w(w + tid + 128u); }
+        if (tid + 160u < dim4) { out[base + tid + 160u] = r5 * inv_rms * load_w(w + tid + 160u); }
+        if (tid + 192u < dim4) { out[base + tid + 192u] = r6 * inv_rms * load_w(w + tid + 192u); }
+        if (tid + 224u < dim4) { out[base + tid + 224u] = r7 * inv_rms * load_w(w + tid + 224u); }
     } else {
         var sum_sq: f32 = 0.0;
         var i = tid;
@@ -2882,7 +2885,7 @@ fn main(
         let inv_rms = inverseSqrt(total / f32(u.dim) + u.eps);
         i = tid;
         while (i < dim4) {
-            out[base + i] = x[base + i] * inv_rms * load_w(i);
+            out[base + i] = x[base + i] * inv_rms * load_w(w + i);
             i += 32u;
         }
     }
@@ -3065,6 +3068,7 @@ fn main(
 ///
 /// Bit 16 of `u.n_v_blocks` (`65536u`) enables fused in-register L2 normalization of `q` (scaled by
 /// `1/sqrt(128)`) and `k` during load, eliminating the separate `fast-l2-norm-qk-inplace` dispatch!
+/// Bit 17 (`131072u`) does the same for `k` alone, where a bilinear map has made `q` ready.
 pub const DELTANET_RULE_DK128_SG32_BODY: &str = r#"
 struct Uniforms {
     batch: u32,
@@ -3074,7 +3078,7 @@ struct Uniforms {
     d_k: u32,
     d_v: u32,
     grid_x: u32,
-    n_v_blocks_flags: u32, // low 16 bits = n_v_blocks, bit 16 = fuse_l2_norm_qk
+    n_v_blocks_flags: u32, // low 16 bits = n_v_blocks, bit 16 = L2-normalize q and k, bit 17 = k only
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -3095,7 +3099,8 @@ fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let nvb = u.n_v_blocks_flags & 65535u;
-    let fuse_l2 = (u.n_v_blocks_flags & 65536u) != 0u;
+    let l2_q = (u.n_v_blocks_flags & 65536u) != 0u;
+    let l2_k = (u.n_v_blocks_flags & 196608u) != 0u;
     let job = wg.y * u.grid_x + wg.x;
     let total_jobs = u.batch * u.n_v_heads * nvb;
     if (job >= total_jobs) { return; }
@@ -3144,13 +3149,13 @@ fn main(
             qv = q[qk4_base + tid];
             kv = k[qk4_base + tid];
         }
-        if (fuse_l2) {
+        if (l2_q) {
             let q_sq = subgroupAdd(dot(qv, qv));
+            if (tid < 32u) { qv = qv * (inverseSqrt(q_sq + 1e-6) * 0.08838834764831845); }
+        }
+        if (l2_k) {
             let k_sq = subgroupAdd(dot(kv, kv));
-            if (tid < 32u) {
-                qv = qv * (inverseSqrt(q_sq + 1e-6) * 0.08838834764831845);
-                kv = kv * inverseSqrt(k_sq + 1e-6);
-            }
+            if (tid < 32u) { kv = kv * inverseSqrt(k_sq + 1e-6); }
         }
         if (tid < 32u) {
             smem_q[buf][tid] = qv;

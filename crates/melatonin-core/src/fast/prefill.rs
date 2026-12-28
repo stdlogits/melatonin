@@ -28,11 +28,15 @@ use crate::fast::shaders::{
 use crate::hooks::LogitsMode;
 use crate::kernel::{CachedPipeline, bgl_storage, bgl_uniform_dynamic};
 use crate::model::decoder::{
-    DecoderModel, DeltaNetQkv, GatedAct, MixerLayer, MlpLayer, NormLayer, QkvProjection, UngatedAct,
+    DecoderModel, DeltaNetQkv, GatedAct, MixerLayer, MlpLayer, NormLayer, QkvProjection,
+    ResidualRouting, UngatedAct,
 };
 use crate::model::qwen3::Qwen3Model;
+use crate::ops::attn::SILU_K_KV_FLAGS;
+use crate::ops::head_map::{HEAD_MAP_ROWS, HeadMap, HeadMapInput};
 use crate::ops::interp::{SampleParams, SampleResult, finalize_sample_from_blocks};
-use crate::ops::norm::RmsNormMode;
+use crate::ops::norm::{RmsNormMode, rms_norm_gated_kernel};
+use crate::ops::route::{RouteAux, Router};
 use crate::ops::shaders::{
     ADD_WGSL, EMBED_F16_WGSL, EMBED_Q4F32_WGSL, EMBED_WGSL, HOOK_GATHER_ROWS_WGSL,
     MATMUL_GEMV_F16_WGSL, MATMUL_GEMV_Q4F32_WGSL, MATMUL_GEMV_WGSL, MATMUL_TILED_F16_WGSL,
@@ -40,8 +44,7 @@ use crate::ops::shaders::{
 };
 use crate::ops::shaders_b::{
     ADD_POS_EMBED_WGSL, CONCAT_3_WGSL, DELTANET_BETA_DECAY_WGSL, DELTANET_RULE_WGSL, GELU_MUL_WGSL,
-    LAYER_NORM_WGSL, RMS_NORM_GATED_WGSL, SCALE_WGSL, SOFTCAP_WGSL, SPLIT_Q_GATE_WGSL,
-    SPLIT_QKV_WGSL, UNARY_ACT_WGSL,
+    LAYER_NORM_WGSL, SCALE_WGSL, SOFTCAP_WGSL, SPLIT_Q_GATE_WGSL, SPLIT_QKV_WGSL, UNARY_ACT_WGSL,
 };
 use crate::ops::shaders_c::VOCAB_BLOCK_STATS_TOPK_WGSL;
 use crate::ops::shaders_fast::{
@@ -53,7 +56,7 @@ use crate::ops::shaders_fast::{
     layer_norm_vec4_sg32_wgsl, matmul_gemv_f16_hw_sg32_n4_wgsl, matmul_gemv_f16_hw_sg32_wgsl,
     matmul_gemv_f16_hw_sg64_wgsl, matmul_gemv_f16_sg64_wgsl, matmul_gemv_f32_sg32_wgsl,
     matmul_gemv_f32_sg64_wgsl, matmul_gemv_q4f32_sg32_wgsl, matmul_gemv_q4f32_sg64_wgsl,
-    rms_norm_gated_vec4_sg32_wgsl, rms_norm_vec4_sg32_wgsl, rms_norm_vec4_sg64_wgsl,
+    rms_norm_vec4_sg32_wgsl, rms_norm_vec4_sg64_wgsl,
 };
 use crate::ops::{Ops, dispatch_2d, dispatch_rows};
 use crate::tensor::{DType, Matrix, StagingArena, Tensor, WeightDtype};
@@ -1240,6 +1243,38 @@ impl<'a> PassRecorder<'a> {
         out
     }
 
+    /// What a routed sublayer reads: the router's mixture of `sources` after the sublayer's norm.
+    fn route_normed(&mut self, sources: &[&Tensor], router: &Router) -> Tensor {
+        let out = self
+            .ops
+            .alloc_tensor("fast-route", sources[0].shape().to_vec(), DType::F32);
+        let rows = out.numel() / router.dim;
+        let (wx, wy, grid_x) = dispatch_rows(rows);
+        let buffers: Vec<&wgpu::Buffer> = sources
+            .iter()
+            .copied()
+            .chain([&router.packed, &out])
+            .map(|t| t.buffer())
+            .collect();
+        let pipe = router.pipeline(self.ops, RouteAux::Only);
+        self.push_dispatch(pipe, &router.uniforms(rows, grid_x), &buffers, wx, wy);
+        out
+    }
+
+    /// Queries `[rows, n_heads, dim]` through each head's bilinear map.
+    fn head_map(&mut self, q: &Tensor, map: &HeadMap, input: HeadMapInput<'_>) -> Tensor {
+        let out = self
+            .ops
+            .alloc_tensor("fast-head-map", q.shape().to_vec(), DType::F32);
+        let rows = q.numel() / (map.n_heads * map.dim);
+        let (wx, wy, grid_x) = dispatch_rows(rows.div_ceil(HEAD_MAP_ROWS) * map.n_heads);
+        let u = input.uniforms(rows, map, grid_x);
+        let ctx = &self.ops.ctx;
+        let buffers = [q.buffer(), map.buffer(), input.weight(ctx), out.buffer()];
+        self.push_dispatch(map.pipeline(self.ops), &u, &buffers, wx, wy);
+        out
+    }
+
     fn silu_mul(&mut self, gate: &Tensor, up: &Tensor) -> Tensor {
         let out = self
             .ops
@@ -1773,7 +1808,10 @@ pub(crate) fn can_fast_prefill_qwen3(m: &Qwen3Model) -> bool {
 
 pub(crate) fn can_fast_prefill_decoder(m: &DecoderModel) -> bool {
     let info = m.info();
-    if m.ple.is_some() || m.embed_norm.is_some() || !info.hidden_size.is_multiple_of(4) {
+    if m.ple.is_some()
+        || (m.routing.is_some() && !m.routes_plainly())
+        || !info.hidden_size.is_multiple_of(4)
+    {
         return false;
     }
     for blk in &m.blocks {
@@ -1788,6 +1826,12 @@ pub(crate) fn can_fast_prefill_decoder(m: &DecoderModel) -> bool {
                 if a.head_dim > 256 || !a.head_dim.is_multiple_of(4) || a.kv_shared_source.is_some()
                 {
                     return false;
+                }
+                if a.qk_silu || a.q_map.is_some() {
+                    if a.fused_bilinear().is_none() {
+                        return false;
+                    }
+                    continue;
                 }
                 if let Some((n, full_w)) = &a.q_norm
                     && (*full_w || !matches!(n, NormLayer::Rms { .. }))
@@ -2021,6 +2065,26 @@ fn encode_qwen3_body(
     Ok(logits)
 }
 
+/// The streams of a routed model: the embedding, the sum each closed cell left, and the running one.
+struct Cells<'a> {
+    routing: &'a ResidualRouting,
+    bank: Vec<Tensor>,
+    running: Option<Tensor>,
+}
+
+impl Cells<'_> {
+    fn sources(&self) -> Vec<&Tensor> {
+        self.bank.iter().chain(&self.running).collect()
+    }
+
+    fn write(&mut self, rec: &mut PassRecorder<'_>, out: Tensor) {
+        self.running = Some(match self.running.take() {
+            Some(cell) => rec.add(&cell, &out),
+            None => out,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_decoder_body(
     rec: &mut PassRecorder<'_>,
@@ -2044,12 +2108,26 @@ fn encode_decoder_body(
         drop(resid);
         resid = added;
     }
+    if let Some(norm) = &m.embed_norm {
+        let normed = rec.norm_layer(norm, &resid);
+        drop(resid);
+        resid = normed;
+    }
 
     let n_blocks = m.blocks.len();
     let mut cur_norm: Option<Tensor> = None;
+    let mut cells = m.routing.as_ref().map(|routing| Cells {
+        routing,
+        bank: vec![resid.clone()],
+        running: None,
+    });
 
     for (l, blk) in m.blocks.iter().enumerate() {
-        let mixer_in = if let Some(n1) = &blk.n1 {
+        let mixer_in = if let Some(cells) = &cells
+            && let Some(router) = &cells.routing.attn[l]
+        {
+            rec.route_normed(&cells.sources(), router)
+        } else if let Some(n1) = &blk.n1 {
             match cur_norm.take() {
                 Some(n) => n,
                 None => rec.norm_layer(n1, &resid),
@@ -2145,73 +2223,99 @@ fn encode_decoder_body(
                             q_raw
                         };
 
-                        let mut flags = 0u32;
-                        let mut norm_eps = 1e-6f32;
-                        let mut norm_mode = 0u32;
-                        let q_nw = match &a.q_norm {
-                            Some((NormLayer::Rms { weight, eps, mode }, _)) => {
-                                flags |= 1;
-                                norm_eps = *eps;
-                                norm_mode = *mode as u32;
-                                weight
-                                    .as_ref()
-                                    .map(|t| t.buffer())
-                                    .unwrap_or(&rec.ops.ctx.dummy_storage)
+                        if let Some((map, q_input, k_eps)) = a.fused_bilinear() {
+                            let v = v_t.as_ref().expect("v_proj present");
+                            let dummy = &rec.ops.ctx.dummy_storage;
+                            rec.qk_norm_rope_kv(
+                                &rec.ops.ctx.dummy_storage_rw,
+                                k_t.buffer(),
+                                v.buffer(),
+                                dummy,
+                                dummy,
+                                dummy,
+                                kv,
+                                batch_size,
+                                seq_len,
+                                a.n_kv_heads,
+                                a.n_kv_heads,
+                                a.head_dim,
+                                0,
+                                pos_offset,
+                                k_eps,
+                                1.0,
+                                RmsNormMode::Weightless as u32,
+                                SILU_K_KV_FLAGS,
+                            );
+                            rec.head_map(&q_active, map, q_input)
+                        } else {
+                            let mut flags = 0u32;
+                            let mut norm_eps = 1e-6f32;
+                            let mut norm_mode = 0u32;
+                            let q_nw = match &a.q_norm {
+                                Some((NormLayer::Rms { weight, eps, mode }, _)) => {
+                                    flags |= 1;
+                                    norm_eps = *eps;
+                                    norm_mode = *mode as u32;
+                                    weight
+                                        .as_ref()
+                                        .map(|t| t.buffer())
+                                        .unwrap_or(&rec.ops.ctx.dummy_storage)
+                                }
+                                _ => &rec.ops.ctx.dummy_storage,
+                            };
+                            let k_nw = match &a.k_norm {
+                                Some((NormLayer::Rms { weight, eps, mode }, _)) => {
+                                    flags |= 2;
+                                    norm_eps = *eps;
+                                    norm_mode = *mode as u32;
+                                    weight
+                                        .as_ref()
+                                        .map(|t| t.buffer())
+                                        .unwrap_or(&rec.ops.ctx.dummy_storage)
+                                }
+                                _ => &rec.ops.ctx.dummy_storage,
+                            };
+                            if a.v_norm.is_some() {
+                                flags |= 8;
                             }
-                            _ => &rec.ops.ctx.dummy_storage,
-                        };
-                        let k_nw = match &a.k_norm {
-                            Some((NormLayer::Rms { weight, eps, mode }, _)) => {
-                                flags |= 2;
-                                norm_eps = *eps;
-                                norm_mode = *mode as u32;
-                                weight
-                                    .as_ref()
-                                    .map(|t| t.buffer())
-                                    .unwrap_or(&rec.ops.ctx.dummy_storage)
+                            if *k_eq_v {
+                                flags |= 32;
                             }
-                            _ => &rec.ops.ctx.dummy_storage,
-                        };
-                        if a.v_norm.is_some() {
-                            flags |= 8;
+                            let (inv_freq_buf, rotary_dim, attn_scaling) = match &a.rope {
+                                Some(rc) => {
+                                    flags |= 4;
+                                    (rc.inv_freq.buffer(), rc.rotary_dim, rc.attn_scaling)
+                                }
+                                None => (&rec.ops.ctx.dummy_storage, 0usize, 1.0f32),
+                            };
+                            let v_buf = v_t
+                                .as_ref()
+                                .map(|t| t.buffer())
+                                .unwrap_or(&rec.ops.ctx.dummy_storage);
+                            rec.qk_norm_rope_kv(
+                                q_active.buffer(),
+                                k_t.buffer(),
+                                v_buf,
+                                q_nw,
+                                k_nw,
+                                inv_freq_buf,
+                                kv,
+                                batch_size,
+                                seq_len,
+                                a.n_heads,
+                                a.n_kv_heads,
+                                a.head_dim,
+                                rotary_dim,
+                                pos_offset,
+                                norm_eps,
+                                attn_scaling,
+                                norm_mode,
+                                flags,
+                            );
+                            drop(k_t);
+                            drop(v_t);
+                            q_active
                         }
-                        if *k_eq_v {
-                            flags |= 32;
-                        }
-                        let (inv_freq_buf, rotary_dim, attn_scaling) = match &a.rope {
-                            Some(rc) => {
-                                flags |= 4;
-                                (rc.inv_freq.buffer(), rc.rotary_dim, rc.attn_scaling)
-                            }
-                            None => (&rec.ops.ctx.dummy_storage, 0usize, 1.0f32),
-                        };
-                        let v_buf = v_t
-                            .as_ref()
-                            .map(|t| t.buffer())
-                            .unwrap_or(&rec.ops.ctx.dummy_storage);
-                        rec.qk_norm_rope_kv(
-                            q_active.buffer(),
-                            k_t.buffer(),
-                            v_buf,
-                            q_nw,
-                            k_nw,
-                            inv_freq_buf,
-                            kv,
-                            batch_size,
-                            seq_len,
-                            a.n_heads,
-                            a.n_kv_heads,
-                            a.head_dim,
-                            rotary_dim,
-                            pos_offset,
-                            norm_eps,
-                            attn_scaling,
-                            norm_mode,
-                            flags,
-                        );
-                        drop(k_t);
-                        drop(v_t);
-                        q_active
                     }
                     QkvProjection::Fused {
                         qkv_proj,
@@ -2553,6 +2657,10 @@ fn encode_decoder_body(
                     };
                     rec.push_dispatch(pipe, &u, &[dn_q.buffer(), dn_k.buffer()], wx, wy);
                 }
+                let dn_q = match &dn.q_map {
+                    Some(map) => rec.head_map(&dn_q, map, dn.map_input(use_rule_sg32)),
+                    None => dn_q,
+                };
 
                 // 3. in_proj_a, in_proj_b -> beta, decay (fused hardware-f16 batch kernel!)
                 let beta = rec.ops.alloc_tensor(
@@ -2685,7 +2793,7 @@ fn encode_decoder_body(
                             "deltanet-rule-dk128-sg32",
                             deltanet_rule_dk128_sg32_wgsl(),
                             batch_size * dn.n_v_heads * nvb,
-                            nvb | 65536, // bit 16 = fuse in-register L2 norm of Q & K
+                            nvb | dn.rule_norm_flag(),
                         )
                     } else if dn.d_k == 128 {
                         (
@@ -2762,11 +2870,7 @@ fn encode_decoder_body(
                     ];
                     let use_g_sg32 =
                         rec.ops.ctx.can_use_subgroup_32_exact() && dn.d_v.is_multiple_of(4);
-                    let (label, wgsl) = if use_g_sg32 {
-                        ("rms-norm-gated-sg32", rms_norm_gated_vec4_sg32_wgsl())
-                    } else {
-                        ("rms-norm-gated", RMS_NORM_GATED_WGSL)
-                    };
+                    let (label, wgsl) = rms_norm_gated_kernel(dn.gate_act, use_g_sg32);
                     let pipe = rec
                         .ops
                         .kernels
@@ -2806,6 +2910,18 @@ fn encode_decoder_body(
             }
         };
         drop(mixer_in);
+
+        if let Some(cells) = &mut cells {
+            cells.write(rec, attn_out);
+            let mlp_in = rec.route_normed(&cells.sources(), &cells.routing.mlp[l]);
+            let mlp_out = rec.mlp(&blk.mlp, &mlp_in)?;
+            drop(mlp_in);
+            cells.write(rec, mlp_out);
+            if (l + 1).is_multiple_of(cells.routing.cell_layers) || l + 1 == n_blocks {
+                cells.bank.extend(cells.running.take());
+            }
+            continue;
+        }
 
         let attn_delta = if let Some(post1) = &blk.post1 {
             let p = rec.norm_layer(post1, &attn_out);
@@ -2879,6 +2995,9 @@ fn encode_decoder_body(
         }
     }
 
+    if let Some(cells) = &cells {
+        cur_norm = Some(rec.route_normed(&cells.sources(), &cells.routing.readout));
+    }
     let (head_in, is_normed) = match cur_norm {
         Some(n) => (n, true),
         None => (resid.clone(), false),

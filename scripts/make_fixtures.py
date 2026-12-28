@@ -257,7 +257,7 @@ def make_olmo_hybrid_tiny() -> pathlib.Path:
 
 def make_olmicro_tiny() -> pathlib.Path | None:
     try:
-        from neuron_lens.models.olmicro import OlmicroConfig, OlmicroForCausalLM
+        from neuron_lens.models.custom.olmicro import OlmicroConfig, OlmicroForCausalLM
     except ImportError:
         return None
 
@@ -291,6 +291,49 @@ def make_olmicro_tiny() -> pathlib.Path | None:
     )
     model = OlmicroForCausalLM(cfg).to(torch.float32)
     _randomize_norms(model)
+    model.save_pretrained(out_dir, safe_serialization=True)
+    return out_dir
+
+
+def make_sprout_tiny() -> pathlib.Path | None:
+    try:
+        from sprout.hf import SproutConfig, SproutForCausalLM
+    except ImportError:
+        return None
+
+    # The head sizes are the real model's, so the kernels made for them run too. Three cells of
+    # two layers, the last one short.
+    out_dir = FIXTURES / "sprout_tiny"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(211)
+    cfg = SproutConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=96,
+        num_hidden_layers=5,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=256,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=128,
+        linear_value_head_dim=64,
+        routing_block_size=2,
+        max_position_embeddings=512,
+        dtype="float32",
+    )
+    model = SproutForCausalLM(cfg).to(torch.float32)
+    _randomize_norms(model)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "router" in name:
+                param.copy_(torch.randn_like(param) * (0.3 if name.endswith("query") else 0.8))
+            elif name.endswith("qk_bilinear"):
+                param.add_(0.05 * torch.randn_like(param))
+            elif name.endswith("_scale"):
+                param.copy_(1.0 + 0.5 * torch.randn(()))
+            elif name.endswith("q_norm.weight"):
+                param.add_(0.2 * torch.randn_like(param))
     model.save_pretrained(out_dir, safe_serialization=True)
     return out_dir
 
@@ -516,6 +559,7 @@ def main() -> None:
         make_qwen3_5_moe_tiny(),
         make_olmo_hybrid_tiny(),
         make_olmicro_tiny(),
+        make_sprout_tiny(),
         make_olmo3_tiny(),
         make_gemma3_tiny(),
         make_gemma4_12b_tiny(),

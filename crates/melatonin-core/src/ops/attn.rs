@@ -61,6 +61,28 @@ struct AttnWeightedVUniforms {
     _pad: u32,
 }
 
+/// Flags of the fused Q/K/V kernel that leave `q` alone and give `k` its SiLU and its norm.
+pub(crate) const SILU_K_KV_FLAGS: u32 = 2 | 64 | 128;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QkNormRopeKvUniforms {
+    batch: u32,
+    seq_len: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    max_seq: u32,
+    pos_offset: u32,
+    eps: f32,
+    attn_scaling: f32,
+    norm_mode: u32,
+    flags: u32,
+    grid_x: u32,
+    _pad: [u32; 3],
+}
+
 impl Ops {
     /// Scatter `k_in`, `v_in` (`[B, T, n_kv_heads, head_dim]`) into `kv_cache` at `pos_offset`.
     pub fn kv_cache_update(
@@ -822,8 +844,6 @@ impl Ops {
         pos_offset: usize,
     ) -> Result<()> {
         let s = q.shape();
-        let (batch, seq_len, n_heads, head_dim) = (s[0], s[1], s[2], s[3]);
-        let n_kv_heads = kv_cache.n_kv_heads;
         let mut flags = 0u32;
         if q_norm.is_some() {
             flags |= 1;
@@ -837,52 +857,105 @@ impl Ops {
         if has_v_norm {
             flags |= 8;
         }
-        let use_sg32 = can_use_qk_rope_sg32(
-            &self.ctx,
-            head_dim,
-            if inv_freq.is_some() { rotary_dim } else { 0 },
-        );
-        let total_jobs = batch * seq_len * (n_heads + n_kv_heads);
-        let wg_count = if use_sg32 {
-            total_jobs.div_ceil(4)
-        } else {
-            total_jobs
+        let u = QkNormRopeKvUniforms {
+            batch: s[0] as u32,
+            seq_len: s[1] as u32,
+            n_heads: s[2] as u32,
+            n_kv_heads: kv_cache.n_kv_heads as u32,
+            head_dim: s[3] as u32,
+            rotary_dim: rotary_dim as u32,
+            max_seq: kv_cache.max_seq as u32,
+            pos_offset: pos_offset as u32,
+            eps: norm_eps,
+            attn_scaling,
+            norm_mode: norm_mode as u32,
+            flags,
+            ..Zeroable::zeroed()
         };
-        let (wx, wy, grid_x) = dispatch_rows(wg_count);
+        let dummy = &self.ctx.dummy_storage;
+        self.qk_norm_rope_kv(
+            encoder,
+            uniforms,
+            u,
+            s[0] * s[1] * (s[2] + kv_cache.n_kv_heads),
+            [
+                q.buffer(),
+                k.buffer(),
+                v.buffer(),
+                q_norm.map_or(dummy, |t| t.buffer()),
+                k_norm.map_or(dummy, |t| t.buffer()),
+                inv_freq.map_or(dummy, |t| t.buffer()),
+                kv_cache.k.buffer(),
+                kv_cache.v.buffer(),
+            ],
+        );
+        Ok(())
+    }
+
+    /// `k = RMSNorm(silu(k))` without a weight, and `v` as it is, into the cache in one dispatch
+    /// (Sprout). `k` and `v` are `[B, T, n_kv_heads, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_silu_k_kv(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        k: &Tensor,
+        v: &Tensor,
+        eps: f32,
+        kv_cache: &KvCache,
+        pos_offset: usize,
+    ) -> Result<()> {
+        let s = k.shape();
+        let u = QkNormRopeKvUniforms {
+            batch: s[0] as u32,
+            seq_len: s[1] as u32,
+            n_heads: s[2] as u32,
+            n_kv_heads: s[2] as u32,
+            head_dim: s[3] as u32,
+            max_seq: kv_cache.max_seq as u32,
+            pos_offset: pos_offset as u32,
+            eps,
+            attn_scaling: 1.0,
+            norm_mode: RmsNormMode::Weightless as u32,
+            flags: SILU_K_KV_FLAGS,
+            ..Zeroable::zeroed()
+        };
+        let dummy = &self.ctx.dummy_storage;
+        self.qk_norm_rope_kv(
+            encoder,
+            uniforms,
+            u,
+            s[0] * s[1] * s[2],
+            [
+                &self.ctx.dummy_storage_rw,
+                k.buffer(),
+                v.buffer(),
+                dummy,
+                dummy,
+                dummy,
+                kv_cache.k.buffer(),
+                kv_cache.v.buffer(),
+            ],
+        );
+        Ok(())
+    }
+
+    /// `buffers`: q, k, v, the norms' weights, the inverse frequencies, the cache's k and v.
+    fn qk_norm_rope_kv(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        mut u: QkNormRopeKvUniforms,
+        jobs: usize,
+        buffers: [&wgpu::Buffer; 8],
+    ) {
+        let rotary_dim = if u.flags & 4 != 0 { u.rotary_dim } else { 0 };
+        let use_sg32 = can_use_qk_rope_sg32(&self.ctx, u.head_dim as usize, rotary_dim as usize);
+        let (wx, wy, grid_x) = dispatch_rows(if use_sg32 { jobs.div_ceil(4) } else { jobs });
         if wx == 0 {
-            return Ok(());
+            return;
         }
-        #[repr(C)]
-        #[derive(Clone, Copy, Pod, Zeroable)]
-        struct U {
-            batch: u32,
-            seq_len: u32,
-            n_heads: u32,
-            n_kv_heads: u32,
-            head_dim: u32,
-            rotary_dim: u32,
-            max_seq: u32,
-            pos_offset: u32,
-            eps: f32,
-            attn_scaling: f32,
-            norm_mode: u32,
-            flags: u32,
-            grid_x: u32,
-            _pad0: u32,
-            _pad1: u32,
-            _pad2: u32,
-        }
-        let entries = [
-            bgl_uniform_dynamic(0),
-            bgl_storage(1, false),
-            bgl_storage(2, true),
-            bgl_storage(3, true),
-            bgl_storage(4, true),
-            bgl_storage(5, true),
-            bgl_storage(6, true),
-            bgl_storage(7, false),
-            bgl_storage(8, false),
-        ];
+        u.grid_x = grid_x;
         let (label, wgsl) = if use_sg32 {
             (
                 "fast-qk-norm-rope-kv-sg32",
@@ -891,83 +964,45 @@ impl Ops {
         } else {
             ("fast-qk-norm-rope-kv", FAST_QK_NORM_ROPE_KV_WGSL)
         };
-        let cached = self
-            .kernels
-            .get_or_compile_with_layout(label, wgsl, "main", &entries);
-        let (uc, uo) = uniforms.push(&U {
-            batch: batch as u32,
-            seq_len: seq_len as u32,
-            n_heads: n_heads as u32,
-            n_kv_heads: n_kv_heads as u32,
-            head_dim: head_dim as u32,
-            rotary_dim: rotary_dim as u32,
-            max_seq: kv_cache.max_seq as u32,
-            pos_offset: pos_offset as u32,
-            eps: norm_eps,
-            attn_scaling,
-            norm_mode: norm_mode as u32,
-            flags,
-            grid_x,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        });
-        let qn_buf = q_norm
-            .map(|t| t.buffer())
-            .unwrap_or(&self.ctx.dummy_storage);
-        let kn_buf = k_norm
-            .map(|t| t.buffer())
-            .unwrap_or(&self.ctx.dummy_storage);
-        let if_buf = inv_freq
-            .map(|t| t.buffer())
-            .unwrap_or(&self.ctx.dummy_storage);
+        let cached = self.kernels.get_or_compile_with_layout(
+            label,
+            wgsl,
+            "main",
+            &[
+                bgl_uniform_dynamic(0),
+                bgl_storage(1, false),
+                bgl_storage(2, true),
+                bgl_storage(3, true),
+                bgl_storage(4, true),
+                bgl_storage(5, true),
+                bgl_storage(6, true),
+                bgl_storage(7, false),
+                bgl_storage(8, false),
+            ],
+        );
+        let (uc, uo) = uniforms.push(&u);
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniforms.binding(uc),
+        }];
+        entries.extend(
+            buffers
+                .iter()
+                .zip(1..)
+                .map(|(buffer, binding)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: buffer.as_entire_binding(),
+                }),
+        );
         let bg = self
             .ctx
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: &cached.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniforms.binding(uc),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: q.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: k.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: v.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: qn_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: kn_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: if_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: kv_cache.k.buffer().as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: kv_cache.v.buffer().as_entire_binding(),
-                    },
-                ],
+                entries: &entries,
             });
         self.dispatch_1(encoder, uniforms, label, &cached, bg, uo, wx, wy);
-        Ok(())
     }
 
     /// Fused `split_qkv + kv_cache_update` for GPT-2 (`!interleaved`) / GPT-NeoX (`interleaved`).

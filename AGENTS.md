@@ -70,6 +70,7 @@ The reference semantics are HF transformers' modeling files: transformers 5.27 a
 - `qwen3_5_moe`
 - `gemma3_text` and Gemma 4
 - OLMo 3, Olmo Hybrid and Olmicro
+- `sprout` (`stdlogits/sprout-1.1`), whose reference is `sprout.hf` in the `sprout-lm` package
 - `gpt_neox` (Pythia)
 - `gpt2`
 
@@ -106,7 +107,7 @@ Beside the units, every block exposes its residual (pre, mid, post), its norms' 
 
 ## Layout
 
-- `DESIGN.md`: engine architecture, WGSL/buffer design, hook API & versioned wire format v1 contract (§2.5.1), full site vocabulary across all 11 model families, Phase C browser delivery + interpretability ops, and roadmap.
+- `DESIGN.md`: engine architecture, WGSL/buffer design, hook API & versioned wire format v1 contract (§2.5.1), full site vocabulary across all 12 model families, Phase C browser delivery + interpretability ops, and roadmap.
 - `BENCHMARKS.md`: baseline Browser WebGPU vs Native Metal measurements (load, memory, prefill, decode, prepared hooks, lens reads) and per-op GPU timing map on real HF checkpoints.
 - `crates/melatonin-core/`: pure Rust + `wgpu` engine (native Metal/Vulkan and `wasm32-unknown-unknown`):
   - `device.rs`, `tensor.rs` (`DType`, `WeightDtype`: `F32`, packed `F16`, and MLC `Q4F32` `Matrix`, `BufferPool`, `StagingPool`/`StagingArena`), `kernel.rs`, `weights.rs` (`SafetensorsDir`, `InMemorySafetensors`, `PreloadedWeightSource`), `mlc.rs` (MLC `q4f32_1` config normalizer, shard decoder, fused Q4 row splitter, native mmap `MlcDir`), `cache.rs` (`Session`, `StateBank`, `Session::truncate`), `hooks.rs` (`HookProgram`, `PreparedHookProgram`, `CustomWorkgroups`, `LogitsMode`, `HostForwardOutput`), `wire.rs` (versioned `HookProgram` wire format v1), `site.rs`, `error.rs`

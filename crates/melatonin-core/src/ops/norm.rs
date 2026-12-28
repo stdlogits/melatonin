@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use bytemuck::{Pod, Zeroable};
 
 use crate::device::UniformArena;
@@ -23,6 +25,37 @@ pub enum RmsNormMode {
     Weightless = 2,
 }
 
+/// What a DeltaNet layer's gate goes through before it multiplies the normed output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GateAct {
+    #[default]
+    Silu,
+    Sigmoid,
+}
+
+/// Label and source of the kernel for `RMSNorm(x, weight) * act(gate)`.
+pub(crate) fn rms_norm_gated_kernel(act: GateAct, sg32: bool) -> (&'static str, &'static str) {
+    static SIGMOID: OnceLock<String> = OnceLock::new();
+    static SIGMOID_SG32: OnceLock<String> = OnceLock::new();
+    match (act, sg32) {
+        (GateAct::Silu, true) => ("rms-norm-gated-sg32", rms_norm_gated_vec4_sg32_wgsl()),
+        (GateAct::Silu, false) => ("rms-norm-gated", RMS_NORM_GATED_WGSL),
+        (GateAct::Sigmoid, true) => (
+            "rms-norm-sigmoid-gated-sg32",
+            SIGMOID_SG32.get_or_init(|| {
+                rms_norm_gated_vec4_sg32_wgsl()
+                    .replace("let silu_g = gv /", "let silu_g = vec4<f32>(1.0) /")
+            }),
+        ),
+        (GateAct::Sigmoid, false) => (
+            "rms-norm-sigmoid-gated",
+            SIGMOID.get_or_init(|| {
+                RMS_NORM_GATED_WGSL.replace("let silu_g = g /", "let silu_g = 1.0 /")
+            }),
+        ),
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RmsNormUniforms {
@@ -31,13 +64,14 @@ struct RmsNormUniforms {
     eps: f32,
     mode: u32,
     grid_x: u32,
-    _pad0: u32,
+    w_rows: u32,
     _pad1: u32,
     _pad2: u32,
 }
 
 impl Ops {
-    /// Exact `f32` RMSNorm over the last dimension of `x`.
+    /// Exact `f32` RMSNorm over the last dimension of `x`. A weight of `n * dim` values is `n`
+    /// weights the rows take in turn, as with one per head of `[B, T, n_heads, head_dim]`.
     pub fn rms_norm(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -55,11 +89,14 @@ impl Ops {
         }
         let dim = *shape.last().unwrap();
         let num_rows: usize = shape[..shape.len() - 1].iter().product();
+        let w_rows = weight.map_or(0, |w| w.numel() / dim);
         if let Some(w) = weight
-            && w.numel() != dim
+            && (w_rows == 0
+                || w.numel() != w_rows * dim
+                || (w_rows > 1 && shape.iter().nth_back(1) != Some(&w_rows)))
         {
             return Err(MelatoninError::ShapeMismatch(format!(
-                "rms_norm weight len {} != dim {dim}",
+                "rms_norm weight len {} does not fit rows of {dim} in {shape:?}",
                 w.numel()
             )));
         }
@@ -95,7 +132,7 @@ impl Ops {
             eps,
             mode: mode as u32,
             grid_x,
-            _pad0: 0,
+            w_rows: w_rows as u32,
             _pad1: 0,
             _pad2: 0,
         };
@@ -235,7 +272,7 @@ impl Ops {
         Ok(out)
     }
 
-    /// Gated RMSNorm: `RMSNorm(x, weight, eps) * silu(gate)` over last dimension.
+    /// Gated RMSNorm: `RMSNorm(x, weight, eps) * act(gate)` over last dimension.
     #[allow(clippy::too_many_arguments)]
     pub fn rms_norm_gated(
         &self,
@@ -243,6 +280,7 @@ impl Ops {
         uniforms: &mut UniformArena,
         x: &Tensor,
         gate: &Tensor,
+        act: GateAct,
         weight: &Tensor,
         eps: f32,
     ) -> Result<Tensor> {
@@ -283,11 +321,7 @@ impl Ops {
             bgl_storage(3, true),
             bgl_storage(4, false),
         ];
-        let (g_label, g_wgsl) = if use_sg32 {
-            ("rms-norm-gated-sg32", rms_norm_gated_vec4_sg32_wgsl())
-        } else {
-            ("rms-norm-gated", RMS_NORM_GATED_WGSL)
-        };
+        let (g_label, g_wgsl) = rms_norm_gated_kernel(act, use_sg32);
         let cached = self
             .kernels
             .get_or_compile_with_layout(g_label, g_wgsl, "main", &entries);
@@ -479,7 +513,7 @@ impl Ops {
             eps,
             mode: mode as u32,
             grid_x,
-            _pad0: 0,
+            w_rows: 0,
             _pad1: 0,
             _pad2: 0,
         });

@@ -1913,6 +1913,10 @@ impl PyModel {
         dict.set_item("k", vec_to_numpy(py, &[n, w.key_dim, w.d_model], w.k)?)?;
         dict.set_item("v", vec_to_numpy(py, &[n, w.head_dim, w.d_model], w.v)?)?;
         dict.set_item("o", vec_to_numpy(py, &[n, w.head_dim, w.d_model], w.o)?)?;
+        if !w.qk_map.is_empty() {
+            let maps = vec_to_numpy(py, &[n, w.key_dim, w.key_dim], w.qk_map)?;
+            dict.set_item("qk_map", maps)?;
+        }
         Ok(dict)
     }
 

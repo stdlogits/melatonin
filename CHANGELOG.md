@@ -6,12 +6,17 @@ All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin
 
 ### Added
 - `lensReadLayers` and `sLensFootprint` take `rowTokenIds`, each row's own tokens (1 to 9), and return their probability or footprint and their rank, the number of tokens scoring strictly higher, computed on the GPU from the scores the top k ranks.
+- **Sprout** (`stdlogits/sprout-1.1`, `model_type: "sprout"`): bilinear attention and bilinear Gated DeltaNet, and a residual that is routed. It runs hooked and on the fast path, prefill and decode, in f32, f16 and 4 bits. New sites: `route_pre`, `route_mid`, `route_final`, `resid_final`, `cell_mid` and `attn.q_map` (`DESIGN.md` §3.2, §3.3).
+- `head_weights` returns each head's bilinear map as `qk_map` (`qkMap` in JS) where the model has one.
+- Olmicro on the fast path: its embedding norm, the norms behind its sublayers, its gated attention and a DeltaNet layer whose value heads are wider than its key heads.
+- Olmicro and Sprout load from 4-bit MLC shards. A matrix the shards keep in f16 or f32 stays in f16 on the GPU.
 - `neuron_read_dots` / `model.neuronReadDots`: `vectors [m, d]` dotted with the gate and up rows of selected MLP neurons on the GPU, each row optionally taken as the norm before the MLP reads it (gain, centring) and at unit length. drowse.ai's search for the neurons that fire on a word read both weights of every layer back to do this.
 
 ### Changed
 - The packed f16 GEMV and GEMM and the DeltaNet kernels are faster.
 
 ### Fixed
+- An S-lens footprint of a model that norms its embeddings (Olmicro) reads each token's row through that norm, as the model does.
 - In the browser, dropping a session or a prepared hook program destroys its GPU buffers.
 - Natively, flushing evicted pool buffers no longer destroys one another thread is still encoding with, which dropped that submit and left zeros.
 - `generate_greedy` destroys its session and hook buffers.

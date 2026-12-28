@@ -921,6 +921,59 @@ impl Matrix {
         Self::from_f16_packed(ctx, label, rows, cols, &packed)
     }
 
+    /// `parts` one under the other, copied on the GPU: `None` where their formats or widths differ,
+    /// or where the whole does not fit one binding.
+    pub fn stacked(ctx: &GpuContext, label: &str, parts: &[&Self]) -> Option<Self> {
+        let (dtype, cols) = parts.first().map(|p| (p.dtype, p.cols))?;
+        if parts
+            .iter()
+            .any(|p| p.dtype != dtype || p.cols != cols || p.chunks.len() != 1)
+        {
+            return None;
+        }
+        let rows = parts.iter().map(|p| p.rows).sum::<usize>();
+        let row_bytes = match dtype {
+            WeightDtype::F32 => cols * 4,
+            WeightDtype::F16 => cols.div_ceil(2) * 4,
+            WeightDtype::Q4F32 => cols / 8 * 4,
+        };
+        if (rows * row_bytes) as u64 > ctx.limits.max_storage_buffer_binding_size {
+            return None;
+        }
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        let mut join = |label: &str, row_bytes: usize, of: fn(&MatrixChunk) -> &wgpu::Buffer| {
+            let whole = ctx.create_storage_buffer(label, (rows * row_bytes) as u64);
+            let mut at = 0;
+            for part in parts {
+                let bytes = (part.rows * row_bytes) as u64;
+                encoder.copy_buffer_to_buffer(of(&part.chunks[0]), 0, &whole, at, bytes);
+                at += bytes;
+            }
+            Arc::new(OwnedBuffer::new(whole))
+        };
+        let buffer = join(label, row_bytes, |c| &c.buffer);
+        let scales = (dtype == WeightDtype::Q4F32).then(|| {
+            join(&format!("{label}.scale"), cols / 32 * 4, |c| {
+                c.scales.as_ref().expect("Q4F32 chunk scales")
+            })
+        });
+        ctx.queue.submit([encoder.finish()]);
+        Some(Self {
+            rows,
+            cols,
+            dtype,
+            chunks: vec![MatrixChunk {
+                buffer,
+                scales,
+                row_start: 0,
+                rows,
+                cols,
+            }],
+        })
+    }
+
     /// Total GPU weight bytes stored across all chunks.
     pub fn byte_size(&self) -> u64 {
         match self.dtype {

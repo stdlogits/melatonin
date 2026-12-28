@@ -119,6 +119,8 @@ pub fn load_gpt_neox(
             },
             q_norm: None,
             k_norm: None,
+            qk_silu: false,
+            q_map: None,
             v_norm: None,
             rope: Some(RopeConfig {
                 inv_freq: inv_freq.clone(),
@@ -176,7 +178,7 @@ pub fn load_gpt_neox(
         vocab_size: cfg.vocab_size,
         max_position_embeddings: cfg.max_position_embeddings.max(2048),
     };
-    let sites = build_decoder_sites(&info, false, &blocks);
+    let sites = build_decoder_sites(&info, false, &blocks, None);
 
     Ok(DecoderModel {
         ops,
@@ -190,6 +192,7 @@ pub fn load_gpt_neox(
         blocks,
         norm_final,
         lm_head,
+        routing: None,
         final_logit_softcapping: None,
         fast_path: std::sync::atomic::AtomicBool::new(false),
         unique_id: crate::model::next_model_id(),
@@ -271,6 +274,8 @@ pub fn load_gpt2(
             },
             q_norm: None,
             k_norm: None,
+            qk_silu: false,
+            q_map: None,
             v_norm: None,
             rope: None,
             attn_gate: None,
@@ -320,7 +325,7 @@ pub fn load_gpt2(
         vocab_size: cfg.vocab_size,
         max_position_embeddings: cfg.n_positions.max(1024),
     };
-    let sites = build_decoder_sites(&info, false, &blocks);
+    let sites = build_decoder_sites(&info, false, &blocks, None);
 
     Ok(DecoderModel {
         ops,
@@ -334,6 +339,7 @@ pub fn load_gpt2(
         blocks,
         norm_final,
         lm_head,
+        routing: None,
         final_logit_softcapping: None,
         fast_path: std::sync::atomic::AtomicBool::new(false),
         unique_id: crate::model::next_model_id(),

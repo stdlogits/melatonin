@@ -23,6 +23,11 @@ pub trait WeightSource {
         WeightDtype::F32
     }
 
+    /// GPU storage precision of one 2D weight matrix: F16 for one that a 4-bit checkpoint keeps whole.
+    fn weight_dtype_of(&self, _name: &str) -> WeightDtype {
+        self.preferred_weight_dtype()
+    }
+
     /// Decode a 2D weight tensor `[rows, cols]` directly into packed f16 pairs `[rows * ceil(cols / 2)]`.
     fn load_f16_packed(&self, name: &str) -> Result<(Vec<usize>, Vec<u32>)> {
         let (shape, data) = self.load_f32(name)?;
@@ -267,6 +272,13 @@ impl WeightSource for PreloadedWeightSource {
 
     fn preferred_weight_dtype(&self) -> WeightDtype {
         self.weight_dtype
+    }
+
+    fn weight_dtype_of(&self, name: &str) -> WeightDtype {
+        match self.weight_dtype {
+            WeightDtype::Q4F32 if self.cpu_f32.contains_key(name) => WeightDtype::F16,
+            dtype => dtype,
+        }
     }
 
     fn load_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {

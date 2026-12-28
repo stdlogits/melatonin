@@ -12,14 +12,14 @@ use crate::device::{GpuContext, UniformArena};
 use crate::error::{MelatoninError, Result};
 use crate::kernel::{bgl_storage, bgl_uniform_dynamic};
 use crate::ops::shaders_c::{
-    BIAS_SHIFT_WGSL, FOOTPRINT_AFFINE_WGSL, FOOTPRINT_MASK_WGSL, HEAD_WRITE_GRAMS_WGSL,
-    LENS_AGG_BLOCK_TOPK_WGSL, LENS_AGG_GATHER_PROBS_WGSL, LENS_MATVEC_ROW_WGSL,
-    LENS_MERGE_TOPK_WGSL, LENS_ROW_LSE_WGSL, LOGITS_RADIX_HIST_WGSL, LOGITS_SPARSE_ADJUST_WGSL,
-    LOGITS_THRESHOLD_GATHER_WGSL, LOGITS_TIE_BLOCK_COUNT_WGSL, MATRIX_COL_DOTS_WGSL,
-    MATRIX_GATHER_COLS_Q4F32_WGSL, MATRIX_GATHER_COLS_WGSL, MATRIX_GATHER_ROWS_Q4F32_WGSL,
-    MATRIX_GATHER_ROWS_WGSL, MATRIX_ROW_DOTS_WGSL, PREPARE_HEAD_WRITES_WGSL, ROW_ID_GATHER_WGSL,
-    ROW_ID_RANK_WGSL, SAE_ACT_WGSL, TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL,
-    VOCAB_GATHER_COLS_WGSL,
+    BIAS_SHIFT_WGSL, EMBED_ROW_SCALE_WGSL, FOOTPRINT_AFFINE_WGSL, FOOTPRINT_MASK_WGSL,
+    HEAD_WRITE_GRAMS_WGSL, LENS_AGG_BLOCK_TOPK_WGSL, LENS_AGG_GATHER_PROBS_WGSL,
+    LENS_MATVEC_ROW_WGSL, LENS_MERGE_TOPK_WGSL, LENS_ROW_LSE_WGSL, LOGITS_RADIX_HIST_WGSL,
+    LOGITS_SPARSE_ADJUST_WGSL, LOGITS_THRESHOLD_GATHER_WGSL, LOGITS_TIE_BLOCK_COUNT_WGSL,
+    MATRIX_COL_DOTS_WGSL, MATRIX_GATHER_COLS_Q4F32_WGSL, MATRIX_GATHER_COLS_WGSL,
+    MATRIX_GATHER_ROWS_Q4F32_WGSL, MATRIX_GATHER_ROWS_WGSL, MATRIX_ROW_DOTS_WGSL,
+    PREPARE_HEAD_WRITES_WGSL, ROW_ID_GATHER_WGSL, ROW_ID_RANK_WGSL, SAE_ACT_WGSL,
+    TOP_UNITS_POLE_WGSL, VOCAB_BLOCK_STATS_TOPK_WGSL, VOCAB_GATHER_COLS_WGSL,
 };
 use crate::ops::shaders_fast::{
     lens_agg_block_topk_sg32_wgsl, lens_matvec_row_sg32_wgsl, vocab_block_stats_topk_sg32_wgsl,
@@ -126,9 +126,22 @@ struct FootprintAffineUniforms {
     col_offset: u32,
     has_mask: u32,
     scale_e: f32,
+    has_row_scale: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EmbedRowScaleUniforms {
+    rows: u32,
+    cols: u32,
+    dtype: u32,
+    grid_x: u32,
+    scale: f32,
+    eps: f32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[repr(C)]
@@ -1507,6 +1520,73 @@ impl Ops {
         self.dispatch_1(encoder, uniforms, label, &cached, bg, offset, wx, wy);
     }
 
+    /// `[rows]` of one embedding shard: what RMSNorm (its gain aside) and `embed_scale` multiply
+    /// each row by.
+    fn encode_embed_row_scale(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformArena,
+        shard: &Matrix,
+        embed_scale: f32,
+        eps: f32,
+    ) -> Result<Tensor> {
+        let weight = DotWeight::of_matrix(shard);
+        let dtype = weight.kernel_dtype()?;
+        let out = self.alloc_tensor("ers-out", vec![shard.rows], DType::F32);
+        let entries = [
+            bgl_uniform_dynamic(0),
+            bgl_storage(1, true),
+            bgl_storage(2, true),
+            bgl_storage(3, false),
+        ];
+        let label = "embed-row-scale";
+        let cached =
+            self.kernels
+                .get_or_compile_with_layout(label, EMBED_ROW_SCALE_WGSL, "main", &entries);
+        for &(buffer, scales, _, rows) in &weight.shards {
+            let (wx, wy, grid_x) = dispatch_rows(rows);
+            let (uc, uo) = uniforms.push(&EmbedRowScaleUniforms {
+                rows: rows as u32,
+                cols: shard.cols as u32,
+                dtype,
+                grid_x,
+                scale: embed_scale,
+                eps,
+                _pad0: 0,
+                _pad1: 0,
+            });
+            let bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &cached.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniforms.binding(uc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: scales
+                                .unwrap_or(&self.ctx.dummy_storage)
+                                .as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: out.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
+            self.dispatch_1(encoder, uniforms, label, &cached, bg, uo, wx, wy);
+        }
+        Ok(out)
+    }
+
     fn encode_row_gather(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2458,7 +2538,9 @@ impl Ops {
     /// with masked token IDs set to `-inf` and top-k reduced on GPU per vocab shard.
     ///
     /// `mask_ids` becomes one bit per vocabulary id (ids past the vocabulary are ignored), so the
-    /// mask costs each score one bit test however many ids it drops.
+    /// mask costs each score one bit test however many ids it drops. `embed_norm_eps` is the
+    /// epsilon of an RMSNorm the scaled embeddings go through (its gain is the caller's, in
+    /// `u_vectors`).
     #[allow(clippy::too_many_arguments)]
     pub async fn s_lens_footprint_async(
         &self,
@@ -2467,6 +2549,7 @@ impl Ops {
         inv_denom: &[f32],
         embed_tokens: &Matrix,
         embed_scale: f32,
+        embed_norm_eps: Option<f32>,
         mask_ids: &[u32],
         top_k: usize,
         probe_token_ids: &[u32],
@@ -2531,6 +2614,7 @@ impl Ops {
             bgl_storage(2, true),
             bgl_storage(3, true),
             bgl_storage(4, true),
+            bgl_storage(5, true),
         ];
         let aff_cached = self.kernels.get_or_compile_with_layout(
             "footprint-affine",
@@ -2559,8 +2643,19 @@ impl Ops {
                 }],
             };
             let shard_scores = self.linear(&mut enc, &mut uniforms, u_vectors, &shard_mat, None)?;
+            let row_scale = embed_norm_eps
+                .map(|eps| {
+                    self.encode_embed_row_scale(
+                        &mut enc,
+                        &mut uniforms,
+                        &shard_mat,
+                        embed_scale,
+                        eps,
+                    )
+                })
+                .transpose()?;
 
-            // Apply (scale_e * dot - u_dot_mean) * inv_denom and mask excluded IDs in-place
+            // Apply (scale * dot - u_dot_mean) * inv_denom and mask excluded IDs in-place
             {
                 let u = FootprintAffineUniforms {
                     n_rows: n_rows as u32,
@@ -2568,9 +2663,9 @@ impl Ops {
                     col_offset: chunk.row_start as u32,
                     has_mask: u32::from(has_mask && row_ids.is_none()),
                     scale_e: embed_scale,
+                    has_row_scale: u32::from(row_scale.is_some()),
                     _pad0: 0,
                     _pad1: 0,
-                    _pad2: 0,
                 };
                 let (uc, uo) = uniforms.push(&u);
                 let bg = self
@@ -2599,6 +2694,13 @@ impl Ops {
                             wgpu::BindGroupEntry {
                                 binding: 4,
                                 resource: mask_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: row_scale
+                                    .as_ref()
+                                    .map_or(&self.ctx.dummy_storage, |t| t.buffer())
+                                    .as_entire_binding(),
                             },
                         ],
                     });

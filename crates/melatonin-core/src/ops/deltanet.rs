@@ -1249,13 +1249,14 @@ impl Ops {
     }
 
     /// Gated Delta Rule with fused in-register L2 normalization of `q` (scaled by `1/sqrt(128)`)
-    /// and `k` (requires `d_k == 128` + SG32, no `query_read` hook).
+    /// and `k` (requires `d_k == 128` + SG32, no `query_read` hook). `q_ready` leaves `q` as it is.
     #[allow(clippy::too_many_arguments)]
     pub fn deltanet_rule_dk128_fused_l2(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformArena,
         q_raw: &Tensor,
+        q_ready: bool,
         k_raw: &Tensor,
         v: &Tensor,
         beta: &Tensor,
@@ -1293,7 +1294,7 @@ impl Ops {
             d_k: d_k as u32,
             d_v: d_v as u32,
             grid_x,
-            _pad1: (nvb as u32) | 65536u32,
+            _pad1: (nvb as u32) | if q_ready { 131072 } else { 65536 },
         });
         let bg = self
             .ctx
