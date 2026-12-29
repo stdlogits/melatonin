@@ -15,6 +15,7 @@ All notable changes to `melatonin` (`melatonin-core`, `melatonin-py`, `melatonin
   - `tests/test_lens_bundle_parity.py` compares against `rslens`, and passes with 1.1.0 and 1.1.1. With the same Grams the largest relative Frobenius differences are 1.5e-11 (`r_write`), 4.3e-7 (`r_read`), 4e-12 (`s_read`) and 3.9e-6 (`s_write`, from `rslens`' f32 product).
 
 ### Changed
+- In the browser, `MelatoninModel.load` uploads a matrix larger than 8 MiB in blocks of rows (`Matrix::unwritten`, `Matrix::write_rows`). wasm32 memory never shrinks, and a model's embedding used to pass through it whole: with Gemma 3 270M the page's process took 1,625 MB while loading and kept 1,240 MB; it takes 416 MB and keeps 359 MB. The weights and the logits are the same bit for bit.
 - The packed f16 GEMV and GEMM and the DeltaNet kernels are faster.
 
 ### Fixed

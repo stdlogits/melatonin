@@ -82,6 +82,10 @@ export class WasmGpuContext {
     run_custom_wgsl(source: string, data: Float32Array | number[], shape: Uint32Array | number[], entry_point?: string | null, params?: Float32Array | null, uniforms?: Uint32Array | null, state?: Float32Array | null, positions_json?: string | null, workgroups_json?: string | null, pos_offset?: number | null, phase?: string | null, step?: number | null, cold?: boolean | null): Promise<any>;
     runtime_subgroup_size(): number;
     /**
+     * Resolves once the GPU has done all it was given so far.
+     */
+    settled(): Promise<void>;
+    /**
      * The pending out-of-memory message, cleared so it is reported once.
      */
     take_last_oom_error(): string | undefined;
@@ -329,6 +333,10 @@ export class WasmWeightBuilder {
      */
     add_mlc_q4_pair(mlc_base: string, total_rows: number, cols: number, q_weight_raw: Uint8Array | number[], q_scale_raw: Uint8Array | number[], scale_dtype: string, scale_format: string): void;
     /**
+     * Upload the rows of an MLC Q4 pair from `row_start` on. Its blocks come in order.
+     */
+    add_mlc_q4_rows(mlc_base: string, total_rows: number, cols: number, row_start: number, q_weight_raw: Uint8Array | number[], q_scale_raw: Uint8Array | number[], scale_dtype: string, scale_format: string): void;
+    /**
      * Upload a direct (non-quantized) MLC tensor (norms, `conv1d_weight`, `A_log`, `dt_bias`)
      * directly onto WebGPU, handling both `"raw"` and `"f32-to-bf16"` encodings.
      */
@@ -341,6 +349,11 @@ export class WasmWeightBuilder {
      */
     add_tensor_bytes(name: string, dtype: string, shape: Uint32Array | number[], raw: Uint8Array | number[]): void;
     /**
+     * Decode and upload the rows of a safetensors matrix from `row_start` on. Its blocks come in
+     * order. A block passes through wasm32 memory, which never shrinks; the matrix never does.
+     */
+    add_tensor_rows(name: string, dtype: string, shape: Uint32Array | number[], row_start: number, raw: Uint8Array | number[]): void;
+    /**
      * Finalize the model graph from all uploaded weights.
      */
     build(): WasmModel;
@@ -349,6 +362,16 @@ export class WasmWeightBuilder {
      */
     static from_mlc(ctx: WasmGpuContext, mlc_chat_config_json: string): WasmWeightBuilder;
     constructor(ctx: WasmGpuContext, config_json: string, weight_dtype?: string | null);
+    /**
+     * Whether an MLC Q4 pair may come in blocks of rows ([`Self::add_mlc_q4_rows`]): a fused one,
+     * which becomes several matrices, may not.
+     */
+    takes_mlc_q4_rows(mlc_base: string, total_rows: number, cols: number): boolean;
+    /**
+     * Whether a safetensors tensor may come in blocks of rows ([`Self::add_tensor_rows`]): a 2D
+     * matrix that [`Self::add_tensor_bytes`] would pack to f16 as it is.
+     */
+    takes_rows(name: string, dtype: string, shape: Uint32Array | number[]): boolean;
 }
 
 /**
@@ -408,6 +431,7 @@ export interface InitOutput {
     readonly wasmgpucontext_max_storage_buffer_binding_size: (a: number) => number;
     readonly wasmgpucontext_run_custom_wgsl: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number, u: number) => any;
     readonly wasmgpucontext_runtime_subgroup_size: (a: number) => number;
+    readonly wasmgpucontext_settled: (a: number) => any;
     readonly wasmgpucontext_take_last_oom_error: (a: number) => [number, number];
     readonly wasmgpucontext_top_k_logits: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => any;
     readonly wasmgpucontext_wait_device_lost: (a: number) => any;
@@ -503,18 +527,22 @@ export interface InitOutput {
     readonly wasmvocabgram_finish: (a: number) => [number, number];
     readonly wasmvocabgram_push: (a: number, b: number, c: number) => [number, number];
     readonly wasmweightbuilder_add_mlc_q4_pair: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number];
+    readonly wasmweightbuilder_add_mlc_q4_rows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number];
     readonly wasmweightbuilder_add_mlc_tensor_bytes: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number];
     readonly wasmweightbuilder_add_tensor_bytes: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
+    readonly wasmweightbuilder_add_tensor_rows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number];
     readonly wasmweightbuilder_build: (a: number) => [number, number, number];
     readonly wasmweightbuilder_from_mlc: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmweightbuilder_new: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly wasmweightbuilder_takes_mlc_q4_rows: (a: number, b: number, c: number, d: number, e: number) => number;
+    readonly wasmweightbuilder_takes_rows: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined___js_sys_bd5ec165d6302fe1___Function_fn_wasm_bindgen_642e95931e59e244___JsValue_____wasm_bindgen_642e95931e59e244___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__140: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__141: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__145: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wasm_bindgen_642e95931e59e244___sys__JsNullable_wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_642e95931e59e244___JsError___true__146: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true__139: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_642e95931e59e244___convert__closures_____invoke___wgpu_b86c08488e8c80b2___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true__144: (a: number, b: number, c: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

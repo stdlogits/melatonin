@@ -282,6 +282,11 @@ impl WasmGpuContext {
         self.inner.wait_next_oom_async().await
     }
 
+    /// Resolves once the GPU has done all it was given so far.
+    pub async fn settled(&self) {
+        self.inner.settled_async().await;
+    }
+
     /// Explicitly destroy the underlying WebGPU device (triggers `wait_device_lost`).
     pub fn destroy(&self) {
         self.inner.destroy();
@@ -412,6 +417,43 @@ impl WasmGpuContext {
     }
 }
 
+/// A static causal mask, which no model reads from its checkpoint.
+fn is_unused_mask(name: &str, shape: &[usize]) -> bool {
+    name.ends_with(".attention.masked_bias")
+        || name.ends_with(".attn.masked_bias")
+        || (shape.len() >= 2 && (name.ends_with(".attention.bias") || name.ends_with(".attn.bias")))
+}
+
+/// GPT-2 keeps these `[in, out]`: they are turned over as they are taken in.
+fn is_gpt2_conv1d(name: &str) -> bool {
+    [".c_attn.weight", ".c_proj.weight", ".c_fc.weight"]
+        .iter()
+        .any(|end| name.ends_with(end))
+}
+
+/// A learned positional embedding, which stays `f32`.
+fn is_position_table(name: &str, shape: &[usize]) -> bool {
+    shape.len() == 2 && (name == "wpe.weight" || name.ends_with(".wpe.weight"))
+}
+
+/// A small 2D weight that is kept on the CPU as `f32`.
+fn is_small_f32_matrix(name: &str, shape: &[usize]) -> bool {
+    shape.len() == 2
+        && (name.ends_with(".conv1d.weight")
+            || name.ends_with(".q_conv1d.weight")
+            || name.ends_with(".k_conv1d.weight")
+            || name.ends_with(".v_conv1d.weight")
+            || (shape[0] < 32 && name.ends_with(".q_norm.weight"))
+            || name.contains(".experts."))
+}
+
+/// A 2D tensor that does not become a weight matrix.
+fn is_kept_apart(name: &str, shape: &[usize]) -> bool {
+    is_unused_mask(name, shape)
+        || is_position_table(name, shape)
+        || is_small_f32_matrix(name, shape)
+}
+
 /// Incremental streaming weight builder: uploads tensors one-by-one straight to WebGPU buffers
 /// so large checkpoints never hold full safetensors shards in wasm32 linear memory.
 #[wasm_bindgen]
@@ -421,6 +463,53 @@ pub struct WasmWeightBuilder {
     weight_dtype: WeightDtype,
     is_gpt2: bool,
     mlc_meta: Option<MlcModelMeta>,
+    /// The matrix that is arriving in blocks of rows, its name, and the row it goes on from.
+    arriving: Option<(String, Matrix, usize)>,
+}
+
+impl WasmWeightBuilder {
+    /// Write one block of a matrix' rows. The blocks of one matrix come in order, with nothing
+    /// between them; the first makes the matrix and the last hands it to the model.
+    fn arrive(
+        &mut self,
+        name: String,
+        (rows, cols, dtype): (usize, usize, WeightDtype),
+        row_start: usize,
+        weights: &[u8],
+        scales: &[f32],
+    ) -> Result<(), JsValue> {
+        if row_start == 0 {
+            let matrix = Matrix::unwritten(&self.ctx, &name, rows, cols, dtype).map_err(js_err)?;
+            self.arriving = Some((name.clone(), matrix, 0));
+        }
+        let (own, matrix, next) = self
+            .arriving
+            .as_mut()
+            .filter(|(own, _, next)| *own == name && *next == row_start)
+            .ok_or_else(|| {
+                js_err(format!(
+                    "rows of '{name}' from {row_start} on came out of order"
+                ))
+            })?;
+        matrix
+            .write_rows(&self.ctx, row_start, weights, scales)
+            .map_err(js_err)?;
+        let row_bytes = match dtype {
+            WeightDtype::F32 => cols * 4,
+            WeightDtype::F16 => cols.div_ceil(2) * 4,
+            WeightDtype::Q4F32 => cols / 8 * 4,
+        };
+        *next += weights.len() / row_bytes;
+        if *next == rows {
+            let (own, matrix) = (std::mem::take(own), matrix.clone());
+            self.arriving = None;
+            self.source
+                .as_mut()
+                .ok_or_else(|| js_err("WasmWeightBuilder already consumed"))?
+                .insert_matrix(own, matrix);
+        }
+        Ok(())
+    }
 }
 
 #[wasm_bindgen]
@@ -447,6 +536,7 @@ impl WasmWeightBuilder {
             weight_dtype: dtype,
             is_gpt2,
             mlc_meta: None,
+            arriving: None,
         })
     }
 
@@ -463,6 +553,7 @@ impl WasmWeightBuilder {
             weight_dtype: WeightDtype::Q4F32,
             is_gpt2: false,
             mlc_meta: Some(meta),
+            arriving: None,
         })
     }
 
@@ -535,6 +626,81 @@ impl WasmWeightBuilder {
         Ok(())
     }
 
+    /// Whether an MLC Q4 pair may come in blocks of rows ([`Self::add_mlc_q4_rows`]): a fused one,
+    /// which becomes several matrices, may not.
+    pub fn takes_mlc_q4_rows(&self, mlc_base: &str, total_rows: usize, cols: usize) -> bool {
+        self.mlc_meta
+            .as_ref()
+            .and_then(|meta| meta.resolve_q4_splits(mlc_base, total_rows, cols).ok())
+            .is_some_and(|splits| {
+                splits.len() == 1 && splits[0].1 == 0 && splits[0].2 == total_rows
+            })
+    }
+
+    /// Upload the rows of an MLC Q4 pair from `row_start` on. Its blocks come in order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_mlc_q4_rows(
+        &mut self,
+        mlc_base: &str,
+        total_rows: usize,
+        cols: usize,
+        row_start: usize,
+        q_weight_raw: &[u8],
+        q_scale_raw: &[u8],
+        scale_dtype: &str,
+        scale_format: &str,
+    ) -> Result<(), JsValue> {
+        let meta = self
+            .mlc_meta
+            .as_ref()
+            .ok_or_else(|| js_err("add_mlc_q4_rows requires WasmWeightBuilder.from_mlc"))?;
+        let name = meta
+            .resolve_q4_splits(mlc_base, total_rows, cols)
+            .map_err(js_err)?
+            .swap_remove(0)
+            .0;
+        let scales = decode_mlc_f32_bytes(mlc_base, scale_dtype, scale_format, q_scale_raw)
+            .map_err(js_err)?;
+        let shape = (total_rows, cols, WeightDtype::Q4F32);
+        self.arrive(name, shape, row_start, q_weight_raw, &scales)
+    }
+
+    /// Whether a safetensors tensor may come in blocks of rows ([`Self::add_tensor_rows`]): a 2D
+    /// matrix that [`Self::add_tensor_bytes`] would pack to f16 as it is.
+    pub fn takes_rows(&self, name: &str, dtype: &str, shape: &[usize]) -> bool {
+        self.weight_dtype == WeightDtype::F16
+            && matches!(dtype, "F32" | "F16" | "BF16")
+            && shape.len() == 2
+            && !(self.is_gpt2 && is_gpt2_conv1d(name))
+            && !is_kept_apart(name, shape)
+    }
+
+    /// Decode and upload the rows of a safetensors matrix from `row_start` on. Its blocks come in
+    /// order. A block passes through wasm32 memory, which never shrinks; the matrix never does.
+    pub fn add_tensor_rows(
+        &mut self,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+        row_start: usize,
+        raw: &[u8],
+    ) -> Result<(), JsValue> {
+        if !self.takes_rows(name, dtype, shape) || shape[1] == 0 {
+            return Err(js_err(format!("'{name}' does not come in blocks of rows")));
+        }
+        let (rows, cols) = (shape[0], shape[1]);
+        let count = raw.len() / (cols * if dtype == "F32" { 4 } else { 2 });
+        let packed = decode_raw_f16_packed(name, dtype, count, cols, raw).map_err(js_err)?;
+        let bytes: &[u8] = bytemuck::cast_slice(&packed);
+        self.arrive(
+            name.to_owned(),
+            (rows, cols, WeightDtype::F16),
+            row_start,
+            bytes,
+            &[],
+        )
+    }
+
     /// Decode and upload one safetensors tensor straight into GPU memory (2D matrices -> `Matrix`,
     /// 1D non-scalar vectors & 2D positional embeddings -> `Tensor`, scalars & >=3D tensors ->
     /// compact CPU f32). Non-float buffers (e.g. GPT-NeoX `U8` causal masks) and unused static
@@ -553,29 +719,13 @@ impl WasmWeightBuilder {
 
         // Skip non-float buffers (e.g. Pythia `U8` causal attention masks) and unused static
         // attention mask tensors (`*.attn.bias` / `*.attention.bias` of rank >= 2, `*.masked_bias`).
-        if !matches!(dtype, "F32" | "F16" | "BF16")
-            || name.ends_with(".attention.masked_bias")
-            || name.ends_with(".attn.masked_bias")
-            || (shape.len() >= 2
-                && (name.ends_with(".attention.bias") || name.ends_with(".attn.bias")))
-        {
+        if !matches!(dtype, "F32" | "F16" | "BF16") || is_unused_mask(name, shape) {
             return Ok(());
         }
 
-        let is_gpt2_conv1d = self.is_gpt2
-            && shape.len() == 2
-            && (name.ends_with(".c_attn.weight")
-                || name.ends_with(".c_proj.weight")
-                || name.ends_with(".c_fc.weight"));
-        let is_pos_embed =
-            shape.len() == 2 && (name == "wpe.weight" || name.ends_with(".wpe.weight"));
-        let is_cpu_f32_2d = shape.len() == 2
-            && (name.ends_with(".conv1d.weight")
-                || name.ends_with(".q_conv1d.weight")
-                || name.ends_with(".k_conv1d.weight")
-                || name.ends_with(".v_conv1d.weight")
-                || (shape[0] < 32 && name.ends_with(".q_norm.weight"))
-                || name.contains(".experts."));
+        let is_gpt2_conv1d = self.is_gpt2 && shape.len() == 2 && is_gpt2_conv1d(name);
+        let is_pos_embed = is_position_table(name, shape);
+        let is_cpu_f32_2d = is_small_f32_matrix(name, shape);
 
         if is_pos_embed {
             let data = decode_raw_f32(name, dtype, raw).map_err(js_err)?;

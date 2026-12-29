@@ -516,6 +516,21 @@ fn main(
         })
     }
 
+    /// Wait until the GPU has done all it was given so far, so what the queue kept of the uploads
+    /// is free again.
+    pub async fn settled_async(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.queue.submit([]);
+        self.queue.on_submitted_work_done(move || {
+            let _ = tx.send(());
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let _ = rx.await;
+    }
+
     /// Wait asynchronously for the next uncaptured out-of-memory error (`None` if device is lost).
     pub async fn wait_next_oom_async(&self) -> Option<String> {
         if self.is_device_lost() {

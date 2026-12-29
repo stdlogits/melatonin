@@ -87,9 +87,24 @@ export interface MlcTensorCacheManifest {
  * `WeightSource` (HTTP Range, in-memory, or OPFS Blob) straight into a `WasmWeightBuilder`,
  * fetching one tensor / Q4 pair at a time via `readRange`.
  */
-export declare function streamMlcWeightsToBuilder(source: WeightSource, addDirect: (name: string, dtype: string, format: string, shape: Uint32Array, raw: Uint8Array) => void, addQ4Pair: (baseName: string, totalRows: number, cols: number, qWeightRaw: Uint8Array, qScaleRaw: Uint8Array, scaleDtype: string, scaleFormat: string) => void, onProgress?: (p: LoadProgress) => void, preloadedCacheJson?: string): Promise<void>;
+export declare function streamMlcWeightsToBuilder(source: WeightSource, addDirect: (name: string, dtype: string, format: string, shape: Uint32Array, raw: Uint8Array) => void, addQ4Pair: (baseName: string, totalRows: number, cols: number, qWeightRaw: Uint8Array, qScaleRaw: Uint8Array, scaleDtype: string, scaleFormat: string) => void, onProgress?: (p: LoadProgress) => void, preloadedCacheJson?: string, sink?: Q4RowSink): Promise<void>;
+/** As [`RowSink`], for the two tensors of a 4-bit matrix. */
+export interface Q4RowSink {
+    takes: (baseName: string, rows: number, cols: number) => boolean;
+    add: (baseName: string, rows: number, cols: number, from: number, qWeightRaw: Uint8Array, qScaleRaw: Uint8Array, scaleDtype: string, scaleFormat: string) => void;
+    settled: () => Promise<unknown>;
+}
+/** Where the rows of a large matrix go, block by block, for a builder that takes them so. */
+export interface RowSink {
+    /** Whether this tensor may come in blocks. */
+    takes: (name: string, dtype: string, shape: Uint32Array) => boolean;
+    add: (name: string, dtype: string, shape: Uint32Array, from: number, raw: Uint8Array) => void;
+    /** Resolves once the GPU has taken what it was given. */
+    settled: () => Promise<unknown>;
+}
 /**
  * Stream all text-model tensors from a `WeightSource` into a `WasmWeightBuilder` one tensor
- * at a time so peak wasm linear memory stays bounded by the single largest tensor.
+ * at a time. With `sink` a large matrix comes in blocks of rows, so that neither the page nor
+ * wasm linear memory, which never shrinks, holds one whole; without it both hold the largest.
  */
-export declare function streamWeightsToBuilder(source: WeightSource, addTensor: (name: string, dtype: string, shape: Uint32Array, raw: Uint8Array) => void, onProgress?: (p: LoadProgress) => void): Promise<void>;
+export declare function streamWeightsToBuilder(source: WeightSource, addTensor: (name: string, dtype: string, shape: Uint32Array, raw: Uint8Array) => void, onProgress?: (p: LoadProgress) => void, sink?: RowSink): Promise<void>;

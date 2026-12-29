@@ -1673,6 +1673,8 @@ export class MelatoninModel {
     }
 
     const gpuCtx = ctx._inner!;
+    // (A lost device never finishes what it was given: the next call then says that it is lost.)
+    const settled = () => Promise.race([gpuCtx.settled(), ctx.deviceLost]);
     if (isMlc) {
       const mlcChatConfigJson = await source.readText("mlc-chat-config.json");
       const builder = WasmWeightBuilder.from_mlc(gpuCtx, mlcChatConfigJson);
@@ -1696,6 +1698,11 @@ export class MelatoninModel {
             },
             options.onProgress,
             preloadedCacheJson,
+            {
+              takes: (base, rows, cols) => builder.takes_mlc_q4_rows(base, rows, cols),
+              add: (...block) => builder.add_mlc_q4_rows(...block),
+              settled,
+            },
           );
           const model = builder.build();
           if (options.fastPath) model.set_fast_path(true);
@@ -1717,6 +1724,11 @@ export class MelatoninModel {
             builder.add_tensor_bytes(name, dtype, shape, raw);
           },
           options.onProgress,
+          {
+            takes: (name, dtype, shape) => builder.takes_rows(name, dtype, shape),
+            add: (...block) => builder.add_tensor_rows(...block),
+            settled,
+          },
         );
         const model = builder.build();
         if (options.fastPath) model.set_fast_path(true);

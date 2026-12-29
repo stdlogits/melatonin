@@ -743,6 +743,119 @@ impl Matrix {
         })
     }
 
+    /// A matrix whose rows are still to be written with [`Matrix::write_rows`]: sharded exactly as
+    /// [`Matrix::from_f16_packed`] and [`Matrix::from_q4_f32`] shard theirs.
+    ///
+    /// A large table can then be uploaded in blocks of rows. wasm32 linear memory never shrinks,
+    /// so a table that passes through it whole keeps its size for as long as the page is open.
+    pub fn unwritten(
+        ctx: &GpuContext,
+        label: &str,
+        rows: usize,
+        cols: usize,
+        dtype: WeightDtype,
+    ) -> Result<Self> {
+        ctx.check_not_lost()?;
+        let (row_bytes, align, tag) = match dtype {
+            WeightDtype::F32 => (cols * 4, 16, "chunk"),
+            WeightDtype::F16 => (cols.div_ceil(2) * 4, 16, "f16chunk"),
+            WeightDtype::Q4F32 => (cols / 8 * 4, 32, "q4chunk"),
+        };
+        if cols == 0 || (dtype == WeightDtype::Q4F32 && !cols.is_multiple_of(32)) {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "matrix {label} cannot have {cols} columns"
+            )));
+        }
+        let max_binding = ctx.limits.max_storage_buffer_binding_size as usize;
+        let max_rows_per_chunk = (max_binding / row_bytes).max(1);
+        let chunk_rows = if max_rows_per_chunk >= rows {
+            rows
+        } else {
+            (max_rows_per_chunk / align).max(1) * align
+        };
+        let mut chunks = Vec::new();
+        let mut row_start = 0;
+        while row_start < rows {
+            let count = (rows - row_start).min(chunk_rows);
+            let chunk_label = if count == rows {
+                label.to_owned()
+            } else {
+                format!("{label}#{tag}{}", chunks.len())
+            };
+            let owned = |label: &str, bytes: usize| {
+                Arc::new(OwnedBuffer::new(
+                    ctx.create_storage_buffer(label, bytes as u64),
+                ))
+            };
+            chunks.push(MatrixChunk {
+                buffer: owned(&chunk_label, count * row_bytes),
+                scales: (dtype == WeightDtype::Q4F32)
+                    .then(|| owned(&format!("{chunk_label}.scale"), count * (cols / 32) * 4)),
+                row_start,
+                rows: count,
+                cols,
+            });
+            row_start += count;
+        }
+        Ok(Self {
+            rows,
+            cols,
+            dtype,
+            chunks,
+        })
+    }
+
+    /// Write a block of rows of an [`Matrix::unwritten`] matrix, from `row_start` on. `weights` is
+    /// laid out as the matrix' format is (`f16` pairs packed row by row, or `q4f32` words), and
+    /// `scales` are the block's group scales where the format has them.
+    pub fn write_rows(
+        &self,
+        ctx: &GpuContext,
+        row_start: usize,
+        weights: &[u8],
+        scales: &[f32],
+    ) -> Result<()> {
+        let (row_bytes, groups) = match self.dtype {
+            WeightDtype::F32 => (self.cols * 4, 0),
+            WeightDtype::F16 => (self.cols.div_ceil(2) * 4, 0),
+            WeightDtype::Q4F32 => (self.cols / 8 * 4, self.cols / 32),
+        };
+        let count = weights.len() / row_bytes;
+        if !weights.len().is_multiple_of(row_bytes)
+            || scales.len() != count * groups
+            || row_start + count > self.rows
+        {
+            return Err(MelatoninError::ShapeMismatch(format!(
+                "a block of {} weight bytes and {} scales from row {row_start} does not fit a [{}, {}] matrix",
+                weights.len(),
+                scales.len(),
+                self.rows,
+                self.cols
+            )));
+        }
+        for chunk in &self.chunks {
+            let from = row_start.max(chunk.row_start);
+            let to = (row_start + count).min(chunk.row_start + chunk.rows);
+            if from >= to {
+                continue;
+            }
+            let (own, at) = (from - row_start..to - row_start, from - chunk.row_start);
+            ctx.queue.write_buffer(
+                &chunk.buffer,
+                (at * row_bytes) as u64,
+                &weights[own.start * row_bytes..own.end * row_bytes],
+            );
+            if let Some(buffer) = &chunk.scales {
+                ctx.queue.write_buffer(
+                    buffer,
+                    (at * groups * 4) as u64,
+                    bytemuck::cast_slice(&scales[own.start * groups..own.end * groups]),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Create an MLC `q4f32_1` weight matrix (`[rows, cols]`, `cols % 32 == 0`).
     /// - `q_weight`: `[rows * (cols / 8)]` packed `u32` words (8 unsigned 4-bit nibbles per word).
     /// - `q_scale`: `[rows * (cols / 32)]` `f32` per-group scales (group size 32, zero-point 7).

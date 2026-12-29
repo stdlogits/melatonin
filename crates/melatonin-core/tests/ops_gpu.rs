@@ -3,7 +3,7 @@ use melatonin_core::ops::norm::RmsNormMode;
 use melatonin_core::ops::rope::build_default_inv_freq;
 use melatonin_core::{
     CustomWorkgroups, DType, GpuContext, HookProgram, Matrix, Ops, Phase, PhaseFilter,
-    PositionSpec, ReadRowForm, RunContext, StateBank, Tensor, WriteOp,
+    PositionSpec, ReadRowForm, RunContext, StateBank, Tensor, WeightDtype, WriteOp,
 };
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -269,6 +269,67 @@ fn test_oversized_dispatch_exceeding_65535_workgroups() {
             diff < 1e-4,
             "row {r}: got={} expected={expected} diff={diff}",
             got[r]
+        );
+    }
+}
+
+#[test]
+fn test_matrix_written_in_blocks_of_rows_equals_one_made_whole() {
+    let ctx = GpuContext::new_blocking().expect("gpu init");
+    let ops = Ops::new(ctx.clone());
+    let (n, k) = (101usize, 64usize);
+    let x_data: Vec<f32> = (0..k).map(|i| ((i * 11) % 19) as f32 * 0.1 - 0.9).collect();
+    let x = Tensor::from_f32_slice(&ctx, "x", vec![1, 1, k], &x_data).unwrap();
+    let product = |w: &Matrix| {
+        let mut uniforms = ops.new_uniform_arena();
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let y = ops.linear(&mut enc, &mut uniforms, &x, w, None).unwrap();
+        uniforms.upload();
+        ctx.queue.submit([enc.finish()]);
+        y.to_vec_f32_blocking(&ctx).unwrap()
+    };
+    let words: Vec<u32> = (0..n * k / 2)
+        .map(|i| {
+            let half = |j: usize| u32::from(half::f16::from_f32((j % 15) as f32 * 0.125).to_bits());
+            half(i * 2) | (half(i * 2 + 1) << 16)
+        })
+        .collect();
+    let q4: Vec<u32> = (0..n * k / 8)
+        .map(|i| (i as u32).wrapping_mul(0x9E37_79B1))
+        .collect();
+    let scales: Vec<f32> = (0..n * k / 32)
+        .map(|i| 0.01 + (i % 7) as f32 * 0.003)
+        .collect();
+    let whole = [
+        Matrix::from_f16_packed(&ctx, "f16", n, k, &words).unwrap(),
+        Matrix::from_q4_f32(&ctx, "q4", n, k, &q4, &scales).unwrap(),
+    ];
+    for own in whole {
+        let (raw, groups): (&[u8], usize) = match own.dtype {
+            WeightDtype::F16 => (bytemuck::cast_slice(&words), 0),
+            _ => (bytemuck::cast_slice(&q4), k / 32),
+        };
+        let row = raw.len() / n;
+        let blocks = Matrix::unwritten(&ctx, "blocks", n, k, own.dtype).unwrap();
+        assert_eq!(blocks.byte_size(), own.byte_size());
+        for from in (0..n).step_by(13) {
+            let to = (from + 13).min(n);
+            blocks
+                .write_rows(
+                    &ctx,
+                    from,
+                    &raw[from * row..to * row],
+                    &scales[from * groups..to * groups],
+                )
+                .unwrap();
+        }
+        assert_eq!(product(&blocks), product(&own));
+        assert!(
+            blocks
+                .write_rows(&ctx, n - 1, &raw[..2 * row], &scales[..2 * groups])
+                .is_err()
         );
     }
 }

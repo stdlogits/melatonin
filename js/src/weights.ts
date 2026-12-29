@@ -257,6 +257,7 @@ export async function streamMlcWeightsToBuilder(
   ) => void,
   onProgress?: (p: LoadProgress) => void,
   preloadedCacheJson?: string,
+  sink?: Q4RowSink,
 ): Promise<void> {
   const rawJson = preloadedCacheJson ?? (await source.readText("tensor-cache.json"));
   const manifest = JSON.parse(rawJson) as MlcTensorCacheManifest;
@@ -300,10 +301,10 @@ export async function streamMlcWeightsToBuilder(
     );
   }
 
-  const jobs: Array<
-    | { kind: "direct"; rec: IndexedRec }
-    | { kind: "q4"; baseName: string; wRec: IndexedRec; sRec: IndexedRec }
-  > = [];
+  type Q4Job = { kind: "q4"; baseName: string; wRec: IndexedRec; sRec: IndexedRec };
+  type RowsJob = Omit<Q4Job, "kind"> & { kind: "rows"; from: number; to: number };
+  const jobs: Array<{ kind: "direct"; rec: IndexedRec } | Q4Job | RowsJob> = [];
+  let totalTensors = 0;
 
   for (const name of orderedNames) {
     if (name.endsWith(".q_scale")) continue;
@@ -314,8 +315,17 @@ export async function streamMlcWeightsToBuilder(
       if (!sRec) {
         throw new Error(`MLC q4 tensor '${name}' missing matching '${baseName}.q_scale'`);
       }
-      jobs.push({ kind: "q4", baseName, wRec: rec, sRec });
+      const [rows, words] = rec.shape;
+      const even = rec.shape.length === 2 && rec.nbytes === rows * words * 4 && sRec.nbytes % rows === 0;
+      const blocks = even && sink?.takes(baseName, rows, words * 8) ? rowBlocks(rows, words * 4) : null;
+      totalTensors++;
+      if (blocks) {
+        for (const block of blocks) jobs.push({ kind: "rows", baseName, wRec: rec, sRec, ...block });
+      } else {
+        jobs.push({ kind: "q4", baseName, wRec: rec, sRec });
+      }
     } else {
+      totalTensors++;
       jobs.push({ kind: "direct", rec });
     }
   }
@@ -328,6 +338,7 @@ export async function streamMlcWeightsToBuilder(
   let completed = 0;
   let nextIdx = 0;
   let inflightBytes = 0;
+  let unsettled = 0;
 
   type MlcJobResult =
     | { kind: "direct"; rec: IndexedRec; bytes: Uint8Array; nbytes: number }
@@ -341,13 +352,21 @@ export async function streamMlcWeightsToBuilder(
         scaleDtype: string;
         scaleFormat: string;
         nbytes: number;
-      };
+      }
+    | { kind: "rows"; job: RowsJob; wBytes: Uint8Array; sBytes: Uint8Array; nbytes: number };
 
+  /** The bytes of one block of rows in a tensor of `rows` rows. */
+  const part = (rec: IndexedRec, { from, to }: RowsJob): [number, number] => {
+    const row = rec.nbytes / rec.shape[0];
+    return [rec.byteOffset + from * row, rec.byteOffset + to * row];
+  };
   const pending: Array<Promise<MlcJobResult>> = [];
   const enqueueNext = () => {
     while (nextIdx < jobs.length && pending.length < MAX_CONCURRENCY) {
       const job = jobs[nextIdx];
-      const estBytes = job.kind === "direct" ? job.rec.nbytes : job.wRec.nbytes + job.sRec.nbytes;
+      const share = job.kind === "rows" ? (job.to - job.from) / job.wRec.shape[0] : 1;
+      const estBytes =
+        job.kind === "direct" ? job.rec.nbytes : (job.wRec.nbytes + job.sRec.nbytes) * share;
       if (pending.length > 0 && inflightBytes + estBytes > MAX_INFLIGHT_BYTES) {
         break;
       }
@@ -359,6 +378,13 @@ export async function streamMlcWeightsToBuilder(
           source
             .readRange(r.shardPath, r.byteOffset, r.byteOffset + r.nbytes)
             .then((bytes): MlcJobResult => ({ kind: "direct", rec: r, bytes, nbytes: r.nbytes })),
+        );
+      } else if (job.kind === "rows") {
+        pending.push(
+          Promise.all([
+            source.readRange(job.wRec.shardPath, ...part(job.wRec, job)),
+            source.readRange(job.sRec.shardPath, ...part(job.sRec, job)),
+          ]).then(([wBytes, sBytes]): MlcJobResult => ({ kind: "rows", job, wBytes, sBytes, nbytes: estBytes })),
         );
       } else {
         const { baseName, wRec, sRec } = job;
@@ -403,12 +429,24 @@ export async function streamMlcWeightsToBuilder(
         if (onProgress) {
           onProgress({
             loadedTensors: completed,
-            totalTensors: jobs.length,
+            totalTensors,
             loadedBytes,
             totalBytes,
             currentTensor: r.name,
           });
         }
+      } else if (res.kind === "rows") {
+        const { baseName, wRec, sRec, from, to } = res.job;
+        const [rows, words] = wRec.shape;
+        sink!.add(baseName, rows, words * 8, from, res.wBytes, res.sBytes, sRec.dtype, sRec.formatStr);
+        loadedBytes += res.nbytes;
+        unsettled += res.nbytes;
+        if (to === rows || unsettled >= SETTLE_BYTES) {
+          unsettled = 0;
+          await sink!.settled();
+        }
+        if (to === rows) completed++;
+        onProgress?.({ loadedTensors: completed, totalTensors, loadedBytes, totalBytes, currentTensor: baseName });
       } else {
         addQ4Pair(
           res.baseName,
@@ -424,7 +462,7 @@ export async function streamMlcWeightsToBuilder(
         if (onProgress) {
           onProgress({
             loadedTensors: completed,
-            totalTensors: jobs.length,
+            totalTensors,
             loadedBytes,
             totalBytes,
             currentTensor: res.baseName,
@@ -440,14 +478,56 @@ export async function streamMlcWeightsToBuilder(
   }
 }
 
+/** A matrix larger than this comes in blocks of rows of about this size. */
+const BLOCK_BYTES = 8 * 1024 * 1024;
+/** After so many bytes in blocks the GPU's queue is waited for, which keeps a copy of each until then. */
+const SETTLE_BYTES = 64 * 1024 * 1024;
+
+/** The blocks of rows that `rows` rows of `rowBytes` each come in, or null where they are not many bytes. */
+function rowBlocks(rows: number, rowBytes: number): Array<{ from: number; to: number }> | null {
+  if (rows * rowBytes <= BLOCK_BYTES || rowBytes === 0) return null;
+  const count = Math.max(1, Math.floor(BLOCK_BYTES / rowBytes));
+  return Array.from({ length: Math.ceil(rows / count) }, (_, i) => ({
+    from: i * count,
+    to: Math.min(rows, (i + 1) * count),
+  }));
+}
+
+/** As [`RowSink`], for the two tensors of a 4-bit matrix. */
+export interface Q4RowSink {
+  takes: (baseName: string, rows: number, cols: number) => boolean;
+  add: (
+    baseName: string,
+    rows: number,
+    cols: number,
+    from: number,
+    qWeightRaw: Uint8Array,
+    qScaleRaw: Uint8Array,
+    scaleDtype: string,
+    scaleFormat: string,
+  ) => void;
+  settled: () => Promise<unknown>;
+}
+
+/** Where the rows of a large matrix go, block by block, for a builder that takes them so. */
+export interface RowSink {
+  /** Whether this tensor may come in blocks. */
+  takes: (name: string, dtype: string, shape: Uint32Array) => boolean;
+  add: (name: string, dtype: string, shape: Uint32Array, from: number, raw: Uint8Array) => void;
+  /** Resolves once the GPU has taken what it was given. */
+  settled: () => Promise<unknown>;
+}
+
 /**
  * Stream all text-model tensors from a `WeightSource` into a `WasmWeightBuilder` one tensor
- * at a time so peak wasm linear memory stays bounded by the single largest tensor.
+ * at a time. With `sink` a large matrix comes in blocks of rows, so that neither the page nor
+ * wasm linear memory, which never shrinks, holds one whole; without it both hold the largest.
  */
 export async function streamWeightsToBuilder(
   source: WeightSource,
   addTensor: (name: string, dtype: string, shape: Uint32Array, raw: Uint8Array) => void,
   onProgress?: (p: LoadProgress) => void,
+  sink?: RowSink,
 ): Promise<void> {
   let shardFiles: string[] = [];
   let hasIndex = false;
@@ -488,10 +568,13 @@ export async function streamWeightsToBuilder(
     shape: number[];
     absStart: number;
     absEnd: number;
+    /** For a block of rows: the first of them, and whether it is the matrix' last block. */
+    rows?: { from: number; last: boolean };
   }
 
   const jobs: TensorJob[] = [];
   let totalBytes = 0;
+  let totalTensors = 0;
   for (const shard of parsedShards) {
     for (const [name, entry] of Object.entries(shard.tensors)) {
       if (isSkippedSafetensorsEntry(name, entry)) continue;
@@ -499,14 +582,33 @@ export async function streamWeightsToBuilder(
       const absStart = shard.dataStart + relStart;
       const absEnd = shard.dataStart + relEnd;
       totalBytes += absEnd - absStart;
-      jobs.push({
+      totalTensors++;
+      const job = {
         shardPath: shard.shardPath,
         name,
         dtype: entry.dtype,
         shape: entry.shape,
         absStart,
         absEnd,
-      });
+      };
+      const [rows, cols] = entry.shape;
+      const rowBytes = entry.shape.length === 2 && rows > 0 ? (absEnd - absStart) / rows : 0;
+      const blocks =
+        cols > 0 && Number.isInteger(rowBytes) && sink?.takes(name, entry.dtype, Uint32Array.from(entry.shape))
+          ? rowBlocks(rows, rowBytes)
+          : null;
+      if (!blocks) {
+        jobs.push(job);
+        continue;
+      }
+      for (const { from, to } of blocks) {
+        jobs.push({
+          ...job,
+          absStart: absStart + from * rowBytes,
+          absEnd: absStart + to * rowBytes,
+          rows: { from, last: to === rows },
+        });
+      }
     }
   }
 
@@ -518,6 +620,7 @@ export async function streamWeightsToBuilder(
   let completed = 0;
   let nextIdx = 0;
   let inflightBytes = 0;
+  let unsettled = 0;
 
   const pending: Array<Promise<{ job: TensorJob; bytes: Uint8Array; nbytes: number }>> = [];
   const enqueueNext = () => {
@@ -543,13 +646,22 @@ export async function streamWeightsToBuilder(
       const { job, bytes, nbytes } = await pending.shift()!;
       inflightBytes = Math.max(0, inflightBytes - nbytes);
       enqueueNext();
-      addTensor(job.name, job.dtype, Uint32Array.from(job.shape), bytes);
+      if (job.rows) {
+        sink!.add(job.name, job.dtype, Uint32Array.from(job.shape), job.rows.from, bytes);
+        unsettled += nbytes;
+        if (job.rows.last || unsettled >= SETTLE_BYTES) {
+          unsettled = 0;
+          await sink!.settled();
+        }
+      } else {
+        addTensor(job.name, job.dtype, Uint32Array.from(job.shape), bytes);
+      }
       loadedBytes += nbytes;
-      completed++;
+      if (!job.rows || job.rows.last) completed++;
       if (onProgress) {
         onProgress({
           loadedTensors: completed,
-          totalTensors: jobs.length,
+          totalTensors,
           loadedBytes,
           totalBytes,
           currentTensor: job.name,
